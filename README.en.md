@@ -7,15 +7,18 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > **Turn your local computer workspace into a public MCP server for Web AI (Gemini / ChatGPT / Claude).**
-> Built especially for **putting your Gemini web subscription quota to work directly on local projects** — no extra API billing, no manual copy-pasting. Once authorized, your web AI can read, edit, and run commands right inside your local workspace.
+> Unlock web-chat AI quotas that are normally trapped in the browser — for example, **Google AI Pro** includes both **Antigravity** (which can already work on local workspaces) and a separate **Gemini App (web chat)** quota. LocalMCP lets you put that Gemini App quota to work directly on your local files, codebases, and terminal.
 
 ![LocalMCP Web Admin Console](docs/panel.png)
 
 ## Why LocalMCP?
 
-Many developers already pay for a **Gemini web subscription** (or ChatGPT / Claude web plans) with generous chat quotas, yet web AI lives inside a browser tab and cannot touch local repositories or files. Doing local work usually means paying again for API tokens or constantly copy-pasting code back and forth.
+Many AI subscription bundles split your usage across separate surfaces, leaving a large **web-chat quota** stuck inside a browser tab with no access to your local machine:
 
-**LocalMCP** bridges that gap cleanly:
+- **The core use case (e.g. Google AI Pro)**: A Google AI Pro subscription gives you two distinct allowances — **Antigravity** (which natively operates on local workspaces) and **Gemini App (web chat)** (which normally cannot touch local files). When you want to make full use of that Gemini App quota for real local engineering work, LocalMCP bridges the gap.
+- **Same value for ChatGPT & Claude on the web**: Put your existing ChatGPT Plus/Pro or Claude Free/Pro/Max web connectors to work directly on local repositories without paying extra API bills or copy-pasting code back and forth.
+
+**LocalMCP** keeps it simple:
 1. Run one zero-dependency command on your computer to expose a chosen workspace as a **public HTTPS remote MCP server protected by OAuth 2.0** (via built-in tunnels or your own FRP / reverse proxy);
 2. Add the URL as a **custom MCP connector in Gemini / ChatGPT / Claude on the web**;
 3. Approve access with your local Owner Token, and let your web AI work directly on your machine:
@@ -92,16 +95,16 @@ Upon startup, the terminal prints your local Admin Console URL, Owner Token, and
   Keep this terminal running; press Ctrl+C for graceful shutdown.
 ```
 
-## Connect to Web AI (Gemini / ChatGPT / Claude)
+## Connect to Web AI (Platform Requirements & Setup)
 
 1. Copy the **Public MCP URL** (ending in `/mcp`) from your terminal or Admin Console.
-2. Create a custom remote MCP connector in your Web AI platform:
+2. Add it as a custom remote MCP connector in your Web AI platform (requirements below reflect current platform policies and may evolve):
 
-   | Platform | Connector Entry (Example) |
-   |---|---|
-   | **Gemini** | Settings → Connected Apps → Add custom app |
-   | **ChatGPT** | Settings → Connectors → Developer mode → Create custom connector |
-   | **Claude** | Settings → Connectors → Add custom connector |
+   | Platform | Plan / Account Requirements | Connector Entry | Auth & Notes |
+   |---|---|---|---|
+   | **Gemini** (`gemini.google.com`) | Eligible **personal Google Accounts (18+)** (work/school Workspace accounts cannot self-add personal custom apps); subject to region, language, and **Keep Activity** settings — availability of `+ Custom` depends on account eligibility | `gemini.google.com/customize/connectors` → **+ Custom** (or Settings → Connected Apps → Add custom app) | Supports HTTPS MCP + OAuth 2.0 Dynamic Client Registration (supported out of the box by LocalMCP); available across web & mobile via `@` |
+   | **ChatGPT** (`chatgpt.com`) | **Paid plan required**: **Plus / Pro / Business / Enterprise / Edu** (**not available on Free**); workspace admins must enable connectors on team/enterprise plans | Settings → Connectors → Developer mode → Create custom connector | Supports remote HTTPS MCP + OAuth 2.0 |
+   | **Claude** (`claude.ai`) | **All tiers supported**: **Free / Pro / Max / Ultra / Team / Enterprise** (**Free is limited to 1** custom connector; unlimited on Pro/Max+; Owners add org connectors on Team/Enterprise) | Customize → Connectors → **+ Add** → Add custom connector | Supports OAuth (auto-detected / DCR), API key (Bearer or custom header), or no auth; syncs across web, desktop & mobile |
 
 3. Your browser will open LocalMCP's **OAuth Consent Page** (`<public-url>/oauth/authorize`). Verify the client details, paste your **Owner Token**, and click **Approve Access**.
 4. Return to your chat and start working on your local project — e.g. *"Inspect the repository layout and README, fix bug X, and run the test suite."*

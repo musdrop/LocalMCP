@@ -7,21 +7,24 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > **把你的本地电脑工作区变成一个公网 MCP 服务，直接交给网页版 AI（Gemini / ChatGPT / Claude）操作干活。**
-> 特别适合**把 Gemini 等网页订阅额度拿来操作本地项目**——无需额外购买 API，也不用手动来回复制粘贴文件，网页 AI 授权后就能直接读写你本机的代码、文档并执行命令。
+> 盘活「只能聊天、碰不到本地文件」的网页端 AI 额度——比如 **Google AI Pro** 同时包含 **Antigravity**（可操作本地）与 **Gemini App 网页端** 两份额度，通过 LocalMCP 就能把后者也接进本地工作区，直接读代码、改文件、跑命令。
 
 ![LocalMCP 本地管理后台](docs/panel.png)
 
-## 这个项目解决什么问题？
+## 为什么做 LocalMCP？
 
-很多人已经订阅了 **Gemini 网页版**（或 ChatGPT / Claude 网页会员），网页端额度充足，但默认只能在浏览器里聊天，碰不到你本地电脑上的代码仓库和文件；想让 AI 直接改本地项目，往往要额外买 API Key 或切换工具。
+很多 AI 订阅方案其实把额度拆成了几块，其中**网页端对话额度**往往只能留在浏览器里纯聊天，碰不到你本地电脑上的项目：
+
+- **典型场景（Google AI Pro 等多端订阅）**：Google AI Pro 同时提供 **Antigravity**（原生支持操作本地工作区）和 **Gemini App（网页端对话）** 两份额度。Antigravity 额度用完或想并行干活时，Gemini App 里还有大把额度，却默认没法直接读写你电脑里的代码仓库；
+- **同理适用于 ChatGPT / Claude 网页端**：你已经付费订阅了网页版会员（甚至 Claude 免费版也开放了 1 个自定义 MCP 名额），但不想再额外掏 API 费用，也不想手工来回复制粘贴代码。
 
 **LocalMCP** 的做法非常直接：
-1. 在你本地电脑启动一个轻量、零依赖的 MCP 服务，并通过内置隧道或自建 FRP/反代生成一个**带 OAuth 2.0 授权的公网 HTTPS 地址**；
+1. 在你本地电脑启动一个轻量、零依赖的 MCP 服务，并通过内置隧道或自建 FRP/反代生成一个**带 OAuth 2.0 保护的公网 HTTPS 地址**；
 2. 把这个地址填进 **Gemini / ChatGPT / Claude 网页端的自定义 MCP 连接器**；
-3. 授权完成后，网页里的 AI 就能像本地 Agent 一样直接帮你干活：
-   - 浏览整个项目目录、搜索代码、读取任意文档与源码；
-   - 精确修改单个文件或批量打补丁重构多文件；
-   - 运行本地 `npm test`、构建脚本、`git` / `gh` 等终端命令（需显式开启完全权限模式）。
+3. 用本地 Owner Token 授权后，网页端 AI 就能直接操作你的本地工作区：
+   - 浏览项目目录、全文检索代码、读取任意源码与文档；
+   - 精确修改单文件，或原子化批量补丁重构多文件；
+   - 运行本地 `npm test`、构建脚本、`git` / `gh` 等终端命令（需显式开启 `full` 模式）。
 
 ## 核心特性
 
@@ -92,16 +95,16 @@ node src/cli.mjs mcp start
   保持本终端运行；按 Ctrl+C 优雅关闭 MCP 服务与管理后台。
 ```
 
-## 连接到网页 AI（以 Gemini 为例）
+## 连接到网页 AI（各平台接入条件与入口）
 
 1. 复制终端或管理后台里的 **公网 MCP 地址**（以 `/mcp` 结尾）。
-2. 打开网页端 AI 的自定义 MCP 连接器设置并填入该地址：
+2. 在支持标准「远程 MCP（Streamable HTTP + OAuth 2.0）」的网页 AI 中新建自定义连接器（下表整理了各主流平台的接入入口与订阅/账号限制，以各平台最新政策为准）：
 
-   | 平台 | 连接器入口（参考） |
-   |---|---|
-   | **Gemini** | 设置 → Connected Apps → 添加自定义应用 |
-   | **ChatGPT** | Settings → Connectors → Developer mode → Create custom connector |
-   | **Claude** | Settings → Connectors → Add custom connector |
+   | 平台 | 订阅 / 账号限制 | 连接器入口 | 认证方式与备注 |
+   |---|---|---|---|
+   | **Gemini** (`gemini.google.com`) | 面向符合条件的**个人 Google 账号（18+）**（工作/学校账号暂不支持自助添加）；受地区、语言及 `Keep Activity` 开启状态影响，页面中能否看到 `+ Custom` 取决于账号资格 | `gemini.google.com/customize/connectors` → **+ Custom**（或 设置 → Connected Apps → 添加自定义应用） | 支持 HTTPS MCP + OAuth 2.0 动态客户端注册（LocalMCP 原生支持）；连好后在网页与移动端均可用 `@` 呼出 |
+   | **ChatGPT** (`chatgpt.com`) | **需要付费订阅**：**Plus / Pro / Business / Enterprise / Edu**（**Free 免费版不支持**）；团队/企业版需管理员开启 | Settings → Connectors → Developer mode → Create custom connector | 支持远程 HTTPS MCP + OAuth 2.0 |
+   | **Claude** (`claude.ai`) | **全档位支持**：**Free / Pro / Max / Ultra / Team / Enterprise**（**Free 免费版限 1 个**自定义连接器；Pro/Max 起无数量限制；Team/Enterprise 需 Owner 先添加） | Customize → Connectors → **+ Add** → Add custom connector | 支持 OAuth（自动检测/动态注册）、API Key（Bearer / 自定义 Header）或无认证；连好后同步至桌面端与移动端 |
 
 3. 浏览器会跳转至 LocalMCP 的 **OAuth 同意页**（`<公网地址>/oauth/authorize`），确认客户端信息后粘贴终端里的 **Owner Token** 并点击 **Approve Access**。
 4. 回到网页对话即可直接让 AI 操作本地项目，例如：「先看看当前仓库结构和 README，帮我修一下某个 bug 并跑一遍测试」。
