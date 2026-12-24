@@ -1,23 +1,37 @@
 # LocalMCP
 
+**简体中文** | [English](README.en.md)
+
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> 零依赖的本地 Workspace MCP 服务与独立 Web 管理后台。支持内置 OAuth 2.0 授权与多种公网发布方式（自建 FRP / 反向代理 / Cloudflare Tunnel / SSH 隧道），把公网地址填进 Gemini / ChatGPT / Claude 的自定义 MCP 连接器，即可安全读写工作区文件或执行命令。
+> **把你的本地电脑工作区变成一个公网 MCP 服务，直接交给网页版 AI（Gemini / ChatGPT / Claude）操作干活。**
+> 特别适合**把 Gemini 等网页订阅额度拿来操作本地项目**——无需额外购买 API，也不用手动来回复制粘贴文件，网页 AI 授权后就能直接读写你本机的代码、文档并执行命令。
 
 ![LocalMCP 本地管理后台](docs/panel.png)
 
+## 这个项目解决什么问题？
+
+很多人已经订阅了 **Gemini 网页版**（或 ChatGPT / Claude 网页会员），网页端额度充足，但默认只能在浏览器里聊天，碰不到你本地电脑上的代码仓库和文件；想让 AI 直接改本地项目，往往要额外买 API Key 或切换工具。
+
+**LocalMCP** 的做法非常直接：
+1. 在你本地电脑启动一个轻量、零依赖的 MCP 服务，并通过内置隧道或自建 FRP/反代生成一个**带 OAuth 2.0 授权的公网 HTTPS 地址**；
+2. 把这个地址填进 **Gemini / ChatGPT / Claude 网页端的自定义 MCP 连接器**；
+3. 授权完成后，网页里的 AI 就能像本地 Agent 一样直接帮你干活：
+   - 浏览整个项目目录、搜索代码、读取任意文档与源码；
+   - 精确修改单个文件或批量打补丁重构多文件；
+   - 运行本地 `npm test`、构建脚本、`git` / `gh` 等终端命令（需显式开启完全权限模式）。
+
 ## 核心特性
 
-- **零外部依赖**：纯 Node.js ≥ 20 原生实现，无任何 npm 依赖，Windows / macOS / Linux 跨平台行为一致。
-- **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 服务独立监听（默认 `127.0.0.1:8766`）；公网隧道或 `frpc` 仅转发 MCP 端口，管理后台永不暴露公网，且改端口、启停或重启 MCP 时后台不断线。
-- **默认安全、两层保护独立可控**：默认以 `readonly` 只读模式启动，同时开启「工作区路径沙箱」与「敏感路径过滤」（自动屏蔽 `.env*`、私钥、`.git`、云凭据与状态目录）；两层保护均可按需显式关闭，且不安全关闭状态不持久化。
-- **多视图本地管理后台**：内置 7 大页面（总览、网络与公网发布、工作区与工具、安全与防护、OAuth 与凭证、日志与审计、系统与配置），采用零依赖原生 ES Modules 与严格 CSP，内置 `frpc.toml` / Caddy / Nginx 参考配置生成器与一键穿透隔离自检。
-- **配置持久化**：端口、工作区、权限模式、单工具开关、安全规则、公网发布方式与 OAuth 有效期统一保存在 `~/.localmcp/config.json`，本地管理令牌持久化于 `admin-token.txt`。
-- **灵活的公网发布**：一等支持外部自建 FRP / 反向代理（不托管 `frpc`，支持锁定 OAuth 公网 Origin），同时内置 Cloudflare Quick/Named Tunnel、`localhost.run` SSH 回退以及仅本机模式。
-- **克制而可靠的工具集**：10 个高频工作区工具，具备严格 UTF-8 校验、raw-byte SHA-256 乐观锁、原子写、批量补丁失败自动回滚，以及 worker 线程超时搜索/查找。
-- **协议向前兼容**：完整保留 MCP `2024-11-05` 行为，并实现 `2026-07-28` 最小兼容（`server/discover`、`resultType`、缓存提示与诚实的工具 `annotations`）。
+- **开箱即用、零外部依赖**：纯 Node.js ≥ 20 原生实现，无任何 npm 依赖，Windows / macOS / Linux 行为一致。
+- **默认安全、按需放权**：默认 `readonly` 只读模式 + 「工作区路径沙箱」+ 「敏感路径过滤」（自动屏蔽 `.env*`、私钥、`.git`、云凭据与状态目录）；随时可在本地后台一键切换 `readonly` / `write` / `full` 权限，且高风险开关不持久化。
+- **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 独立监听（默认 `127.0.0.1:8766`）；公网仅转发 MCP 端口，管理面板永不暴露公网，启停或重启 MCP 时后台不断线。
+- **7 视图本地 Web 管理后台**：覆盖总览、网络与公网发布、工作区与工具、安全与防护、OAuth 与凭证、日志与审计、系统与配置；所有配置自动持久化到 `~/.localmcp/config.json`。
+- **灵活的公网发布**：既支持零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），也一等支持自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
+- **克制而可靠的工具集**：10 个高频工作区工具，内置严格 UTF-8 校验、raw-byte SHA-256 乐观锁、原子写、批量补丁失败自动回滚，以及 worker 线程超时搜索，尽量避免 AI 误改或损坏本地文件。
+- **标准 MCP + OAuth 2.0**：内置完整 OAuth 2.0（动态客户端注册、PKCE、强制 Owner Token 同意页、单独/全量吊销），兼容 MCP `2024-11-05` 及 `2026-07-28` 最小特性集。
 
 ## 文档导航
 
@@ -40,10 +54,10 @@ cd LocalMCP
 npm link
 ```
 
-启动方式：
+启动服务：
 
 ```bash
-# 1. 默认模式：仅启动本地 Web 管理后台（MCP 待机，可在页面内配置并启动）
+# 1. 默认模式：仅启动本地 Web 管理后台（MCP 待机，可在页面内配置并一键启动）
 node src/cli.mjs --open
 
 # 2. 直接启动管理后台 + MCP 服务（等价于 node src/cli.mjs --start）
@@ -52,12 +66,12 @@ node src/cli.mjs start --workspace . --port 8766 --open
 # 3. 搭配外部自建 FRP / 反向代理，并保存配置到 ~/.localmcp/config.json
 node src/cli.mjs start --port 8766 --tunnel external --public-url https://mcp.example.com --save
 
-# 4. 远程控制运行中实例的 MCP 启停（管理后台保持在线）
+# 4. 远程启停后台中的 MCP 服务（管理面板保持在线）
 node src/cli.mjs mcp stop
 node src/cli.mjs mcp start
 ```
 
-启动后终端会打印管理后台地址、Owner Token 与 MCP 接入信息：
+启动后终端会打印本地管理后台链接、Owner Token 与公网 MCP 地址：
 
 ```text
 ========================================================================
@@ -78,10 +92,10 @@ node src/cli.mjs mcp start
   保持本终端运行；按 Ctrl+C 优雅关闭 MCP 服务与管理后台。
 ```
 
-## 连接到网页 AI
+## 连接到网页 AI（以 Gemini 为例）
 
 1. 复制终端或管理后台里的 **公网 MCP 地址**（以 `/mcp` 结尾）。
-2. 在支持标准「远程 MCP（Streamable HTTP + OAuth 2.0）」的 AI 平台中新建自定义连接器并填入该地址：
+2. 打开网页端 AI 的自定义 MCP 连接器设置并填入该地址：
 
    | 平台 | 连接器入口（参考） |
    |---|---|
@@ -89,10 +103,10 @@ node src/cli.mjs mcp start
    | **ChatGPT** | Settings → Connectors → Developer mode → Create custom connector |
    | **Claude** | Settings → Connectors → Add custom connector |
 
-3. 浏览器会自动跳转至 **OAuth 同意页**（`<公网地址>/oauth/authorize`），展示客户端名称、Redirect URI、Scope 与 PKCE 信息。确认无误后粘贴 **Owner Token** 并点击 **Approve Access**。
-4. 授权完成后回到对话即可让 AI 直接查看或操作当前工作区。
+3. 浏览器会跳转至 LocalMCP 的 **OAuth 同意页**（`<公网地址>/oauth/authorize`），确认客户端信息后粘贴终端里的 **Owner Token** 并点击 **Approve Access**。
+4. 回到网页对话即可直接让 AI 操作本地项目，例如：「先看看当前仓库结构和 README，帮我修一下某个 bug 并跑一遍测试」。
 
-> 不支持 OAuth 的客户端可使用静态令牌：`Authorization: Bearer <Owner Token>`，或秘密路径 `https://<域名>/s/<Owner Token>/mcp`（`?token=` 仅建议本机调试使用）。
+> 不支持 OAuth 的客户端可使用静态令牌：`Authorization: Bearer <Owner Token>`，或秘密路径 `https://<域名>/s/<Owner Token>/mcp`（`?token=` 仅建议本机调试）。
 
 ## 系统架构
 
@@ -135,11 +149,10 @@ node src/cli.mjs mcp start
 | `apply_patch` | 多文件 `create`/`replace`/`delete`（≤50 项，先全量校验，失败自动回滚，`dryRun`） | ❌ | ✅ | ✅ |
 | `run_command` | 在工作区执行 Shell 命令（头尾各 16KB 输出 + 完整输出落盘，超时终止整个进程树） | ❌ | ❌ | ✅ |
 
-关键工程保障：
-- **严格隔离**：未授权工具不会出现在 `tools/list` 中，直接调用也会被服务端拒绝；所有工具均提供诚实的 MCP `annotations`。
+- **严格隔离**：未授权工具不会出现在 `tools/list` 中，直接调用也会被拒绝；所有工具均带诚实的 MCP `annotations`。
 - **不损坏文件**：`edit_file` / `apply_patch` 采用严格 UTF-8 解码，非 UTF-8 / 二进制文件直接报错且不改动原字节；BOM 与未触碰行的换行符（CRLF / LF / 混合）原样保留。
-- **乐观锁防并发覆盖**：`read_file` / `get_file_info` 返回的 raw-byte `sha256` 可直接传入写入/编辑/补丁工具的 `expectedSha256`。
-- **不阻塞事件循环**：`search_files` / `find_files` 在 `worker_threads` 中执行并带超时控制，病态正则或超大目录不会拖垮 MCP 与管理后台。
+- **防并发覆盖**：`read_file` / `get_file_info` 返回的 raw-byte `sha256` 可直接传入写入/编辑/补丁工具的 `expectedSha256`。
+- **不阻塞服务**：`search_files` / `find_files` 在 `worker_threads` 中执行并带超时控制，病态正则或超大目录不会卡住 MCP 与管理后台。
 
 ## 两层安全保护
 
@@ -148,13 +161,13 @@ node src/cli.mjs mcp start
 | **工作区路径沙箱** | 文件工具严格限制在当前工作区内，拦截 `..`、绝对路径及符号链接逃逸 | `--no-sandbox` | `localmcp sandbox off\|on`、管理后台开关 |
 | **敏感路径过滤** | 拦截 `.git` `.ssh` `.gnupg` `.aws` `.kube` `.docker` `.localmcp`、`.env*`（放行 `.example/.sample/.template`）、私钥/证书/密钥库、凭据文件及状态目录；Windows 额外拦截 ADS、保留设备名与尾随点/空格 | `--allow-sensitive`（**含状态目录**） | `localmcp sensitive off\|on`、管理后台开关 |
 
-两层保护相互独立；显式关闭属于高风险模式，终端与管理后台均会醒目提示，且关闭状态**不持久化**，重启后自动恢复默认开启。更多安全细节请阅读 [SECURITY.md](SECURITY.md)。
+两层保护相互独立；显式关闭属于高风险模式，终端与管理后台均会醒目提示，且关闭状态**不持久化**，重启后自动恢复默认开启。详见 [SECURITY.md](SECURITY.md)。
 
 ## CLI 命令速查
 
 | 命令 | 说明 |
 |---|---|
-| `localmcp [选项]` / `localmcp panel` | 默认命令：仅启动本地 Web 管理后台（MCP 处于待机） |
+| `localmcp [选项]` / `localmcp panel` | 默认命令：仅启动本地 Web 管理后台（MCP 待机） |
 | `localmcp start [选项]` / `localmcp --start` | 启动管理后台并立即拉起 MCP 服务 |
 | `localmcp mcp <start\|stop\|restart>` | 远程启停或重启后台中的 MCP 服务 |
 | `localmcp status [--json]` | 查看实例实时状态（面板端口、MCP 状态、工作区、模式、公网地址） |

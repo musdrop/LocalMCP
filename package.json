@@ -1,7 +1,7 @@
 {
   "name": "localmcp",
   "version": "0.2.1",
-  "description": "Zero-dependency local Workspace MCP server with OAuth 2.0, decoupled Web Admin Panel, and flexible public publishing (FRP / reverse proxy / Cloudflare Tunnel / SSH) for Gemini, ChatGPT, Claude, and other remote MCP clients.",
+  "description": "Turn your local workspace into a public MCP server for Web AI (Gemini, ChatGPT, Claude) — use your web AI subscription to read, edit, and run commands on your local computer. Zero dependencies, built-in OAuth 2.0 & Web Admin Panel.",
   "license": "MIT",
   "type": "module",
   "author": "Mussy Hu <129712057+musdrop@users.noreply.github.com>",
@@ -36,6 +36,7 @@
     "src",
     "docs",
     "README.md",
+    "README.en.md",
     "CHANGELOG.md",
     "SECURITY.md",
     "LICENSE",
