@@ -4,6 +4,26 @@ All notable changes to **LocalMCP** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+### Added
+- **Expanded Web-AI-friendly toolset (10 → 14 tools)**:
+  - `read_many_files`: batch-read up to 20 files in a single round-trip with a shared byte budget (128KB–192KB).
+  - `git_inspect`: read-only Git `status`/`diff`/`log`/`show` across all modes with automatic sensitive-path redaction and flag-injection guards.
+  - `read_media`: multimodal image reading (`.png`/`.jpg`/`.webp`/`.gif`/`.svg`, ≤4MB) returning standard MCP `image` content blocks.
+  - `read_command_output`: read or regex-search full spilled `run_command` logs by `outputId`, with automatic `tool-output/` disk pruning.
+- **Enhanced editing & search ergonomics**: `edit_file` supports multi-hunk `edits[]`, `apply_patch` supports multi-hunk `replace.edits[]` and atomic `move` (text & binary), and `search_files` supports `contextLines` (0–5).
+- **Pre-write snapshots & one-click rollback** (`src/snapshots.mjs`): automatic bounded pre-mutation backups with external-conflict detection and one-click restore in the Admin Panel.
+- **Human-in-the-Loop local approval & live SSE monitoring**: optional `shell`/`mutations` approval queue with full unified Diff / command preview and rejection feedback; SSE event stream (`GET /api/events`) pushing live in-flight tool calls with per-call abort buttons.
+- **Pause without dropping tunnels & Kill Switch**: `POST /api/mcp/pause` / `resume` keeps managed random tunnel URLs intact; Kill Switch aborts in-flight tasks, pauses MCP, rejects pending approvals, and drops back to `readonly`.
+- **OAuth UX & multi-client governance**: bilingual consent page (`Accept-Language`), one-click local Admin Panel approval (no 48-char Owner Token copy-paste on the same machine), per-client `maxMode` caps, and caller attribution in `mcp-audit.jsonl`.
+- **Tailscale Funnel publishing & CLI daemon mode**: built-in `tailscale` tunnel provider for free permanent `.ts.net` HTTPS domains; `localmcp daemon <start|stop|status|logs>`, `pause`/`resume`/`kill`, and `--ttl <minutes>` auto-revert support.
+- **Admin Console ergonomics**: color-coded expandable audit Diff & command output viewer, local visual Folder Picker (`GET /api/fs/dirs`), interactive Overview mode/TTL/workspace quick switchers, Web AI connector shortcuts, and dynamic `initialize` instructions + Starter Prompt generator.
+
+### Fixed
+- Aligned default `publishing.provider` in `src/config.mjs` to `'auto'` to match the documented zero-config out-of-the-box flow.
+- Enforced the documented security invariant that disabling path sandbox or sensitive-path filtering is strictly session-only and never persisted to `config.json`.
+
 ## [0.2.1] - 2026-12-24
 
 ### Added

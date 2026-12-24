@@ -20,7 +20,7 @@ import path from 'node:path';
 import { createOAuthManager, getRequestOrigin } from './oauth.mjs';
 import { createWorkspaceTools } from './tools.mjs';
 
-export const VERSION = '0.2.1';
+export const VERSION = '0.3.0';
 export const PROTOCOL_VERSION = '2024-11-05';
 export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MODERN_VERSIONS = [MODERN_PROTOCOL_VERSION];
@@ -141,12 +141,52 @@ function extractBearerToken(req) {
 }
 
 function toolTextResult(data, isError = false, modern = false) {
+  if (!isError && data && typeof data === 'object' && Array.isArray(data.__mcpContent)) {
+    const res = {
+      content: data.__mcpContent.map((block) => ({ ...block })),
+    };
+    if (modern) res.resultType = 'complete';
+    return res;
+  }
   const res = {
     content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
   };
   if (isError) res.isError = true;
   if (modern) res.resultType = 'complete';
   return res;
+}
+
+function buildServerInstructions(tools, caller = null) {
+  const root = tools.root;
+  const effTools = tools.listTools(caller).map((t) => t.name);
+  const plat = process.platform === 'win32'
+    ? 'Windows (win32; run_command executes via cmd.exe)'
+    : (process.platform === 'darwin' ? 'macOS (darwin; run_command executes via sh)' : 'Linux (run_command executes via sh)');
+  const lines = [
+    `LocalMCP workspace server connected to "${path.basename(root) || root}" (${plat}).`,
+    `Current mode: ${tools.mode}. Active tools (${effTools.length}): ${effTools.join(', ')}.`,
+    'Best practices for Web AI:',
+    '- Use read_many_files to read multiple files in one round-trip instead of repeated read_file calls.',
+    '- Use git_inspect for read-only git status/diff/log/show without needing shell mode.',
+    '- Use read_media to inspect local screenshots/images (.png/.jpg/.webp/.gif/.svg).',
+    '- Pass sha256 from read_file/get_file_info as expectedSha256 before writing; use edit_file edits[] or apply_patch (supports create/replace/delete/move and multi-hunk edits) for multi-step changes.',
+    '- If run_command output is truncated, call read_command_output with the returned outputId.',
+  ];
+  // Optional workspace hint file (.localmcp.md or AGENTS.md), capped at 1500 chars.
+  for (const hintName of ['.localmcp.md', 'AGENTS.md']) {
+    try {
+      const hintPath = path.join(root, hintName);
+      const st = fs.statSync(hintPath);
+      if (st.isFile() && st.size > 0 && st.size <= 32 * 1024) {
+        const raw = fs.readFileSync(hintPath, 'utf8').trim();
+        if (raw) {
+          lines.push('', `Workspace guide (${hintName}):`, raw.length > 1500 ? raw.slice(0, 1500) + '\n... [truncated]' : raw);
+          break;
+        }
+      }
+    } catch (_) { /* optional */ }
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -190,9 +230,12 @@ export function createWorkspaceServer(options = {}) {
     accessTokenTtlSec: options.oauthConfig && options.oauthConfig.accessTokenTtlSec,
     refreshTokenTtlSec: options.oauthConfig && options.oauthConfig.refreshTokenTtlSec,
     authCodeTtlSec: options.oauthConfig && options.oauthConfig.authCodeTtlSec,
+    onPendingChange: options.onOAuthPendingChange || null,
   });
 
   const sessions = new Map();
+  const lastSeenEpochByCaller = new Map();
+  let paused = options.paused === true;
 
   function createSession() {
     if (sessions.size >= maxSessions) {
@@ -200,22 +243,43 @@ export function createWorkspaceServer(options = {}) {
       if (oldestKey) sessions.delete(oldestKey);
     }
     const id = crypto.randomUUID();
-    sessions.set(id, { createdAt: Date.now() });
+    sessions.set(id, { createdAt: Date.now(), workspaceEpoch: tools.workspaceEpoch || 1 });
     return id;
   }
 
-  function isAuthorized(req, urlObj, routeType, pathToken) {
-    if (!authEnabled) return true;
-    if (routeType === 'secret') return safeTokenEqual(pathToken, ownerToken);
+  function resolveAuth(req, urlObj, routeType, pathToken) {
+    if (!authEnabled) return { ok: true, type: 'anonymous', clientId: null, clientName: 'Anonymous (no-auth)', maxMode: null };
+    if (routeType === 'secret') {
+      return safeTokenEqual(pathToken, ownerToken)
+        ? { ok: true, type: 'owner', clientId: 'owner-secret-path', clientName: 'Owner Token (Secret Path)', maxMode: null }
+        : { ok: false };
+    }
 
     const bearer = extractBearerToken(req);
     if (bearer) {
-      if (safeTokenEqual(bearer, ownerToken)) return true;
-      if (oauth.verifyAccessToken(bearer)) return true;
+      if (safeTokenEqual(bearer, ownerToken)) {
+        return { ok: true, type: 'owner', clientId: 'owner-bearer', clientName: 'Owner Token', maxMode: null };
+      }
+      const info = oauth.verifyAccessTokenInfo(bearer);
+      if (info && info.ok) {
+        return {
+          ok: true,
+          type: 'oauth',
+          clientId: info.clientId,
+          clientName: info.clientName,
+          maxMode: info.maxMode || null,
+        };
+      }
     }
     const queryToken = urlObj.searchParams.get('token') || '';
-    if (queryToken && safeTokenEqual(queryToken, ownerToken)) return true;
-    return false;
+    if (queryToken && safeTokenEqual(queryToken, ownerToken)) {
+      return { ok: true, type: 'owner', clientId: 'owner-query', clientName: 'Owner Token (Query)', maxMode: null };
+    }
+    return { ok: false };
+  }
+
+  function isAuthorized(req, urlObj, routeType, pathToken) {
+    return resolveAuth(req, urlObj, routeType, pathToken).ok;
   }
 
   async function processRpcMessage(msg, transport = {}) {
@@ -269,7 +333,7 @@ export function createWorkspaceServer(options = {}) {
                 version: SERVER_INFO.version,
               },
             },
-            instructions: 'Local workspace MCP server with sandboxed file tools. Call tools/list to see the tools available in the current permission mode.',
+            instructions: buildServerInstructions(tools, transport.auth || null),
             ttlMs: 3600000,
             cacheScope: 'private',
           },
@@ -289,6 +353,7 @@ export function createWorkspaceServer(options = {}) {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
             serverInfo: SERVER_INFO,
+            instructions: buildServerInstructions(tools, transport.auth || null),
             ...(modern ? { resultType: 'complete' } : {}),
           },
         },
@@ -306,7 +371,7 @@ export function createWorkspaceServer(options = {}) {
           jsonrpc: '2.0',
           id,
           result: {
-            tools: tools.listTools(),
+            tools: tools.listTools(transport.auth || null),
             // tools/list can change at any time via the local admin panel
             // (mode hot-switch), so modern clients must not cache it.
             ...(modern ? { resultType: 'complete', ttlMs: 0, cacheScope: 'private' } : {}),
@@ -316,6 +381,22 @@ export function createWorkspaceServer(options = {}) {
     }
 
     if (method === 'tools/call') {
+      if (paused) {
+        return {
+          statusCode: 200,
+          response: {
+            jsonrpc: '2.0',
+            id,
+            result: toolTextResult({
+              ok: false,
+              error: {
+                code: 'SERVER_PAUSED',
+                message: 'LocalMCP is temporarily paused by the owner in the local Admin Panel. Wait for the owner to resume before calling tools.',
+              },
+            }, true, modern),
+          },
+        };
+      }
       const params = (msg.params && typeof msg.params === 'object') ? msg.params : {};
       const toolName = params.name;
       if (typeof toolName !== 'string' || !toolName) {
@@ -328,11 +409,33 @@ export function createWorkspaceServer(options = {}) {
           },
         };
       }
+      // Detect workspace root hot-switch since this session/caller last interacted.
+      const curEpoch = tools.workspaceEpoch || 1;
+      let workspaceSwitchNotice = '';
+      const sid = transport.sessionId || '';
+      if (sid && sessions.has(sid)) {
+        const sess = sessions.get(sid);
+        if (sess.workspaceEpoch && sess.workspaceEpoch !== curEpoch) {
+          workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
+        }
+        sess.workspaceEpoch = curEpoch;
+      } else {
+        const callerKey = (transport.auth && transport.auth.clientId) || 'default';
+        const prevEpoch = lastSeenEpochByCaller.get(callerKey);
+        if (prevEpoch && prevEpoch !== curEpoch) {
+          workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
+        }
+        lastSeenEpochByCaller.set(callerKey, curEpoch);
+      }
       try {
-        const { result } = await tools.execute(toolName, params.arguments);
+        const { result } = await tools.execute(toolName, params.arguments, { caller: transport.auth || null });
+        const mcpRes = toolTextResult(result, false, modern);
+        if (workspaceSwitchNotice) {
+          mcpRes.content = [{ type: 'text', text: workspaceSwitchNotice }, ...mcpRes.content];
+        }
         return {
           statusCode: 200,
-          response: { jsonrpc: '2.0', id, result: toolTextResult(result, false, modern) },
+          response: { jsonrpc: '2.0', id, result: mcpRes },
         };
       } catch (err) {
         if (err && typeof err.rpcCode === 'number') {
@@ -396,6 +499,7 @@ export function createWorkspaceServer(options = {}) {
         version: VERSION,
         authEnabled,
         oauthSupported: true,
+        paused,
         mode: tools.mode,
         readOnly: tools.mode === 'readonly',
         allowWrite: tools.allowWrite,
@@ -433,7 +537,8 @@ export function createWorkspaceServer(options = {}) {
       return;
     }
 
-    if (!isAuthorized(req, urlObj, routeType, pathToken)) {
+    const auth = resolveAuth(req, urlObj, routeType, pathToken);
+    if (!auth.ok) {
       const origin = oauth.getOrigin(req);
       writeJson(
         res,
@@ -494,7 +599,7 @@ export function createWorkspaceServer(options = {}) {
     const protocolVersionHeader = typeof req.headers['mcp-protocol-version'] === 'string'
       ? req.headers['mcp-protocol-version'].trim()
       : '';
-    const transport = { protocolVersion: protocolVersionHeader };
+    const transport = { protocolVersion: protocolVersionHeader, auth, sessionId: reqSessionId };
 
     if (Array.isArray(parsed)) {
       if (parsed.length === 0) {
@@ -534,7 +639,12 @@ export function createWorkspaceServer(options = {}) {
     oauth,
     get port() { return activePort; },
     get ownerToken() { return ownerToken; },
+    get paused() { return paused; },
     authEnabled,
+    setPaused(next) {
+      paused = next === true;
+      return paused;
+    },
     getSessionCount() { return sessions.size; },
     setOwnerToken(nextToken) {
       ownerToken = authEnabled && typeof nextToken === 'string' ? nextToken : '';
@@ -586,4 +696,3 @@ export function createWorkspaceServer(options = {}) {
 
   return handle;
 }
-

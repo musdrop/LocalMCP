@@ -10,9 +10,10 @@ import process from 'node:process';
 import { VERSION, defaultStateDir, startLocalMcpHost } from './app.mjs';
 import { PUBLISHING_PROVIDERS, loadConfig } from './config.mjs';
 import { MODES } from './tools.mjs';
-import { findInstalledCloudflared } from './tunnel.mjs';
+import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
 import { adminApi, requireRuntime } from './client.mjs';
 import { readRuntimeState } from './runtime.mjs';
+import { fileURLToPath } from 'node:url';
 
 const HELP = `
 LocalMCP v${VERSION} — 本地 Workspace MCP 管理后台 + 可配置公网发布（FRP / 隧道）
@@ -21,12 +22,16 @@ LocalMCP v${VERSION} — 本地 Workspace MCP 管理后台 + 可配置公网发�
   localmcp [面板选项]               默认：仅启动本地 Web 管理面板（MCP 待机，可在面板内启动）
   localmcp panel [面板选项]         同上，仅启动本地 Web 管理面板
   localmcp start [启动选项]         启动管理面板并立即启动 MCP 服务（也可用 localmcp --start）
+  localmcp daemon <start|stop|status|logs>
+                                    后台无窗口常驻运行（start 默认同时拉起 MCP）
   localmcp mcp <start|stop|restart> 控制运行中后台里的 MCP 服务启停/重启
+  localmcp pause / resume / kill    暂停/恢复 MCP（不断隧道），或触发紧急熔断
   localmcp status [--json]          查看运行中实例的状态（面板、MCP、公网地址、工作区与模式）
   localmcp use [目录]               热切换运行中实例的工作区（同步保存到 config.json）
-  localmcp mode <readonly|write|full>  热切换运行中实例的权限模式
-  localmcp sandbox <on|off>         开启/关闭路径沙箱
-  localmcp sensitive <on|off>       开启/关闭敏感路径过滤
+  localmcp mode <readonly|write|full> [--ttl <分钟>]
+                                    热切换权限模式（可附 --ttl 到期自动回退只读）
+  localmcp sandbox <on|off> [--ttl <分钟>]   开启/关闭路径沙箱（仅本次会话，不落盘）
+  localmcp sensitive <on|off> [--ttl <分钟>] 开启/关闭敏感路径过滤（仅本次会话，不落盘）
   localmcp reconnect                请求运行中实例立即重连托管隧道
   localmcp doctor [--json]          自检 Node、工作区、配置、状态目录与运行实例
   localmcp help                     显示帮助
@@ -51,8 +56,10 @@ MCP 与公网覆盖选项（主要用于 start / --start）:
       --no-sandbox              关闭路径沙箱（不建议）
       --no-auth                 关闭 MCP 认证（公网暴露时切勿使用）
       --no-tunnel               仅本机模式（等同于 --tunnel none）
-      --tunnel <external|auto|quick|named|ssh|none>
-                                公网发布方式（external 为外部自建 FRP/反代，不托管 frpc）
+      --tunnel <auto|external|tailscale|quick|named|ssh|none>
+                                公网发布方式（auto 默认零配置隧道；tailscale 免费永久固定域名）
+      --ttl <分钟>              配合 mode / sandbox / sensitive 使用，到期自动恢复安全状态
+      --panel-only              配合 daemon start 使用：仅后台启动管理面板（不自动拉起 MCP）
       --public-url <url>        公网基地址（如 https://mcp.example.com）
       --tunnel-token <token>    Cloudflare Named Tunnel token（或 LOCALMCP_TUNNEL_TOKEN）
       --no-download             不自动下载 cloudflared
@@ -68,7 +75,7 @@ MCP 与公网覆盖选项（主要用于 start / --start）:
 `;
 
 function parseArgs(argv) {
-  const COMMANDS = new Set(['panel', 'start', 'mcp', 'use', 'mode', 'sandbox', 'sensitive', 'status', 'reconnect', 'doctor', 'help', 'version']);
+  const COMMANDS = new Set(['panel', 'start', 'daemon', 'mcp', 'pause', 'resume', 'kill', 'use', 'mode', 'sandbox', 'sensitive', 'status', 'reconnect', 'doctor', 'help', 'version']);
   const opts = {
     command: 'panel', // default: panel-only when no explicit start command/flag is provided
     explicitStart: false,
@@ -86,6 +93,8 @@ function parseArgs(argv) {
     sandbox: undefined,
     allowSensitive: undefined,
     noAuth: undefined,
+    ttlMinutes: undefined,
+    panelOnly: false,
     save: false,
     open: false,
     json: false,
@@ -197,6 +206,16 @@ function parseArgs(argv) {
         break;
       case '--no-download':
         opts.autoDownload = false;
+        break;
+      case '--ttl': {
+        const v = takeValue(name, inlineValue);
+        const n = Number(v);
+        if (!Number.isFinite(n) || n <= 0 || n > 1440) throw new Error(`无效 --ttl 分钟数: ${v}（范围 1–1440）`);
+        opts.ttlMinutes = Math.trunc(n);
+        break;
+      }
+      case '--panel-only':
+        opts.panelOnly = true;
         break;
       case '-h': case '--help':
         opts.help = true;
@@ -383,12 +402,140 @@ async function cmdMode(opts, stateDir) {
     throw new Error('用法: localmcp mode <readonly|write|full>');
   }
   const runtime = requireRuntime(stateDir);
-  const res = await adminApi(runtime, 'POST', '/api/mode', { mode: target });
+  const res = await adminApi(runtime, 'POST', '/api/mode', {
+    mode: target,
+    ...(opts.ttlMinutes ? { ttlMinutes: opts.ttlMinutes } : {}),
+  });
   const d = res.data;
   console.log(`权限模式已切换为 ${d.mode}；可用工具: ${(d.tools || []).join(', ')}`);
+  if (d.elevationExpiresAt) {
+    console.log(`⏱️  临时放权将于 ${new Date(d.elevationExpiresAt).toLocaleTimeString('zh-CN', { hour12: false })} 自动恢复为只读模式。`);
+  }
   if (d.mode === 'full') {
     console.log('⚠️  完整模式：网页 AI 现在可以以你的用户身份执行任意本机命令，请确认你信任当前连接方。');
   }
+}
+
+async function cmdPauseResumeKill(action, stateDir) {
+  const runtime = requireRuntime(stateDir);
+  if (action === 'pause') {
+    await adminApi(runtime, 'POST', '/api/mcp/pause', {});
+    console.log('MCP 服务已暂停响应（托管隧道保持在线，公网地址不变）。运行 localmcp resume 恢复。');
+  } else if (action === 'resume') {
+    await adminApi(runtime, 'POST', '/api/mcp/resume', {});
+    console.log('MCP 服务已恢复响应。');
+  } else {
+    const res = await adminApi(runtime, 'POST', '/api/mcp/kill-switch', {});
+    const d = res.data || {};
+    console.log(`🚨 已触发紧急熔断：暂停 MCP、中止 ${d.aborted || 0} 个在途任务、拒绝 ${d.denied || 0} 个待审批请求并已恢复为只读安全模式。`);
+  }
+}
+
+async function cmdDaemon(opts, stateDir, rawArgv) {
+  const action = String(opts.positionals[0] || '').trim().toLowerCase();
+  if (!['start', 'stop', 'status', 'logs'].includes(action)) {
+    throw new Error('用法: localmcp daemon <start|stop|status|logs>');
+  }
+  const logFile = path.join(stateDir, 'daemon.log');
+
+  if (action === 'logs') {
+    if (!fs.existsSync(logFile)) {
+      console.log(`尚无后台日志文件：${logFile}`);
+      return;
+    }
+    const lines = fs.readFileSync(logFile, 'utf8').split(/\r?\n/);
+    console.log(lines.slice(-80).join('\n'));
+    return;
+  }
+
+  if (action === 'status') {
+    const rt = readRuntimeState(stateDir);
+    if (!rt) {
+      console.log('LocalMCP 后台服务未运行。');
+      return;
+    }
+    try {
+      const res = await adminApi(rt, 'GET', '/api/status');
+      const d = res.data;
+      console.log(`LocalMCP 后台运行中 (pid=${rt.pid}, panel=${rt.port}, mcp=${d.mcp && d.mcp.running ? (d.mcp.paused ? '已暂停' : '运行中') : '未启动'})`);
+      if (d.tunnel && d.tunnel.publicMcpUrl) console.log(`公网 MCP URL: ${d.tunnel.publicMcpUrl}`);
+      console.log(`管理后台    : http://127.0.0.1:${rt.port}/panel#token=${rt.adminToken}`);
+      console.log(`后台日志    : ${logFile}`);
+    } catch (err) {
+      console.log(`检测到残留 runtime.json (pid=${rt.pid}) 但无法连接：${err.message}`);
+    }
+    return;
+  }
+
+  if (action === 'stop') {
+    const rt = readRuntimeState(stateDir);
+    if (!rt) {
+      console.log('LocalMCP 后台服务当前未运行。');
+      return;
+    }
+    try {
+      await adminApi(rt, 'POST', '/api/host/shutdown', {});
+      console.log(`已向 LocalMCP (pid=${rt.pid}) 发送优雅关闭指令。`);
+    } catch (_) {
+      try {
+        process.kill(rt.pid, 'SIGTERM');
+        console.log(`已终止进程 pid=${rt.pid}。`);
+      } catch (killErr) {
+        throw new Error(`停止后台服务失败: ${killErr.message}`);
+      }
+    }
+    return;
+  }
+
+  // action === 'start'
+  const existing = readRuntimeState(stateDir);
+  if (existing) {
+    try {
+      await adminApi(existing, 'GET', '/api/status');
+      console.log(`LocalMCP 已经在后台运行 (pid=${existing.pid})：http://127.0.0.1:${existing.port}/panel#token=${existing.adminToken}`);
+      return;
+    } catch (_) { /* stale runtime.json, continue */ }
+  }
+
+  fs.mkdirSync(stateDir, { recursive: true });
+  const outFd = fs.openSync(logFile, 'a');
+  const cliFile = fileURLToPath(import.meta.url);
+  // Strip `daemon` and `start` and `--panel-only` from rawArgv and forward remaining flags
+  const forwardArgs = [];
+  let skippedDaemon = false;
+  let skippedSub = false;
+  for (const a of rawArgv) {
+    if (!skippedDaemon && a === 'daemon') { skippedDaemon = true; continue; }
+    if (skippedDaemon && !skippedSub && a === 'start') { skippedSub = true; continue; }
+    if (a === '--panel-only') continue;
+    forwardArgs.push(a);
+  }
+  const childArgs = [cliFile, opts.panelOnly ? 'panel' : 'start', ...forwardArgs];
+  const child = spawn(process.execPath, childArgs, {
+    detached: true,
+    windowsHide: true,
+    stdio: ['ignore', outFd, outFd],
+  });
+  child.unref();
+  try { fs.closeSync(outFd); } catch (_) { /* ignore */ }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let rt = null;
+  for (let i = 0; i < 80; i++) {
+    await sleep(100);
+    const cand = readRuntimeState(stateDir);
+    if (cand && cand.pid === child.pid) {
+      rt = cand;
+      break;
+    }
+  }
+  if (!rt) {
+    console.log(`已拉起后台进程 (pid=${child.pid})，但尚未检测到就绪状态，请查看日志：${logFile}`);
+    return;
+  }
+  console.log(`LocalMCP 已在后台启动 (pid=${rt.pid})`);
+  console.log(`管理后台: http://127.0.0.1:${rt.port}/panel#token=${rt.adminToken}`);
+  console.log(`后台日志: ${logFile}`);
 }
 
 async function cmdReconnect(opts, stateDir) {
@@ -409,13 +556,16 @@ async function cmdProtection(opts, stateDir, feature) {
   const enabled = parseProtectionToggle(target);
   if (enabled === null) throw new Error(`用法: localmcp ${feature} <on|off>`);
   const runtime = requireRuntime(stateDir);
-  const body = feature === 'sandbox' ? { sandbox: enabled } : { sensitiveFilter: enabled };
+  const body = {
+    ...(feature === 'sandbox' ? { sandbox: enabled } : { sensitiveFilter: enabled }),
+    ...(opts.ttlMinutes ? { ttlMinutes: opts.ttlMinutes } : {}),
+  };
   const res = await adminApi(runtime, 'POST', '/api/protection', body);
   const d = res.data;
   if (feature === 'sandbox') {
-    console.log(`路径沙箱已${d.sandboxEnabled ? '开启' : '关闭'}。${d.sandboxEnabled ? '' : ' 文件工具现在可以访问任意本机路径（仍受敏感过滤约束，除非也已关闭）。'}`);
+    console.log(`路径沙箱已${d.sandboxEnabled ? '开启' : '关闭（仅本次会话生效，重启自动恢复）'}。${d.sandboxEnabled ? '' : ' 文件工具现在可以访问任意本机路径（仍受敏感过滤约束，除非也已关闭）。'}`);
   } else {
-    console.log(`敏感路径过滤已${d.sensitiveFilter ? '开启' : '关闭'}。${d.sensitiveFilter ? '' : ' 警告：网页 AI 现在可以读取 .env、私钥以及 LocalMCP 状态目录中的 Owner Token/OAuth 数据/管理令牌。'}`);
+    console.log(`敏感路径过滤已${d.sensitiveFilter ? '开启' : '关闭（仅本次会话生效，重启自动恢复）'}。${d.sensitiveFilter ? '' : ' 警告：网页 AI 现在可以读取 .env、私钥以及 LocalMCP 状态目录中的 Owner Token/OAuth 数据/管理令牌。'}`);
   }
 }
 
@@ -482,6 +632,11 @@ async function cmdDoctor(opts, stateDir) {
   const ssh = hasCommand('ssh');
   add('ssh', ssh ? 'PASS' : 'WARN', ssh || '未找到 ssh（若使用外部自建 FRP 可忽略）');
 
+  const ts = detectTailscaleStatus();
+  add('tailscale', ts.loggedIn ? 'PASS' : 'INFO', ts.installed
+    ? (ts.loggedIn ? `${ts.publicBaseUrl}（支持 Tailscale Funnel 永久固定域名）` : `${ts.binPath}（未登录或未启动）`)
+    : '未安装（可选，用于免费固定域名 Tailscale Funnel）');
+
   if (opts.json) {
     console.log(JSON.stringify({ checks, workspaceDir, stateDir }, null, 2));
   } else {
@@ -522,6 +677,15 @@ async function main() {
       case 'mcp':
         if (opts.positionals.length !== 1) throw new Error('用法: localmcp mcp <start|stop|restart>');
         await cmdMcp(opts, stateDir);
+        return;
+      case 'daemon':
+        if (opts.positionals.length !== 1) throw new Error('用法: localmcp daemon <start|stop|status|logs>');
+        await cmdDaemon(opts, stateDir, process.argv.slice(2));
+        return;
+      case 'pause':
+      case 'resume':
+      case 'kill':
+        await cmdPauseResumeKill(opts.command, stateDir);
         return;
       case 'use':
         if (opts.positionals.length > 1) throw new Error('用法: localmcp use [目录]');

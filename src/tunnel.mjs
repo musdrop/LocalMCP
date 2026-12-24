@@ -14,6 +14,7 @@ export const QUICK_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 // Do NOT match bare localhost.run hostnames such as admin.localhost.run (the
 // SSH banner advertises the account portal at admin.localhost.run).
 export const SSH_URL_RE = /https:\/\/[a-z0-9][a-z0-9.-]*\.lhr\.life/i;
+export const TAILSCALE_URL_RE = /https:\/\/[a-z0-9][a-z0-9.-]*\.ts\.net(?::\d+)?/i;
 
 function downloadAssetForPlatform() {
   const plat = process.platform;
@@ -560,6 +561,237 @@ export class SshTunnelManager {
       proc.once('exit', finish);
       proc.once('close', finish);
       try { proc.kill('SIGTERM'); } catch (_) { finish(); return; }
+      setTimeout(() => { if (!done) { try { proc.kill('SIGKILL'); } catch (_) {} } }, 1500);
+      setTimeout(finish, 2500);
+    });
+  }
+}
+
+export function findInstalledTailscale(customBin) {
+  const candidates = [];
+  if (typeof customBin === 'string' && customBin.trim()) candidates.push(customBin.trim());
+  if (process.env.LOCALMCP_TAILSCALE_BIN && String(process.env.LOCALMCP_TAILSCALE_BIN).trim()) {
+    candidates.push(String(process.env.LOCALMCP_TAILSCALE_BIN).trim());
+  }
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  const whichCmd = process.platform === 'win32' ? 'where.exe' : 'which';
+  try {
+    const res = spawnSync(whichCmd, ['tailscale'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+    if (res.status === 0 && res.stdout) {
+      const first = res.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+      if (first && fs.existsSync(first)) return first;
+    }
+  } catch (_) { /* ignore */ }
+  const known = process.platform === 'win32'
+    ? ['C:\\Program Files\\Tailscale\\tailscale.exe', 'C:\\Program Files (x86)\\Tailscale\\tailscale.exe']
+    : (process.platform === 'darwin'
+      ? ['/Applications/Tailscale.app/Contents/MacOS/Tailscale', '/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale']
+      : ['/usr/bin/tailscale', '/usr/local/bin/tailscale']);
+  for (const p of known) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+export function detectTailscaleStatus(customBin) {
+  const bin = findInstalledTailscale(customBin);
+  if (!bin) return { installed: false, binPath: null, loggedIn: false, dnsName: null, publicBaseUrl: null };
+  try {
+    const res = spawnSync(bin, ['status', '--json'], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+    if (res.status !== 0 || !res.stdout) {
+      return { installed: true, binPath: bin, loggedIn: false, dnsName: null, publicBaseUrl: null, error: (res.stderr || '').trim().slice(0, 200) || null };
+    }
+    const data = JSON.parse(res.stdout);
+    const rawDns = data && data.Self && typeof data.Self.DNSName === 'string'
+      ? data.Self.DNSName.replace(/\.+$/, '')
+      : '';
+    const state = (data && data.BackendState) || '';
+    const loggedIn = state === 'Running' && Boolean(rawDns);
+    return {
+      installed: true,
+      binPath: bin,
+      backendState: state,
+      loggedIn,
+      dnsName: rawDns || null,
+      publicBaseUrl: rawDns ? `https://${rawDns}` : null,
+    };
+  } catch (err) {
+    return { installed: true, binPath: bin, loggedIn: false, dnsName: null, publicBaseUrl: null, error: String((err && err.message) || err) };
+  }
+}
+
+/**
+ * Tailscale Funnel manager: exposes 127.0.0.1:<targetPort> on a permanent free
+ * HTTPS hostname (https://<node>.<tailnet>.ts.net) using `tailscale funnel`.
+ */
+export class TailscaleTunnelManager {
+  constructor({ stateDir, log = () => {} }) {
+    this.stateDir = stateDir;
+    this.log = log;
+    this.proc = null;
+    this.binaryPath = null;
+    this.publicBaseUrl = null;
+    this.startedAt = null;
+    this.starting = false;
+    this.lastError = null;
+    this.lastExitCode = null;
+    this.recentLogs = [];
+    this.startPromise = null;
+  }
+
+  isRunning() {
+    return !!(this.proc && this.proc.exitCode === null && this.proc.signalCode === null && !this.proc.killed);
+  }
+
+  _appendLog(line) {
+    const clean = String(line || '').trim();
+    if (!clean) return;
+    this.recentLogs.push(clean.slice(0, 300));
+    if (this.recentLogs.length > 30) this.recentLogs.shift();
+  }
+
+  getStatus() {
+    const running = this.isRunning();
+    return {
+      running,
+      starting: this.starting,
+      mode: 'tailscale',
+      provider: 'tailscale-funnel',
+      pid: running && this.proc ? this.proc.pid : null,
+      startedAt: running ? this.startedAt : null,
+      binaryPath: this.binaryPath || findInstalledTailscale(),
+      publicBaseUrl: running ? this.publicBaseUrl : null,
+      lastError: this.lastError,
+      lastExitCode: this.lastExitCode,
+    };
+  }
+
+  async start({ targetPort, tailscaleBin, publicUrl } = {}) {
+    if (this.isRunning()) return { ok: true, data: this.getStatus() };
+    if (this.startPromise) return this.startPromise;
+
+    this.startPromise = (async () => {
+      this.starting = true;
+      this.lastError = null;
+      this.lastExitCode = null;
+      this.publicBaseUrl = null;
+      this.recentLogs = [];
+
+      const status = detectTailscaleStatus(tailscaleBin);
+      if (!status.installed || !status.binPath) {
+        this.starting = false;
+        this.lastError = '未检测到 tailscale CLI，请先安装并登录 Tailscale（https://tailscale.com）并在后台启用 Funnel。';
+        return { ok: false, status: 500, error: { code: 'TAILSCALE_UNAVAILABLE', message: this.lastError } };
+      }
+      this.binaryPath = status.binPath;
+      const fallbackPublic = normalizePublicUrl(publicUrl || status.publicBaseUrl || '');
+
+      let child;
+      try {
+        child = spawn(status.binPath, ['funnel', String(targetPort)], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+      } catch (e) {
+        this.starting = false;
+        this.lastError = String((e && e.message) || e);
+        return { ok: false, status: 500, error: { code: 'TAILSCALE_SPAWN_FAILED', message: '启动 tailscale funnel 失败: ' + this.lastError } };
+      }
+
+      this.proc = child;
+      this.startedAt = Date.now();
+
+      let readyResolve;
+      const readyPromise = new Promise((r) => { readyResolve = r; });
+      let readySettled = false;
+      const markReady = (val) => {
+        if (readySettled) return;
+        readySettled = true;
+        readyResolve(val);
+      };
+
+      const onOutput = (chunk) => {
+        const text = chunk.toString('utf8');
+        for (const rawLine of text.split(/\r?\n/)) {
+          const line = rawLine.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
+          if (!line.trim()) continue;
+          this._appendLog(line);
+          const m = line.match(TAILSCALE_URL_RE);
+          if (m && !this.publicBaseUrl) {
+            this.publicBaseUrl = normalizePublicUrl(m[0]);
+            if (this.publicBaseUrl) markReady({ ok: true });
+          } else if (/available on the internet|funnel started|press ctrl\+c/i.test(line) && fallbackPublic) {
+            this.publicBaseUrl = fallbackPublic;
+            markReady({ ok: true });
+          }
+        }
+      };
+      child.stdout.on('data', onOutput);
+      child.stderr.on('data', onOutput);
+
+      child.on('error', (err) => {
+        this.lastError = String((err && err.message) || err);
+        if (this.proc === child) this.proc = null;
+        markReady({ ok: false, reason: this.lastError });
+      });
+
+      child.on('exit', (code, signal) => {
+        this.lastExitCode = code != null ? code : signal;
+        if (this.proc === child) {
+          this.proc = null;
+          this.startedAt = null;
+        }
+        if (!readySettled) {
+          const tail = this.recentLogs.slice(-3).join(' | ');
+          this.lastError = `tailscale funnel 提前退出 (${this.lastExitCode})${tail ? ': ' + tail : ''}`;
+          markReady({ ok: false, reason: this.lastError });
+        }
+      });
+
+      const waitMs = 15000;
+      const timeoutTimer = setTimeout(() => {
+        if (this.isRunning() && fallbackPublic) {
+          this.publicBaseUrl = fallbackPublic;
+          markReady({ ok: true });
+        } else {
+          markReady({ ok: false, reason: '等待 Tailscale Funnel 就绪超时（请确认已在 Tailscale 控制台启用 Funnel 与 MagicDNS）' });
+        }
+      }, waitMs);
+
+      const outcome = await readyPromise;
+      clearTimeout(timeoutTimer);
+      this.starting = false;
+
+      if (!outcome.ok) {
+        await this.stop();
+        this.lastError = outcome.reason || '启动 Tailscale Funnel 失败';
+        return { ok: false, status: 500, error: { code: 'TAILSCALE_FUNNEL_FAILED', message: this.lastError } };
+      }
+      return { ok: true, data: this.getStatus() };
+    })();
+
+    try {
+      return await this.startPromise;
+    } finally {
+      this.startPromise = null;
+    }
+  }
+
+  async stop() {
+    const proc = this.proc;
+    this.proc = null;
+    this.startedAt = null;
+    this.publicBaseUrl = null;
+    this.starting = false;
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      proc.once('exit', finish);
+      proc.once('close', finish);
+      try { proc.kill('SIGINT'); } catch (_) { try { proc.kill('SIGTERM'); } catch (__) { finish(); return; } }
       setTimeout(() => { if (!done) { try { proc.kill('SIGKILL'); } catch (_) {} } }, 1500);
       setTimeout(finish, 2500);
     });

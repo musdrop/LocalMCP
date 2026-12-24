@@ -1,6 +1,6 @@
 // LocalMCP Admin Dashboard main application shell, router, icons, theme, and MCP lifecycle controls.
 
-import { apiRequest, readStoredToken, saveStoredToken, el, createIcon } from './api.js';
+import { apiRequest, readStoredToken, saveStoredToken, el, createIcon, copyText, renderDiffBlock, formatRemaining, openLocalFolderPicker } from './api.js';
 import { renderOverviewView } from './views/overview.js';
 import { renderNetworkView } from './views/network.js';
 import { renderWorkspaceView } from './views/workspace.js';
@@ -26,6 +26,9 @@ const state = {
   status: null,
   busy: false,
   pollTimer: null,
+  sseAbort: null,
+  sseConnected: false,
+  dismissedChangedAt: 0,
 };
 
 function mountNavIcons() {
@@ -106,16 +109,17 @@ function syncGlobalChrome() {
 
   const mcp = st.mcp || {};
   const running = mcp.running === true;
+  const paused = running && mcp.paused === true;
   const pill = $('globalMcpPill');
   const dot = $('miniStatusDot');
   const miniText = $('miniStatusText');
   const miniSub = $('miniStatusSub');
 
   if (running) {
-    pill.className = 'pill ok';
-    pill.textContent = `运行中 :${mcp.port}`;
-    dot.className = 'status-dot running';
-    miniText.textContent = 'MCP 运行中';
+    pill.className = paused ? 'pill warn' : 'pill ok';
+    pill.textContent = paused ? `已暂停 :${mcp.port}` : `运行中 :${mcp.port}`;
+    dot.className = paused ? 'status-dot warn' : 'status-dot running';
+    miniText.textContent = paused ? 'MCP 已暂停（隧道在线）' : 'MCP 运行中';
     miniSub.textContent = (st.tunnel && st.tunnel.publicMcpUrl) || mcp.endpointUrl || `127.0.0.1:${mcp.port}`;
   } else if (mcp.state === 'starting' || mcp.state === 'stopping') {
     pill.className = 'pill warn';
@@ -138,11 +142,16 @@ function syncGlobalChrome() {
   }
 
   $('btnGlobalStart').hidden = running;
+  $('btnGlobalPause').hidden = !running;
   $('btnGlobalRestart').hidden = !running;
   $('btnGlobalStop').hidden = !running;
+  $('btnGlobalKill').hidden = !running;
   $('btnGlobalStart').disabled = state.busy;
+  $('btnGlobalPause').disabled = state.busy;
+  $('btnGlobalPause').textContent = paused ? '恢复' : '暂停';
   $('btnGlobalRestart').disabled = state.busy;
   $('btnGlobalStop').disabled = state.busy;
+  $('btnGlobalKill').disabled = state.busy;
 
   const pendingMcp = st.pendingMcpRestart || [];
   const pendingBanner = $('pendingBanner');
@@ -156,6 +165,181 @@ function syncGlobalChrome() {
 
   const pendingPanel = st.pendingPanelRestart || [];
   $('panelRestartBanner').hidden = pendingPanel.length === 0;
+
+  const changed = st.tunnelUrlChanged;
+  const changedBanner = $('tunnelChangedBanner');
+  if (changed && changed.publicMcpUrl && changed.changedAt && changed.changedAt !== state.dismissedChangedAt) {
+    $('tunnelChangedUrl').textContent = changed.publicMcpUrl;
+    changedBanner.hidden = false;
+  } else {
+    changedBanner.hidden = true;
+  }
+
+  renderLiveBanners();
+}
+
+function renderLiveBanners() {
+  const st = state.status;
+  const host = $('liveApprovalHost');
+  const actBar = $('liveActivityBar');
+  if (!st || !host || !actBar) return;
+
+  const cards = [];
+
+  // 1. Pending OAuth one-click approval cards
+  const pendingOAuth = Array.isArray(st.pendingOAuth) ? st.pendingOAuth : [];
+  for (const item of pendingOAuth) {
+    cards.push(el('div', { className: 'approval-card oauth-card' },
+      el('div', { className: 'approval-head' },
+        el('div', { className: 'title-row' },
+          el('span', { className: 'pill info', text: 'OAuth 授权请求' }),
+          el('strong', { text: `${item.clientName || item.clientId} 请求连接本地工作区` })
+        ),
+        el('span', { className: 'muted-sm', text: `当前模式：${st.mode} · 剩余 ${formatRemaining(item.expiresAt)}` })
+      ),
+      el('div', { className: 'muted-sm mono break-all', text: `回调地址：${item.redirectUri}` }),
+      el('div', { className: 'approval-foot' },
+        el('span', { className: 'muted-sm', text: '点击一键批准后，浏览器同意页将自动跳转完成授权，无需复制粘贴 48 位 Owner Token。' }),
+        el('div', { className: 'btn-row' },
+          el('button', {
+            className: 'btn danger-ghost sm',
+            type: 'button',
+            text: '拒绝',
+            onClick: async () => {
+              try {
+                await apiRequest('POST', '/api/oauth/pending/resolve', { nonce: item.nonce, decision: 'deny' });
+                toast(`已拒绝 ${item.clientName} 的授权请求`, 'warn');
+                await refresh({ rerender: state.route === 'oauth' });
+              } catch (err) { toast(err.message, 'err'); }
+            },
+          }),
+          el('button', {
+            className: 'btn primary sm',
+            type: 'button',
+            text: '一键批准',
+            onClick: async () => {
+              try {
+                await apiRequest('POST', '/api/oauth/pending/resolve', { nonce: item.nonce, decision: 'approve' });
+                toast(`已一键批准 ${item.clientName}`, 'ok');
+                await refresh({ rerender: state.route === 'oauth' || state.route === 'overview' });
+              } catch (err) { toast(err.message, 'err'); }
+            },
+          })
+        )
+      )
+    ));
+  }
+
+  // 2. Pending Human-in-the-Loop tool approval cards
+  const pendingApprovals = Array.isArray(st.pendingApprovals) ? st.pendingApprovals : [];
+  for (const reqItem of pendingApprovals) {
+    const reasonInput = el('input', {
+      type: 'text',
+      className: 'approval-reason',
+      placeholder: '可选：拒绝时附一句修改意见返回给网页 AI…',
+    });
+    cards.push(el('div', { className: 'approval-card' },
+      el('div', { className: 'approval-head' },
+        el('div', { className: 'title-row' },
+          el('span', { className: 'pill warn', text: '等待本地审批' }),
+          el('strong', { className: 'mono', text: reqItem.tool }),
+          reqItem.clientName ? el('span', { className: 'pill', text: reqItem.clientName }) : null
+        ),
+        el('span', { className: 'muted-sm', text: `剩余 ${formatRemaining(reqItem.expiresAt)}` })
+      ),
+      el('div', { className: 'mono muted-sm break-all', text: reqItem.argsSummary }),
+      reqItem.command
+        ? el('pre', { className: 'code-box', text: `$ ${reqItem.command}\n(cwd: ${reqItem.cwd || reqItem.workspace})` })
+        : (reqItem.diffPreview ? renderDiffBlock(reqItem.diffPreview) : null),
+      el('div', { className: 'approval-foot' },
+        reasonInput,
+        el('div', { className: 'btn-row' },
+          el('button', {
+            className: 'btn danger-ghost sm',
+            type: 'button',
+            text: '拒绝',
+            onClick: async () => {
+              try {
+                await apiRequest('POST', '/api/approvals/resolve', { id: reqItem.id, decision: 'deny', reason: reasonInput.value.trim() });
+                toast(`已拒绝 ${reqItem.tool}`, 'warn');
+              } catch (err) { toast(err.message, 'err'); }
+            },
+          }),
+          el('button', {
+            className: 'btn primary sm',
+            type: 'button',
+            text: '允许执行',
+            onClick: async () => {
+              try {
+                await apiRequest('POST', '/api/approvals/resolve', { id: reqItem.id, decision: 'approve' });
+                toast(`已批准执行 ${reqItem.tool}`, 'ok');
+              } catch (err) { toast(err.message, 'err'); }
+            },
+          })
+        )
+      )
+    ));
+  }
+
+  host.replaceChildren(...cards);
+  host.hidden = cards.length === 0;
+
+  // 3. In-flight active tool calls bar
+  const active = Array.isArray(st.activeCalls) ? st.activeCalls : [];
+  if (active.length === 0) {
+    actBar.hidden = true;
+    actBar.replaceChildren();
+  } else {
+    actBar.replaceChildren(
+      el('span', { className: 'muted-sm', text: `⚡ 正在执行 (${active.length})：` }),
+      ...active.map((c) => el('span', { className: 'activity-chip' },
+        el('span', { className: 'pulse-dot' }),
+        el('span', { className: 'mono', text: `${c.tool}` }),
+        el('span', { className: 'muted-sm', text: c.argsSummary ? c.argsSummary.slice(0, 48) : '' }),
+        c.canAbort
+          ? el('button', {
+              className: 'btn danger-ghost sm',
+              type: 'button',
+              text: '终止',
+              onClick: async () => {
+                try {
+                  await apiRequest('POST', '/api/activity/abort', { auditId: c.auditId });
+                  toast(`已请求终止 ${c.tool}`, 'warn');
+                } catch (err) { toast(err.message, 'err'); }
+              },
+            })
+          : null
+      ))
+    );
+    actBar.hidden = false;
+  }
+}
+
+async function restoreSnapshotWithConfirm(snapshotId) {
+  const ok = await confirmDialog('回滚此次文件修改？', `将把快照 ${snapshotId} 涉及的文件恢复为 AI 修改前的原始字节内容。`);
+  if (!ok) return false;
+  try {
+    const res = await apiRequest('POST', '/api/snapshots/restore', { snapshotId, force: false });
+    toast(`已回滚 ${res.restored ? res.restored.length : 1} 个文件`, 'ok');
+    await refresh({ rerender: true });
+    return true;
+  } catch (err) {
+    if (err && err.code === 'SNAPSHOT_CONFLICT') {
+      const forceOk = await confirmDialog('检测到文件后续改动，是否强制回滚？', err.message);
+      if (!forceOk) return false;
+      try {
+        const res2 = await apiRequest('POST', '/api/snapshots/restore', { snapshotId, force: true });
+        toast(`已强制回滚 ${res2.restored ? res2.restored.length : 1} 个文件`, 'warn');
+        await refresh({ rerender: true });
+        return true;
+      } catch (err2) {
+        toast(`回滚失败：${err2.message}`, 'err');
+        return false;
+      }
+    }
+    toast(`回滚失败：${err.message}`, 'err');
+    return false;
+  }
 }
 
 function parseRouteFromHash() {
@@ -194,6 +378,10 @@ function renderCurrentView() {
     refresh,
     navigate,
     controlMcp,
+    pauseOrResumeMcp,
+    triggerKillSwitch,
+    openFolderPicker: (opts) => openLocalFolderPicker(ctx, opts),
+    restoreSnapshot: restoreSnapshotWithConfirm,
   };
   def.render($('viewRoot'), ctx);
 }
@@ -236,6 +424,133 @@ async function controlMcp(action) {
   }
 }
 
+async function pauseOrResumeMcp() {
+  if (state.busy || !state.status || !state.status.mcp || !state.status.mcp.running) return;
+  const paused = state.status.mcp.paused === true;
+  state.busy = true;
+  syncGlobalChrome();
+  try {
+    const res = await apiRequest('POST', paused ? '/api/mcp/resume' : '/api/mcp/pause', {});
+    if (res && res.status) state.status = res.status;
+    toast(paused ? 'MCP 已恢复响应' : 'MCP 已暂停响应（托管隧道保持在线，公网地址不变）', paused ? 'ok' : 'warn');
+    syncGlobalChrome();
+    if (state.route === 'overview') renderCurrentView();
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    state.busy = false;
+    syncGlobalChrome();
+  }
+}
+
+async function triggerKillSwitch() {
+  const ok = await confirmDialog(
+    '触发紧急熔断（Kill Switch）？',
+    '将立即中止所有在途命令与工具调用、暂停 MCP 响应（隧道不断线）、拒绝全部待审批请求，并强制切回只读安全模式。'
+  );
+  if (!ok) return;
+  state.busy = true;
+  syncGlobalChrome();
+  try {
+    const res = await apiRequest('POST', '/api/mcp/kill-switch', {});
+    if (res && res.status) state.status = res.status;
+    toast(`🚨 已熔断：中止 ${res.aborted || 0} 个任务并切回只读模式`, 'warn');
+    syncGlobalChrome();
+    renderCurrentView();
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    state.busy = false;
+    syncGlobalChrome();
+  }
+}
+
+async function connectEventStream() {
+  if (state.sseAbort) {
+    try { state.sseAbort.abort(); } catch (_) { /* ignore */ }
+  }
+  const token = readStoredToken();
+  if (!token) return;
+  const controller = new AbortController();
+  state.sseAbort = controller;
+  try {
+    const res = await fetch('/api/events', {
+      method: 'GET',
+      headers: { 'x-localmcp-admin': token, Accept: 'text/event-stream' },
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
+    if (!res.ok || !res.body) return;
+    state.sseConnected = true;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buf = '';
+    let curEvent = 'message';
+    let curData = [];
+
+    const dispatch = (evtName, raw) => {
+      if (!raw) return;
+      let parsed;
+      try { parsed = JSON.parse(raw); } catch (_) { return; }
+      if (evtName === 'status') {
+        const prevRunning = state.status && state.status.mcp && state.status.mcp.running;
+        const prevPaused = state.status && state.status.mcp && state.status.mcp.paused;
+        state.status = parsed;
+        syncGlobalChrome();
+        if (state.route === 'overview' && (prevRunning !== (parsed.mcp && parsed.mcp.running) || prevPaused !== (parsed.mcp && parsed.mcp.paused))) {
+          renderCurrentView();
+        }
+      } else if (evtName === 'activity') {
+        if (state.status) state.status.activeCalls = Array.isArray(parsed) ? parsed : [];
+        renderLiveBanners();
+      } else if (evtName === 'approvals') {
+        if (state.status) state.status.pendingApprovals = Array.isArray(parsed) ? parsed : [];
+        renderLiveBanners();
+        if (Array.isArray(parsed) && parsed.length > 0) toast(`有 ${parsed.length} 条工具调用等待本地审批`, 'warn');
+      } else if (evtName === 'oauth_pending') {
+        if (state.status) state.status.pendingOAuth = Array.isArray(parsed) ? parsed : [];
+        renderLiveBanners();
+        if (Array.isArray(parsed) && parsed.length > 0) toast('检测到新的网页 AI OAuth 连接授权请求', 'ok');
+      } else if (evtName === 'tunnel_url_changed') {
+        if (state.status) state.status.tunnelUrlChanged = parsed;
+        syncGlobalChrome();
+        toast('随机隧道重连后公网地址已变更，请更新网页 AI 连接器', 'warn');
+      } else if (evtName === 'audit') {
+        window.dispatchEvent(new CustomEvent('localmcp:audit', { detail: parsed }));
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (line === '') {
+          if (curData.length) dispatch(curEvent, curData.join('\n'));
+          curEvent = 'message';
+          curData = [];
+        } else if (line.startsWith('event:')) {
+          curEvent = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          curData.push(line.slice(5).trim());
+        }
+      }
+    }
+  } catch (_) {
+    /* reconnect below */
+  } finally {
+    state.sseConnected = false;
+    if (state.sseAbort === controller) {
+      setTimeout(() => {
+        if ($('authGate').hidden) connectEventStream();
+      }, 3000);
+    }
+  }
+}
+
 function bindEvents() {
   window.addEventListener('hashchange', () => {
     readStoredToken();
@@ -253,9 +568,21 @@ function bindEvents() {
 
   $('btnRefresh').addEventListener('click', () => refresh({ rerender: true }));
   $('btnGlobalStart').addEventListener('click', () => controlMcp('start'));
+  $('btnGlobalPause').addEventListener('click', () => pauseOrResumeMcp());
   $('btnGlobalRestart').addEventListener('click', () => controlMcp('restart'));
   $('btnGlobalStop').addEventListener('click', () => controlMcp('stop'));
+  $('btnGlobalKill').addEventListener('click', () => triggerKillSwitch());
   $('btnApplyRestart').addEventListener('click', () => controlMcp('restart'));
+  $('btnCopyChangedUrl').addEventListener('click', () => {
+    const url = state.status && state.status.tunnelUrlChanged && state.status.tunnelUrlChanged.publicMcpUrl;
+    if (url) copyText(url, toast, '已复制新的公网 MCP 地址');
+  });
+  $('btnDismissChangedUrl').addEventListener('click', () => {
+    if (state.status && state.status.tunnelUrlChanged) {
+      state.dismissedChangedAt = state.status.tunnelUrlChanged.changedAt || Date.now();
+    }
+    $('tunnelChangedBanner').hidden = true;
+  });
 
   $('btnOpenNav').addEventListener('click', () => $('sidebar').classList.add('open'));
   $('btnCloseNav').addEventListener('click', () => $('sidebar').classList.remove('open'));
@@ -272,6 +599,7 @@ function bindEvents() {
     if (ok) {
       $('authTokenInput').value = '';
       toast('验证成功，已进入 LocalMCP 管理后台', 'ok');
+      connectEventStream();
     }
   };
   $('btnAuthSubmit').addEventListener('click', submitAuth);
@@ -286,10 +614,11 @@ async function boot() {
   readStoredToken();
   state.route = parseRouteFromHash();
   bindEvents();
-  await refresh({ rerender: true });
+  const ok = await refresh({ rerender: true });
+  if (ok) connectEventStream();
 
   state.pollTimer = setInterval(async () => {
-    if (document.hidden || !$('authGate').hidden || state.busy) return;
+    if (document.hidden || !$('authGate').hidden || state.busy || state.sseConnected) return;
     const prevRunning = state.status && state.status.mcp && state.status.mcp.running;
     try {
       const data = await apiRequest('GET', '/api/status');
@@ -300,7 +629,7 @@ async function boot() {
         renderCurrentView();
       }
     } catch (_) { /* ignore transient background poll errors */ }
-  }, 6000);
+  }, 10000);
 }
 
 boot();

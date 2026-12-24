@@ -96,8 +96,10 @@
         <div class="topbar-right">
           <span id="globalMcpPill" class="pill">未启动</span>
           <button id="btnGlobalStart" class="btn primary sm" type="button">启动 MCP</button>
+          <button id="btnGlobalPause" class="btn sm" type="button" hidden title="暂停对外响应（不断开托管隧道）">暂停</button>
           <button id="btnGlobalRestart" class="btn sm" type="button" hidden>重启</button>
           <button id="btnGlobalStop" class="btn danger-ghost sm" type="button" hidden>停止</button>
+          <button id="btnGlobalKill" class="btn danger sm" type="button" hidden title="立即中止在途命令、暂停 MCP 并降级至只读安全模式">熔断</button>
           <span class="topbar-sep" aria-hidden="true"></span>
           <button id="btnRefresh" class="btn ghost sm" type="button" title="刷新状态">刷新</button>
           <button id="btnTheme" class="btn ghost sm" type="button" title="切换主题">深色</button>
@@ -106,6 +108,21 @@
 
       <div class="main-scroll">
         <div class="content">
+          <div id="liveApprovalHost" class="stack-sm live-host" hidden></div>
+
+          <div id="liveActivityBar" class="activity-bar" hidden></div>
+
+          <div id="tunnelChangedBanner" class="banner warn" hidden>
+            <div class="banner-body">
+              <strong>随机隧道已重连，公网 MCP 地址已变更</strong>
+              <span id="tunnelChangedUrl" class="mono"></span>
+            </div>
+            <div class="btn-row">
+              <button id="btnCopyChangedUrl" class="btn primary sm" type="button">复制新地址</button>
+              <button id="btnDismissChangedUrl" class="btn sm" type="button">知道了</button>
+            </div>
+          </div>
+
           <div id="pendingBanner" class="banner warn" hidden>
             <div class="banner-body">
               <strong id="pendingBannerTitle">配置已保存</strong>
@@ -137,6 +154,18 @@
     <div class="modal-actions">
       <button id="btnConfirmCancel" class="btn" type="button">取消</button>
       <button id="btnConfirmOk" class="btn danger" type="button">确认</button>
+    </div>
+  </dialog>
+
+  <dialog id="folderPickerDialog" class="modal modal-wide">
+    <div class="modal-head modal-head-row">
+      <h2>选择本地工作区目录</h2>
+      <button id="btnDirClose" class="icon-btn" type="button" aria-label="关闭">×</button>
+    </div>
+    <div id="dirPickerBody" class="stack-sm dir-picker-body"></div>
+    <div class="modal-actions">
+      <button id="btnDirCancel" class="btn" type="button">取消</button>
+      <button id="btnDirSelect" class="btn primary" type="button">设为当前工作区</button>
     </div>
   </dialog>
 

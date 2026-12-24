@@ -1,6 +1,6 @@
 {
   "name": "localmcp",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Turn your local workspace into a public MCP server for Web AI (Gemini, ChatGPT, Claude) — use your web AI subscription to read, edit, and run commands on your local computer. Zero dependencies, built-in OAuth 2.0 & Web Admin Panel.",
   "license": "MIT",
   "type": "module",
@@ -45,8 +45,7 @@
   "scripts": {
     "panel": "node src/cli.mjs",
     "start": "node src/cli.mjs start",
-    "test": "node --test test/tools.test.mjs test/advanced-tools.test.mjs test/tools-p1.test.mjs test/server.test.mjs test/app.test.mjs test/supervisor.test.mjs test/admin.test.mjs test/host.test.mjs test/cli.test.mjs"
+    "test": "node --test test/tools.test.mjs test/advanced-tools.test.mjs test/tools-p1.test.mjs test/server.test.mjs test/app.test.mjs test/supervisor.test.mjs test/admin.test.mjs test/host.test.mjs test/cli.test.mjs test/v03-features.test.mjs"
   },
   "dependencies": {}
 }
-

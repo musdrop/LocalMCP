@@ -32,9 +32,9 @@ Many AI subscription bundles split your usage across separate surfaces, leaving 
 - **Safe by Default, On-Demand Permissions**: Starts in `readonly` mode with both **workspace path sandboxing** and **sensitive-path filtering** (`.env*`, private keys, `.git`, cloud credentials, and state directory) enabled. Hot-switch between `readonly` / `write` / `full` anytime from the console or CLI; unsafe toggles are never persisted.
 - **Control Plane / Data Plane Separation**: The local Web Admin Console is pinned to loopback (`127.0.0.1:18765`), while the MCP server runs independently (`127.0.0.1:8766`). Tunnels and `frpc` forward only the MCP port — the admin panel is never exposed publicly and stays online when you start, stop, or reconfigure MCP.
 - **7-View Local Web Admin Console**: Overview, Network & Publishing, Workspace & Tools, Security & Protection, OAuth & Credentials, Logs & Audit, and System & Config — all settings persist to `~/.localmcp/config.json`.
-- **Flexible Public Publishing**: Zero-config tunnels out of the box (Cloudflare Quick Tunnel with `localhost.run` SSH fallback), plus first-class support for self-hosted FRP / Caddy / Nginx reverse proxies (with OAuth public Origin locking, live config snippet generator, and one-click reachability & isolation self-check).
-- **Restrained, Reliable Toolset**: 10 core workspace tools featuring strict UTF-8 validation, raw-byte SHA-256 optimistic locking, atomic writes, rollback-capable `apply_patch`, and worker-thread timeout isolation for search/find.
-- **Standard MCP + OAuth 2.0**: Built-in OAuth 2.0 server (dynamic client registration, PKCE, mandatory Owner Token consent, per-client & global revocation) supporting MCP `2024-11-05` and minimal `2026-07-28` compatibility.
+- **Flexible Public Publishing**: Zero-config tunnels out of the box (Cloudflare Quick Tunnel with `localhost.run` SSH fallback), first-class **Tailscale Funnel (free permanent `.ts.net` HTTPS domain)**, and self-hosted FRP / Caddy / Nginx reverse proxies (with OAuth public Origin locking, live config snippet generator, and one-click reachability & isolation self-check).
+- **Web-AI-Optimized Toolset (14 Tools)**: Adds batch reading (`read_many_files`), multimodal image inspection (`read_media`), safe read-only Git (`git_inspect`), full command log reader (`read_command_output`), multi-hunk edits, atomic file `move`, and search `contextLines` — backed by strict UTF-8 checks, raw-byte SHA-256 optimistic locking, **automatic pre-write snapshots with one-click rollback**, and optional **local-panel Human-in-the-Loop approval**.
+- **Standard MCP + OAuth 2.0**: Built-in OAuth 2.0 server (DCR, PKCE, bilingual consent page, **one-click local Admin Console approval**, per-client `maxMode` permission caps, caller audit attribution, and per-client/global revocation) supporting MCP `2024-11-05` and minimal `2026-07-28` compatibility.
 
 ## Documentation
 
@@ -78,7 +78,7 @@ Upon startup, the terminal prints your local Admin Console URL, Owner Token, and
 
 ```text
 ========================================================================
-  LocalMCP v0.2.1 — Local Admin Console + MCP Server
+  LocalMCP v0.3.0 — Local Admin Console + MCP Server
 ========================================================================
   Admin Console : http://127.0.0.1:18765/panel#token=<Persistent Admin Token>
   Bookmark URL  : http://127.0.0.1:18765/panel (Admin Token persisted)
@@ -106,7 +106,7 @@ Upon startup, the terminal prints your local Admin Console URL, Owner Token, and
    | **ChatGPT** (`chatgpt.com`) | **Paid plan required**: **Plus / Pro / Business / Enterprise / Edu** (**not available on Free**); workspace admins must enable connectors on team/enterprise plans | Settings → Connectors → Developer mode → Create custom connector | Supports remote HTTPS MCP + OAuth 2.0 |
    | **Claude** (`claude.ai`) | **All tiers supported**: **Free / Pro / Max / Ultra / Team / Enterprise** (**Free is limited to 1** custom connector; unlimited on Pro/Max+; Owners add org connectors on Team/Enterprise) | Customize → Connectors → **+ Add** → Add custom connector | Supports OAuth (auto-detected / DCR), API key (Bearer or custom header), or no auth; syncs across web, desktop & mobile |
 
-3. Your browser will open LocalMCP's **OAuth Consent Page** (`<public-url>/oauth/authorize`). Verify the client details, paste your **Owner Token**, and click **Approve Access**.
+3. Your browser will open LocalMCP's **OAuth Consent Page** (`<public-url>/oauth/authorize`). Either click **One-Click Approve** in the banner of your local Admin Console (no copy-paste required on the same machine), or paste your **Owner Token** and click **Approve Access**.
 4. Return to your chat and start working on your local project — e.g. *"Inspect the repository layout and README, fix bug X, and run the test suite."*
 
 > Clients without OAuth support can authenticate with a static token (`Authorization: Bearer <Owner Token>`) or secret path (`https://<domain>/s/<Owner Token>/mcp`).
@@ -117,23 +117,23 @@ Upon startup, the terminal prints your local Admin Console URL, Owner Token, and
 Web AI (Gemini / ChatGPT / Claude / any Remote MCP Client)
         │  HTTPS  https://<public-domain>/mcp  (OAuth 2.0 Bearer)
         ▼
-Public Entry: Self-hosted FRP / Reverse Proxy (recommended) or Built-in Tunnel Supervisor (cloudflared / localhost.run SSH)
+Public Entry: Tailscale Funnel / Self-hosted FRP / Reverse Proxy or Built-in Tunnel Supervisor (cloudflared / localhost.run SSH)
         │  Forwards Data Plane port ONLY (Control Plane is never exposed)
         ▼
 ┌──────────────────────────────────────────────────────────────────────┐
 │  LocalMCP Host (Pure Node >= 20, Zero Dependencies)                  │
 │                                                                      │
 │  [Control Plane] 127.0.0.1:18765 (Loopback-only)                     │
-│   ├─ 7-View Web Admin Console (Strict CSP, zero inline scripts/CSS)  │
+│   ├─ 7-View Web Admin Console + Live SSE (Strict CSP, zero inline)   │
 │   └─ Loopback Admin API (X-LocalMCP-Admin + Same-Origin checks)      │
 │                                                                      │
 │  [Data Plane] 127.0.0.1:8766 (Independent start/stop/hot-switch)     │
-│   ├─ Streamable HTTP MCP (JSON-RPC 2.0) + 10 Workspace Tools & Audit │
-│   └─ OAuth 2.0 Server (DCR / PKCE / Consent / Revoke / Origin lock)  │
+│   ├─ Streamable HTTP MCP (JSON-RPC 2.0) + 14 Tools, Approval & Audit │
+│   └─ OAuth 2.0 Server (DCR / PKCE / One-Click / Per-Client Caps)     │
 │                                                                      │
 │  [Local State Directory] ~/.localmcp/                                │
 │   └─ config.json / admin-token.txt / owner-token.txt / oauth.json /  │
-│      mcp-audit.jsonl / runtime.json / tool-output/                   │
+│      mcp-audit.jsonl / runtime.json / snapshots/ / tool-output/      │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -143,14 +143,18 @@ Public Entry: Self-hosted FRP / Reverse Proxy (recommended) or Built-in Tunnel S
 |---|---|:--:|:--:|:--:|
 | `workspace_info` | Workspace root, active permission mode, available tools, and limits | ✅ | ✅ | ✅ |
 | `list_dir` | List directory tree (depth 1–4, max 300 entries, skips `.git` / `node_modules`) | ✅ | ✅ | ✅ |
-| `search_files` | Regex/literal search in UTF-8 files (`include`/`exclude`, `filesOnly`, worker timeout) | ✅ | ✅ | ✅ |
+| `search_files` | Regex/literal search in UTF-8 files (`include`/`exclude`, `filesOnly`, `contextLines`, worker timeout) | ✅ | ✅ | ✅ |
 | `find_files` | Find files by path glob or substring (`*.md` matches any depth, worker timeout) | ✅ | ✅ | ✅ |
 | `read_file` | Read line ranges (≤800 lines / 64KB, long-line truncation, raw `sha256`) | ✅ | ✅ | ✅ |
+| `read_many_files` | Batch-read up to 20 files in one round-trip (shared 128KB–192KB budget) | ✅ | ✅ | ✅ |
+| `read_media` | Read workspace images (`.png`/`.jpg`/`.webp`/`.gif`/`.svg`, ≤4MB) as multimodal MCP blocks | ✅ | ✅ | ✅ |
 | `get_file_info` | Type, size, mtime, mode, hard links, SHA-256, and `validUtf8` | ✅ | ✅ | ✅ |
-| `write_file` | Atomic file create/overwrite with optional `expectedSha256` optimistic lock | ❌ | ✅ | ✅ |
-| `edit_file` | Exact replacement (unique match by default, `replaceAll`, `dryRun`, per-line EOL) | ❌ | ✅ | ✅ |
-| `apply_patch` | Transactional multi-file create/replace/delete (≤50 ops, pre-validated, rollback, `dryRun`) | ❌ | ✅ | ✅ |
-| `run_command` | Run shell commands in workspace (16KB head+tail + full spill to disk, process-tree timeout) | ❌ | ❌ | ✅ |
+| `git_inspect` | Safe read-only Git (`status`/`diff`/`log`/`show`, auto-redacts sensitive files, no shell required) | ✅ | ✅ | ✅ |
+| `write_file` | Atomic file create/overwrite with `expectedSha256`, `dryRun`, and pre-write snapshot | ❌ | ✅ | ✅ |
+| `edit_file` | Exact replacement supporting single or multi-hunk `edits[]`, `replaceAll`, `dryRun`, per-line EOL | ❌ | ✅ | ✅ |
+| `apply_patch` | Transactional multi-file `create`/`replace` (multi-hunk `edits[]`)/`delete`/`move` (incl. binaries, ≤50 ops, rollback) | ❌ | ✅ | ✅ |
+| `run_command` | Run shell commands in workspace (16KB head+tail + full spill with `outputId`, abortable from console) | ❌ | ❌ | ✅ |
+| `read_command_output` | Read or regex-search full spilled stdout/stderr logs from `run_command` by `outputId` | ❌ | ❌ | ✅ |
 
 - **Strict enforcement**: Disallowed tools are hidden from `tools/list` and rejected server-side; every tool exposes honest MCP `annotations`.
 - **Corruption-safe editing**: `edit_file` and `apply_patch` enforce strict UTF-8 decoding (refusing binary/non-UTF-8 files untouched) and preserve BOMs and per-line EOLs (CRLF / LF / mixed).
@@ -172,11 +176,13 @@ Both layers operate independently. Turning either off displays prominent warning
 |---|---|
 | `localmcp [options]` / `localmcp panel` | Default: start the local Web Admin Console only (MCP on standby) |
 | `localmcp start [options]` / `localmcp --start` | Start the Admin Console and immediately start the MCP server |
+| `localmcp daemon <start\|stop\|status\|logs>` | Run the Admin Console + MCP server detached in the background |
 | `localmcp mcp <start\|stop\|restart>` | Control the MCP server inside a running LocalMCP host |
+| `localmcp pause` / `resume` / `kill` | Pause/resume MCP without dropping tunnels, or trigger emergency Kill Switch |
 | `localmcp status [--json]` | Show live panel port, MCP status, workspace, mode, tools, and public URL |
 | `localmcp use [dir]` | Hot-switch workspace root and save to `config.json` (supports `~/...`) |
-| `localmcp mode <readonly\|write\|full>` | Hot-switch permission mode at runtime |
-| `localmcp sandbox <on\|off>` / `localmcp sensitive <on\|off>` | Toggle either protection layer at runtime |
+| `localmcp mode <readonly\|write\|full> [--ttl <min>]` | Hot-switch permission mode (optional `--ttl` auto-reverts to `readonly`) |
+| `localmcp sandbox <on\|off>` / `localmcp sensitive <on\|off>` | Session-only toggle for either protection layer (never persisted; supports `--ttl`) |
 | `localmcp reconnect` | Force an immediate reconnect of the managed tunnel |
 | `localmcp doctor [--json]` | Run environment, config, state directory, and instance health checks |
 | `localmcp help` / `localmcp version` | Show help / version |
@@ -184,7 +190,7 @@ Both layers operate independently. Turning either off displays prominent warning
 ## Testing
 
 ```bash
-# Run 74 offline automated tests (on Windows: 73 pass + 1 POSIX-only skip)
+# Run 80 offline automated tests (on Windows: 79 pass + 1 POSIX-only skip)
 npm test
 
 # End-to-end public tunnel smoke test (requires internet, excluded from npm test)
@@ -200,9 +206,10 @@ src/
   config.mjs         # Persistent config.json, validation, config generator & admin-token.txt
   app.mjs            # Compatibility entry (exports startLocalMcpHost & legacy startLocalMcp)
   server.mjs         # Streamable HTTP MCP router (incl. 2026-07-28 minimal compat) & auth
-  tools.mjs          # 10 workspace tools, 2-layer protection, atomic writes, SHA-256 & audit
-  oauth.mjs          # Zero-dependency OAuth 2.0 server (Origin locking, client list & revoke)
-  tunnel.mjs         # cloudflared and localhost.run SSH tunnel managers
+  tools.mjs          # 14 workspace tools, 2-layer protection, atomic writes, approval & audit
+  snapshots.mjs      # Bounded pre-write snapshots & conflict-checked one-click rollback
+  oauth.mjs          # Zero-dependency OAuth 2.0 server (Origin lock, one-click approval, client caps)
+  tunnel.mjs         # cloudflared, Tailscale Funnel, and localhost.run SSH tunnel managers
   supervisor.mjs     # Tunnel supervisor (health check, exponential backoff, manual reconnect)
   admin.mjs          # Loopback-only Admin API & strict-CSP static asset server
   ui/                # 7-view zero-dependency Web Admin Console frontend

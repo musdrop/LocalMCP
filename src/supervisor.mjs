@@ -11,7 +11,7 @@
 // per connection. A reconnect therefore normally yields a NEW URL. Stable URLs
 // require a Cloudflare Named Tunnel (--tunnel named + token + public URL).
 
-import { TunnelManager, SshTunnelManager } from './tunnel.mjs';
+import { TunnelManager, SshTunnelManager, TailscaleTunnelManager } from './tunnel.mjs';
 
 function summarizeError(error) {
   if (!error) return null;
@@ -32,6 +32,8 @@ export class TunnelSupervisor {
     this.publicUrl = options.publicUrl || '';
     this.autoDownload = options.autoDownload !== false;
     this.sshBin = options.sshBin;
+    this.tailscaleBin = options.tailscaleBin;
+    this.onUrlChanged = typeof options.onUrlChanged === 'function' ? options.onUrlChanged : null;
 
     this.baseRetryMs = options.baseRetryMs ?? 2000;
     this.maxRetryMs = options.maxRetryMs ?? 60000;
@@ -41,8 +43,10 @@ export class TunnelSupervisor {
       || (({ stateDir, log }) => new TunnelManager({ stateDir, log }));
     this.createSshManager = options.createSshManager
       || (({ stateDir, log }) => new SshTunnelManager({ stateDir, log }));
+    this.createTailscaleManager = options.createTailscaleManager
+      || (({ stateDir, log }) => new TailscaleTunnelManager({ stateDir, log }));
 
-    if (!['auto', 'quick', 'cloudflared', 'named', 'ssh'].includes(this.tunnelMode)) {
+    if (!['auto', 'quick', 'cloudflared', 'named', 'ssh', 'tailscale'].includes(this.tunnelMode)) {
       throw new Error(`Unknown tunnel mode: ${this.tunnelMode}`);
     }
 
@@ -63,6 +67,8 @@ export class TunnelSupervisor {
     this.lastProvider = null;
     this.lastMode = null;
     this.lastPublicBaseUrl = null;
+    this.previousPublicBaseUrl = null;
+    this.urlChangedAt = null;
     this.lastLogTail = [];
 
     this.timer = null;
@@ -90,6 +96,8 @@ export class TunnelSupervisor {
       publicBaseUrl: base,
       publicMcpUrl: base ? `${base}/mcp` : null,
       protectedResourceUrl: base ? `${base}/.well-known/oauth-protected-resource` : null,
+      previousPublicBaseUrl: this.previousPublicBaseUrl,
+      urlChangedAt: this.urlChangedAt,
       connectedSince: connected ? this.connectedSince : null,
       lastConnectedAt: this.lastConnectedAt,
       lastDisconnectAt: this.lastDisconnectAt,
@@ -223,6 +231,43 @@ export class TunnelSupervisor {
     };
   }
 
+  async _attemptTailscale() {
+    if (this.stopped) return { ok: false, aborted: true };
+    let manager;
+    try {
+      manager = this.createTailscaleManager({ stateDir: this.stateDir, log: this.log });
+    } catch (e) {
+      return { ok: false, error: { code: 'TAILSCALE_MANAGER_ERROR', message: String((e && e.message) || e) } };
+    }
+    this.manager = manager;
+    if (this.stopped) { try { await manager.stop(); } catch (_) { /* ignore */ } return { ok: false, aborted: true }; }
+
+    let outcome;
+    try {
+      outcome = await manager.start({ targetPort: this.targetPort, tailscaleBin: this.tailscaleBin, publicUrl: this.publicUrl });
+    } catch (e) {
+      outcome = { ok: false, error: { code: 'TAILSCALE_START_ERROR', message: String((e && e.message) || e) } };
+    }
+
+    if (this.stopped) {
+      try { await manager.stop(); } catch (_) { /* ignore */ }
+      if (this.manager === manager) this.manager = null;
+      return { ok: false, aborted: true };
+    }
+
+    if (outcome && outcome.ok) {
+      return { ok: true, manager, data: outcome.data, provider: 'tailscale-funnel' };
+    }
+
+    this._captureLogs(manager);
+    if (this.manager === manager) this.manager = null;
+    return {
+      ok: false,
+      error: (outcome && outcome.error) || { code: 'TAILSCALE_FUNNEL_FAILED', message: 'Failed to start Tailscale Funnel' },
+      logTail: manager.recentLogs ? manager.recentLogs.slice(-5) : [],
+    };
+  }
+
   async _runAttemptChain() {
     const attempts = [];
     const record = (provider, result) => {
@@ -231,6 +276,10 @@ export class TunnelSupervisor {
       return result;
     };
 
+    if (this.tunnelMode === 'tailscale') {
+      const r = await this._attemptTailscale();
+      return r.ok ? { result: r, attempts } : { result: record('tailscale-funnel', r), attempts };
+    }
     if (this.tunnelMode === 'ssh') {
       const r = await this._attemptSsh();
       return r.ok ? { result: r, attempts } : { result: record('localhost.run', r), attempts };
@@ -307,7 +356,12 @@ export class TunnelSupervisor {
         if (isReconnect) this.reconnectCount += 1;
         this.log(`[tunnel] 已连接 [${this.lastProvider}]：${this.lastPublicBaseUrl}${isReconnect ? `（重连 #${this.reconnectCount}${reason ? '：' + reason : ''}）` : ''}`);
         if (isReconnect && oldBase && this.lastPublicBaseUrl && oldBase !== this.lastPublicBaseUrl) {
+          this.previousPublicBaseUrl = oldBase;
+          this.urlChangedAt = Date.now();
           this.log('[tunnel] 随机隧道重连后域名已变化：请在网页 AI 的 Connector 设置中更新新的 MCP URL（管理面板可复制）。');
+          if (this.onUrlChanged) {
+            try { this.onUrlChanged({ previousBaseUrl: oldBase, publicBaseUrl: this.lastPublicBaseUrl, publicMcpUrl: `${this.lastPublicBaseUrl}/mcp`, changedAt: this.urlChangedAt }); } catch (_) { /* ignore */ }
+          }
         }
         return;
       }

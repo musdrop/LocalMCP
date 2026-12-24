@@ -11,8 +11,10 @@
 
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 
 import {
   createWorkspaceServer,
@@ -22,9 +24,10 @@ import {
   VERSION,
 } from './server.mjs';
 import { createOAuthManager } from './oauth.mjs';
-import { createWorkspaceTools, getBlockedCommandRules, MODES } from './tools.mjs';
+import { createWorkspaceTools, getBlockedCommandRules, MODES, readSpilledCommandOutput } from './tools.mjs';
 import { TunnelSupervisor } from './supervisor.mjs';
-import { findInstalledCloudflared } from './tunnel.mjs';
+import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
+import { listSnapshots, restoreSnapshot } from './snapshots.mjs';
 import {
   loadConfig,
   saveConfig,
@@ -76,6 +79,29 @@ function resolveWorkspaceDirCheck(dir) {
     throw Object.assign(new Error(`工作区路径不是目录: ${p}`), { code: 'WORKSPACE_NOT_A_DIRECTORY' });
   }
   try { return fs.realpathSync(p); } catch (_) { return p; }
+}
+
+function checkSensitiveWorkspaceRoot(dirPath, stateDir) {
+  const resolved = path.resolve(dirPath || '');
+  const parsed = path.parse(resolved);
+  if (resolved === parsed.root) {
+    return { sensitive: true, reason: '文件系统根目录范围过大，强烈建议选择具体项目子目录' };
+  }
+  const home = path.resolve(os.homedir());
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  if (norm(resolved) === norm(home)) {
+    return { sensitive: true, reason: '用户主目录包含大量个人与凭据文件，建议选择具体项目目录' };
+  }
+  if (stateDir && norm(resolved) === norm(path.resolve(stateDir))) {
+    return { sensitive: true, reason: '此目录为 LocalMCP 状态目录（包含令牌与配置），请勿作为工作区' };
+  }
+  const broad = process.platform === 'win32'
+    ? ['c:\\windows', 'c:\\program files', 'c:\\program files (x86)', 'c:\\users']
+    : ['/etc', '/usr', '/var', '/bin', '/sbin', '/system', '/library'];
+  if (broad.includes(norm(resolved))) {
+    return { sensitive: true, reason: '系统敏感目录，不建议暴露给网页 AI' };
+  }
+  return { sensitive: false, reason: null };
 }
 
 /**
@@ -159,6 +185,143 @@ export async function startLocalMcpHost(options = {}) {
   let mcpLastError = null;
   let appliedMcpConfig = null;
   let mcpOpPromise = null;
+
+  // ----- Real-time SSE bus, temporary elevation TTL, approval queue --------
+  const sseListeners = new Set();
+  function broadcastEvent(type, payload) {
+    for (const listener of sseListeners) {
+      try { listener(type, payload); } catch (_) { /* ignore */ }
+    }
+  }
+
+  let elevationTimer = null;
+  let elevationExpiresAt = null;
+  let elevationRevertMode = null;
+  let lastTunnelUrlChange = null;
+  let cachedTailscale = null;
+  let cachedTailscaleAt = 0;
+
+  function getTailscaleSnapshot(force = false) {
+    const now = Date.now();
+    if (!force && cachedTailscale && (now - cachedTailscaleAt) < 15000) return cachedTailscale;
+    cachedTailscale = detectTailscaleStatus(config.publishing.tailscale && config.publishing.tailscale.binPath);
+    cachedTailscaleAt = now;
+    return cachedTailscale;
+  }
+
+  function clearElevationTimer() {
+    if (elevationTimer) {
+      clearTimeout(elevationTimer);
+      elevationTimer = null;
+    }
+    elevationExpiresAt = null;
+    elevationRevertMode = null;
+  }
+
+  function scheduleElevationRevert(ttlMinutes, { revertMode = null } = {}) {
+    const mins = Number(ttlMinutes);
+    if (!Number.isFinite(mins) || mins <= 0) {
+      clearElevationTimer();
+      return;
+    }
+    const clamped = Math.min(24 * 60, Math.max(1, Math.trunc(mins)));
+    if (elevationTimer) clearTimeout(elevationTimer);
+    if (revertMode && !elevationRevertMode) elevationRevertMode = revertMode;
+    elevationExpiresAt = Date.now() + clamped * 60 * 1000;
+    elevationTimer = setTimeout(() => {
+      const targetMode = elevationRevertMode || 'readonly';
+      clearElevationTimer();
+      const patch = {
+        workspace: {
+          sandbox: true,
+          sensitiveFilter: true,
+          ...(MODES.includes(targetMode) ? { mode: targetMode } : {}),
+        },
+      };
+      updateConfig(patch, { persist: false });
+      pushLog('security', 'warn', `临时放权已到期，已自动恢复安全保护并回退模式至 ${config.workspace.mode}`);
+      broadcastEvent('status', buildFullStatus());
+    }, clamped * 60 * 1000);
+    if (typeof elevationTimer.unref === 'function') elevationTimer.unref();
+  }
+
+  const pendingApprovals = new Map();
+
+  function listPendingApprovals() {
+    const now = Date.now();
+    return Array.from(pendingApprovals.values())
+      .filter((p) => p.expiresAt > now)
+      .map((p) => ({
+        id: p.id,
+        auditId: p.auditId,
+        tool: p.tool,
+        argsSummary: p.argsSummary,
+        workspace: p.workspace,
+        diffPreview: p.diffPreview || null,
+        command: p.command || null,
+        cwd: p.cwd || null,
+        clientId: p.clientId || null,
+        clientName: p.clientName || null,
+        createdAt: p.createdAt,
+        expiresAt: p.expiresAt,
+      }))
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  function requestToolApproval(reqInfo) {
+    const timeoutSec = (config.workspace && config.workspace.approvalTimeoutSec) || 60;
+    const id = crypto.randomBytes(8).toString('hex');
+    const createdAt = Date.now();
+    const expiresAt = createdAt + timeoutSec * 1000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const rec = pendingApprovals.get(id);
+        if (!rec) return;
+        pendingApprovals.delete(id);
+        pushLog('security', 'warn', `人工审批超时（${timeoutSec}s），已自动拒绝 ${reqInfo.tool}`);
+        broadcastEvent('approvals', listPendingApprovals());
+        resolve({ approved: false, reason: `Approval timed out after ${timeoutSec}s with no owner response` });
+      }, timeoutSec * 1000);
+      if (typeof timer.unref === 'function') timer.unref();
+
+      pendingApprovals.set(id, {
+        id,
+        ...reqInfo,
+        createdAt,
+        expiresAt,
+        timer,
+        resolve,
+      });
+      pushLog('security', 'info', `等待本地面板人工审批：${reqInfo.tool} (${reqInfo.argsSummary})`);
+      broadcastEvent('approvals', listPendingApprovals());
+    });
+  }
+
+  function resolveToolApproval(id, { decision, reason = '' } = {}) {
+    const key = typeof id === 'string' ? id.trim() : '';
+    const rec = pendingApprovals.get(key);
+    if (!rec) return { ok: false, code: 'APPROVAL_NOT_FOUND', message: '该审批请求不存在或已超时处理' };
+    clearTimeout(rec.timer);
+    pendingApprovals.delete(key);
+    const approved = String(decision || '').trim().toLowerCase() === 'approve';
+    const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 300) : '';
+    pushLog('security', approved ? 'info' : 'warn', `本地面板${approved ? '已批准' : '已拒绝'} ${rec.tool}${cleanReason ? `（备注：${cleanReason}）` : ''}`);
+    broadcastEvent('approvals', listPendingApprovals());
+    rec.resolve({ approved, reason: cleanReason });
+    return { ok: true, id: key, approved, tool: rec.tool };
+  }
+
+  function denyAllPendingApprovals(reason = 'Paused / Kill Switch activated by owner') {
+    let count = 0;
+    for (const [id, rec] of pendingApprovals.entries()) {
+      clearTimeout(rec.timer);
+      pendingApprovals.delete(id);
+      rec.resolve({ approved: false, reason });
+      count++;
+    }
+    if (count > 0) broadcastEvent('approvals', []);
+    return count;
+  }
 
   // ----- Control Plane (Panel HTTP server) state ---------------------------
   let panelServer = null;
@@ -308,6 +471,14 @@ export async function startLocalMcpHost(options = {}) {
         enabled: config.logging.auditEnabled,
         maxLines: config.logging.maxAuditLines,
       });
+      mcpTools.setSnapshotConfig({
+        enabled: config.workspace.snapshotsEnabled !== false,
+        maxCount: config.workspace.maxSnapshots || 100,
+      });
+      mcpTools.setApprovalConfig({
+        mode: config.workspace.requireApproval || 'off',
+        handler: requestToolApproval,
+      });
     }
     const oauthPatch = {
       expectedToken: ownerToken,
@@ -351,6 +522,21 @@ export async function startLocalMcpHost(options = {}) {
       commandTimeoutMs: startConfigSnapshot.workspace.commandTimeoutMs,
       auditEnabled: startConfigSnapshot.logging.auditEnabled,
       maxAuditLines: startConfigSnapshot.logging.maxAuditLines,
+      snapshotsEnabled: startConfigSnapshot.workspace.snapshotsEnabled !== false,
+      maxSnapshots: startConfigSnapshot.workspace.maxSnapshots || 100,
+      requireApproval: startConfigSnapshot.workspace.requireApproval || 'off',
+      requestApproval: requestToolApproval,
+      onEvent: (evt) => {
+        if (!evt) return;
+        if (evt.type === 'call_start' || evt.type === 'call_end') {
+          broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
+          if (evt.type === 'call_end' && evt.entry) {
+            broadcastEvent('audit', evt.entry);
+          }
+        } else if (evt.type === 'workspace_changed' || evt.type === 'mode_changed') {
+          broadcastEvent('status', buildFullStatus());
+        }
+      },
     });
 
     const server = createWorkspaceServer({
@@ -367,6 +553,9 @@ export async function startLocalMcpHost(options = {}) {
       publicBaseUrl: startConfigSnapshot.publishing.publicBaseUrl,
       forcePublicOrigin: startConfigSnapshot.publishing.forcePublicOrigin,
       oauthConfig: startConfigSnapshot.oauth,
+      onOAuthPendingChange: (pending) => {
+        broadcastEvent('oauth_pending', pending);
+      },
       tools,
       // Data plane intentionally NEVER mounts the admin panel!
       admin: null,
@@ -393,7 +582,7 @@ export async function startLocalMcpHost(options = {}) {
     pushLog('mcp', 'info', `MCP 服务已启动：${info.baseUrl}/mcp (模式=${tools.mode}, 工作区=${tools.root})`);
 
     const pub = startConfigSnapshot.publishing;
-    if (['auto', 'quick', 'named', 'ssh'].includes(pub.provider)) {
+    if (['auto', 'quick', 'named', 'ssh', 'tailscale'].includes(pub.provider)) {
       supervisor = new TunnelSupervisor({
         stateDir,
         log: (...a) => pushLog('tunnel', 'info', ...a),
@@ -404,8 +593,15 @@ export async function startLocalMcpHost(options = {}) {
         publicUrl: pub.publicBaseUrl || process.env.LOCALMCP_PUBLIC_URL || '',
         autoDownload: !(pub.cloudflared && pub.cloudflared.autoDownload === false),
         sshBin: (pub.ssh && pub.ssh.binPath) || undefined,
+        tailscaleBin: (pub.tailscale && pub.tailscale.binPath) || undefined,
+        onUrlChanged: (change) => {
+          lastTunnelUrlChange = change;
+          broadcastEvent('tunnel_url_changed', change);
+          broadcastEvent('status', buildFullStatus());
+        },
         createCloudflaredManager: options.createCloudflaredManager,
         createSshManager: options.createSshManager,
+        createTailscaleManager: options.createTailscaleManager,
       });
       await supervisor.startInitial();
     } else {
@@ -418,6 +614,7 @@ export async function startLocalMcpHost(options = {}) {
     }
 
     syncRuntimeFile();
+    broadcastEvent('status', buildFullStatus());
     return getMcpSnapshot();
   }
 
@@ -425,6 +622,10 @@ export async function startLocalMcpHost(options = {}) {
     if (mcpState === 'stopped' && !mcpServer && !supervisor) return getMcpSnapshot();
     mcpState = 'stopping';
     syncRuntimeFile();
+    denyAllPendingApprovals('MCP server stopping');
+    if (mcpTools) {
+      try { mcpTools.abortAllCalls(); } catch (_) { /* ignore */ }
+    }
     const sup = supervisor;
     const srv = mcpServer;
     supervisor = null;
@@ -443,6 +644,7 @@ export async function startLocalMcpHost(options = {}) {
     mcpState = 'stopped';
     pushLog('mcp', 'info', 'MCP 服务已停止');
     syncRuntimeFile();
+    broadcastEvent('status', buildFullStatus());
     return getMcpSnapshot();
   }
 
@@ -470,6 +672,7 @@ export async function startLocalMcpHost(options = {}) {
     return {
       state: mcpState,
       running: mcpState === 'running',
+      paused: mcpServer ? mcpServer.paused : false,
       host: mcpInfo ? mcpInfo.host : config.mcp.host,
       port: mcpInfo ? mcpInfo.port : config.mcp.port,
       configuredPort: config.mcp.port,
@@ -664,8 +867,96 @@ export async function startLocalMcpHost(options = {}) {
     add('ssh', ssh ? 'PASS' : 'INFO', ssh || '未找到 ssh（使用自建 FRP 时无需使用）');
     const frpc = hasCommand('frpc');
     add('frpc', frpc ? 'PASS' : 'INFO', frpc ? `系统已安装 frpc: ${frpc}（LocalMCP 不托管，由你自行运行）` : 'PATH 中未检测到 frpc（若你在别处运行 frpc 可忽略）');
+    const ts = getTailscaleSnapshot(true);
+    add('tailscale', ts.loggedIn ? 'PASS' : 'INFO', ts.installed
+      ? (ts.loggedIn ? `已就绪 ${ts.publicBaseUrl}（支持免费固定域名 Tailscale Funnel）` : `已安装 ${ts.binPath}（当前未登录或未启动）`)
+      : '未安装 Tailscale（可选，用于免费永久固定 HTTPS 域名）');
+    const sensRoot = checkSensitiveWorkspaceRoot(config.workspace.root, stateDir);
+    if (sensRoot.sensitive) {
+      add('workspace_scope', 'WARN', sensRoot.reason);
+    }
 
     return { checks, stateDir, configPath: configFile, checkedAt: Date.now() };
+  }
+
+  function browseLocalDirs(requestedPath) {
+    const isWin = process.platform === 'win32';
+    const drives = [];
+    if (isWin) {
+      for (let code = 65; code <= 90; code++) {
+        const drv = `${String.fromCharCode(code)}:\\`;
+        try { if (fs.existsSync(drv)) drives.push(drv); } catch (_) { /* ignore */ }
+      }
+    }
+    let current = typeof requestedPath === 'string' && requestedPath.trim()
+      ? requestedPath.trim()
+      : (mcpTools ? mcpTools.root : config.workspace.root);
+    if (current === '~' || current.startsWith('~/') || current.startsWith('~\\')) {
+      current = path.join(os.homedir(), current.slice(1));
+    }
+    current = path.resolve(current);
+    let st;
+    try { st = fs.statSync(current); } catch (_) {
+      throw Object.assign(new Error(`目录不存在: ${current}`), { code: 'DIR_NOT_FOUND' });
+    }
+    if (!st.isDirectory()) {
+      current = path.dirname(current);
+    }
+    const parent = path.dirname(current);
+    const entries = [];
+    let dirents = [];
+    try { dirents = fs.readdirSync(current, { withFileTypes: true }); } catch (err) {
+      throw Object.assign(new Error(`无法读取目录 ${current}: ${err.message}`), { code: 'DIR_UNREADABLE' });
+    }
+    for (const d of dirents) {
+      if (!d.isDirectory()) continue;
+      const full = path.join(current, d.name);
+      let isGitRepo = false;
+      try { isGitRepo = fs.existsSync(path.join(full, '.git')); } catch (_) { /* ignore */ }
+      entries.push({ name: d.name, path: full, isGitRepo, hidden: d.name.startsWith('.') });
+    }
+    entries.sort((a, b) => {
+      if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
+    const sens = checkSensitiveWorkspaceRoot(current, stateDir);
+    return {
+      current,
+      parent: parent !== current ? parent : null,
+      home: os.homedir(),
+      drives,
+      sensitiveWarning: sens.sensitive ? sens.reason : null,
+      entries: entries.slice(0, 300),
+      truncated: entries.length > 300,
+    };
+  }
+
+  function buildStarterPrompt() {
+    const root = mcpTools ? mcpTools.root : config.workspace.root;
+    const name = path.basename(root) || root;
+    const activeMode = mcpTools ? mcpTools.mode : config.workspace.mode;
+    const toolsList = previewToolCatalog().filter((t) => t.active).map((t) => t.name);
+    const osName = process.platform === 'win32' ? 'Windows (cmd.exe)' : (process.platform === 'darwin' ? 'macOS (sh)' : 'Linux (sh)');
+    const modeDesc = activeMode === 'full'
+      ? '完整模式（可读写文件 + 执行命令）'
+      : (activeMode === 'write' ? '可写模式（可读写与批量补丁修改文件，不可执行 Shell）' : '只读模式（仅浏览、搜索、读取与 Git 审查）');
+    const prompt = [
+      `你已通过 LocalMCP 连接到我本机的工作区「${name}」（系统：${osName}，当前权限：${modeDesc}）。`,
+      `当前可用工具：${toolsList.join(', ')}。`,
+      '',
+      '请遵循以下协作规范直接调用工具开始工作（不需要让我手动复制粘贴代码）：',
+      '1. 探索代码时，先用 list_dir / find_files / search_files（可传 contextLines）定位，再优先用 read_many_files 一次性批量读取多个相关文件，减少往返轮次；',
+      '2. 需要查看本地未提交改动、历史提交或做 Code Review 时，直接调用 git_inspect；查看本地截图或设计稿请用 read_media；',
+      ...(activeMode !== 'readonly'
+        ? ['3. 修改文件前务必将 read_file / get_file_info 返回的 sha256 传入 expectedSha256；单文件多处改动请用 edit_file 的 edits[]，跨文件改动或重命名请优先用 apply_patch（支持 create/replace/delete/move）。']
+        : ['3. 当前为只读模式，请专注代码分析、问题排查或给出清晰改动方案；若需要你直接改文件，提醒我在本地后台切至可写模式。']),
+      ...(activeMode === 'full'
+        ? ['4. 运行测试或构建命令后若输出被截断，请直接用返回的 outputId 调用 read_command_output 检索完整日志。']
+        : []),
+      '',
+      '现在请先用 list_dir 了解项目结构，然后告诉我你已就绪，或者直接处理我下面的任务：',
+    ].join('\n');
+    return { prompt, workspaceName: name, mode: activeMode, tools: toolsList };
   }
 
   function buildFullStatus() {
@@ -709,6 +1000,13 @@ export async function startLocalMcpHost(options = {}) {
       tunnel,
       mcp,
       oauthSummary: oauthInfo.summary,
+      pendingOAuth: getActiveOAuth().listPendingAuthorizations(),
+      pendingApprovals: listPendingApprovals(),
+      activeCalls: mcpTools ? mcpTools.listActiveCalls() : [],
+      elevationExpiresAt,
+      workspaceWarning: checkSensitiveWorkspaceRoot(activeRoot, stateDir).reason,
+      tailscale: getTailscaleSnapshot(false),
+      tunnelUrlChanged: lastTunnelUrlChange,
       pendingMcpRestart,
       pendingPanelRestart,
       config,
@@ -734,26 +1032,98 @@ export async function startLocalMcpHost(options = {}) {
       startMcp,
       stopMcp,
       restartMcp,
-      setMode: (nextMode) => {
-        if (!MODES.includes(nextMode)) throw Object.assign(new Error('mode must be one of readonly | write | full'), { code: 'INVALID_MODE' });
-        updateConfig({ workspace: { mode: nextMode } }, { persist: true });
+      pauseMcp: () => {
+        if (!mcpServer) throw Object.assign(new Error('MCP 服务当前未运行'), { code: 'MCP_NOT_RUNNING' });
+        mcpServer.setPaused(true);
+        pushLog('mcp', 'warn', 'MCP 服务已暂停对外响应（隧道保持在线，公网地址不变）');
+        broadcastEvent('status', buildFullStatus());
         return buildFullStatus();
+      },
+      resumeMcp: () => {
+        if (!mcpServer) throw Object.assign(new Error('MCP 服务当前未运行'), { code: 'MCP_NOT_RUNNING' });
+        mcpServer.setPaused(false);
+        pushLog('mcp', 'info', 'MCP 服务已恢复响应');
+        broadcastEvent('status', buildFullStatus());
+        return buildFullStatus();
+      },
+      killSwitch: () => {
+        const aborted = mcpTools ? mcpTools.abortAllCalls() : 0;
+        const denied = denyAllPendingApprovals('Kill Switch activated by owner');
+        if (mcpServer) mcpServer.setPaused(true);
+        clearElevationTimer();
+        updateConfig({ workspace: { mode: 'readonly', sandbox: true, sensitiveFilter: true } }, { persist: true });
+        pushLog('security', 'warn', `🚨 已触发紧急熔断：暂停 MCP、中止 ${aborted} 个在途任务、拒绝 ${denied} 个待审批请求并降级至只读安全模式`);
+        const st = buildFullStatus();
+        broadcastEvent('status', st);
+        return { aborted, denied, status: st };
+      },
+      abortCall: (auditId) => {
+        const ok = mcpTools ? mcpTools.abortCall(auditId) : false;
+        if (ok) {
+          pushLog('security', 'warn', `已手动中止在途工具调用 ${auditId}`);
+          broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
+        }
+        return { aborted: ok, auditId };
+      },
+      setMode: (nextMode, { ttlMinutes } = {}) => {
+        if (!MODES.includes(nextMode)) throw Object.assign(new Error('mode must be one of readonly | write | full'), { code: 'INVALID_MODE' });
+        const prevMode = config.workspace.mode;
+        const hasTtl = Number.isFinite(Number(ttlMinutes)) && Number(ttlMinutes) > 0 && nextMode !== 'readonly';
+        updateConfig({ workspace: { mode: nextMode } }, { persist: !hasTtl });
+        if (hasTtl) {
+          scheduleElevationRevert(Number(ttlMinutes), { revertMode: prevMode === 'readonly' ? 'readonly' : 'readonly' });
+          pushLog('security', 'warn', `已临时开启 ${nextMode} 模式（${Math.trunc(Number(ttlMinutes))} 分钟后自动回退至 readonly）`);
+        } else if (nextMode === 'readonly' && config.workspace.sandbox && config.workspace.sensitiveFilter) {
+          clearElevationTimer();
+        }
+        const st = buildFullStatus();
+        broadcastEvent('status', st);
+        return st;
       },
       setWorkspace: (nextWs) => {
         const real = resolveWorkspaceDirCheck(nextWs);
         const presets = Array.from(new Set([real, ...(config.workspace.presets || [])])).slice(0, 30);
         updateConfig({ workspace: { root: real, presets } }, { persist: true });
-        return buildFullStatus();
+        const st = buildFullStatus();
+        broadcastEvent('status', st);
+        return st;
       },
-      setProtection: ({ sandbox, sensitiveFilter }) => {
+      setProtection: ({ sandbox, sensitiveFilter, ttlMinutes }) => {
         const wsPatch = {};
         if (typeof sandbox === 'boolean') wsPatch.sandbox = sandbox;
         if (typeof sensitiveFilter === 'boolean') wsPatch.sensitiveFilter = sensitiveFilter;
-        updateConfig({ workspace: wsPatch }, { persist: true });
-        return buildFullStatus();
+        // Security invariant: disabling protections is strictly session-only (never persisted to config.json).
+        updateConfig({ workspace: wsPatch }, { persist: false });
+        const lowered = (wsPatch.sandbox === false) || (wsPatch.sensitiveFilter === false);
+        if (lowered && Number.isFinite(Number(ttlMinutes)) && Number(ttlMinutes) > 0) {
+          scheduleElevationRevert(Number(ttlMinutes), { revertMode: config.workspace.mode });
+        } else if (config.workspace.sandbox && config.workspace.sensitiveFilter && config.workspace.mode === 'readonly') {
+          clearElevationTimer();
+        }
+        const st = buildFullStatus();
+        broadcastEvent('status', st);
+        return st;
       },
       reconnectTunnel: () => (supervisor ? supervisor.requestReconnect() : false),
       listOAuthClients: () => getActiveOAuth().listClients(),
+      setOAuthClientMaxMode: (clientId, maxMode) => {
+        const res = getActiveOAuth().setClientMaxMode(clientId, maxMode);
+        if (res.found) {
+          pushLog('oauth', 'info', `已将客户端 ${res.client_name} 权限上限设为 ${res.maxMode || '跟随全局'}`);
+          broadcastEvent('status', buildFullStatus());
+        }
+        return res;
+      },
+      listPendingOAuth: () => getActiveOAuth().listPendingAuthorizations(),
+      resolvePendingOAuth: (nonce, decision) => {
+        const res = getActiveOAuth().resolvePendingAuthorization(nonce, decision);
+        if (res.ok) {
+          pushLog('oauth', res.decision === 'approve' ? 'info' : 'warn', `本地面板已${res.decision === 'approve' ? '一键批准' : '拒绝'} ${res.clientName} 的 OAuth 授权请求`);
+          broadcastEvent('oauth_pending', getActiveOAuth().listPendingAuthorizations());
+          broadcastEvent('status', buildFullStatus());
+        }
+        return res;
+      },
       revokeOAuthClient: (clientId) => {
         const res = getActiveOAuth().revokeClient(clientId);
         pushLog('oauth', 'warn', `已吊销客户端 ${clientId} (access=${res.accessTokens}, refresh=${res.refreshTokens})`);
@@ -763,6 +1133,27 @@ export async function startLocalMcpHost(options = {}) {
         const res = getActiveOAuth().revokeAll();
         pushLog('oauth', 'warn', `已吊销全部 OAuth 授权 (clients=${res.clients})`);
         return res;
+      },
+      listPendingApprovals,
+      resolveToolApproval,
+      getAuditCommandOutput: (auditId, stream) => readSpilledCommandOutput(stateDir, { outputId: auditId, stream: stream || 'stdout', startLine: 1, endLine: 800 }),
+      listSnapshots: (limit = 50) => listSnapshots(stateDir, { limit }),
+      restoreSnapshot: (snapshotId, { force = false } = {}) => {
+        const res = restoreSnapshot(stateDir, snapshotId, { force });
+        pushLog('workspace', 'warn', `已回滚写前快照 ${snapshotId}（恢复 ${res.restored.length} 个文件）`);
+        broadcastEvent('status', buildFullStatus());
+        return res;
+      },
+      browseLocalDirs,
+      buildStarterPrompt,
+      subscribeEvents: (fn) => {
+        sseListeners.add(fn);
+        return () => { sseListeners.delete(fn); };
+      },
+      requestShutdown: () => {
+        pushLog('panel', 'info', '收到本机 CLI 关闭请求，正在优雅停止 LocalMCP ...');
+        setTimeout(() => { close().then(() => process.exit(0)).catch(() => process.exit(0)); }, 120).unref();
+        return { shuttingDown: true };
       },
       rotateOwnerToken,
       rotateAdminToken,
@@ -819,6 +1210,8 @@ export async function startLocalMcpHost(options = {}) {
   async function close() {
     if (closed) return;
     closed = true;
+    clearElevationTimer();
+    denyAllPendingApprovals('Host closing');
     try { await stopMcp(); } catch (_) { /* ignore */ }
     await new Promise((resolve) => {
       if (!panelServer) { resolve(); return; }

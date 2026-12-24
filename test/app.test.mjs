@@ -53,7 +53,7 @@ test('startLocalMcp boots without a tunnel, persists the Owner Token and closes 
     tunnel: 'none',
   });
   try {
-    assert.equal(VERSION, '0.2.1');
+    assert.equal(VERSION, '0.3.0');
     assert.ok(first.info.port > 0);
     assert.equal(first.info.mode, 'readonly');
     assert.equal(first.tunnel.skipped, true);
@@ -89,7 +89,7 @@ test('startLocalMcp boots without a tunnel, persists the Owner Token and closes 
     assert.equal(res.status, 200);
     const health = await res.json();
     assert.equal(health.mode, 'readonly');
-    assert.deepEqual(health.tools, ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'workspace_info']);
+    assert.deepEqual(health.tools, ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info']);
 
     // unauthenticated MCP call is rejected
     const unauth = await fetch(first.info.endpointUrl, {
@@ -120,5 +120,3 @@ test('startLocalMcp boots without a tunnel, persists the Owner Token and closes 
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
-
-

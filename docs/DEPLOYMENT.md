@@ -6,8 +6,9 @@ LocalMCP 将**控制面**（本地 Web 管理后台，默认 `127.0.0.1:18765`�
 
 | `--tunnel` 模式 | 适用场景 | 固定域名 | 说明 |
 |---|---|:--:|---|
-| `external`（推荐） | 自有服务器 + FRP / Nginx / Caddy / Tailscale Funnel | ✅ | LocalMCP 不托管 `frpc`，支持锁定 OAuth 公网 Origin |
 | `auto`（默认） | 零配置快速体验 | ❌ | 优先尝试 Cloudflare Quick Tunnel，遇限流/失败且本机有 `ssh` 时自动回退 `localhost.run` |
+| `tailscale`（零成本固定） | 个人免费固定 HTTPS 域名 | ✅ | 调用本机 `tailscale funnel <port>`，无需自有服务器与购买域名即可获得永久 `.ts.net` 地址 |
+| `external`（推荐） | 自有服务器 + FRP / Nginx / Caddy / Tailscale Funnel | ✅ | LocalMCP 不托管 `frpc`，支持锁定 OAuth 公网 Origin |
 | `quick` | 仅使用 Cloudflare Quick Tunnel | ❌ | 自动查找或下载 `cloudflared` |
 | `named` | 自有 Cloudflare 域名 | ✅ | 配合 `--tunnel-token` 与 `--public-url` 使用 |
 | `ssh` | 仅使用 `localhost.run` SSH 隧道 | ❌ | 执行 `ssh -R 80:127.0.0.1:<port> nokey@localhost.run` |
@@ -82,6 +83,19 @@ node src/cli.mjs start \
 ```bash
 node src/cli.mjs start --workspace . --tunnel ssh
 ```
+
+## 方式四：Tailscale Funnel（零成本永久固定域名）
+
+如果你没有公网云服务器，也不想每次重连随机隧道都去网页 AI 后台重新配置连接器 URL，推荐直接使用个人免费的 **Tailscale Funnel**：
+
+1. 安装并登录 [Tailscale](https://tailscale.com)，在 Tailscale Admin Console 中启用 **MagicDNS** 与 **Funnel**。
+2. 启动 LocalMCP 并选择 `tailscale` 模式（或在管理后台「网络与公网发布」中直接勾选 **Tailscale Funnel**）：
+
+```bash
+node src/cli.mjs start --workspace . --tunnel tailscale --save
+```
+
+LocalMCP 会自动检测本机 `tailscale` CLI，托管 `tailscale funnel <port>` 并读取你永久不变的 `https://<主机>.<tailnet>.ts.net/mcp` 地址。
 
 ## 隧道监督器与重连策略
 

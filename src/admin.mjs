@@ -259,6 +259,13 @@ export function createAdminPanel(options = {}) {
     '/api/mcp/start',
     '/api/mcp/stop',
     '/api/mcp/restart',
+    '/api/mcp/pause',
+    '/api/mcp/resume',
+    '/api/mcp/kill-switch',
+    '/api/activity/abort',
+    '/api/events',
+    '/api/approvals',
+    '/api/approvals/resolve',
     '/api/config',
     '/api/config/import',
     '/api/config/export',
@@ -267,7 +274,16 @@ export function createAdminPanel(options = {}) {
     '/api/publishing/probe',
     '/api/diagnostics',
     '/api/oauth/clients',
+    '/api/oauth/client-mode',
+    '/api/oauth/pending',
+    '/api/oauth/pending/resolve',
     '/api/oauth/revoke-client',
+    '/api/audit/output',
+    '/api/snapshots',
+    '/api/snapshots/restore',
+    '/api/fs/dirs',
+    '/api/starter-prompt',
+    '/api/host/shutdown',
     '/api/tokens/rotate-owner',
     '/api/tokens/rotate-admin',
     '/api/logs',
@@ -395,6 +411,140 @@ export function createAdminPanel(options = {}) {
       return true;
     }
 
+    if (pathname === '/api/events') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store',
+        Connection: 'keep-alive',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      });
+      const send = (event, data) => {
+        if (res.writableEnded || res.destroyed) return;
+        try {
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        } catch (_) { /* ignore */ }
+      };
+      send('status', hostController.getStatus());
+      const unsubscribe = hostController.subscribeEvents((type, payload) => send(type, payload));
+      const heartbeat = setInterval(() => {
+        if (res.writableEnded || res.destroyed) return;
+        try { res.write(': ping\n\n'); } catch (_) { /* ignore */ }
+      }, 20000);
+      if (typeof heartbeat.unref === 'function') heartbeat.unref();
+      req.on('close', () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      });
+      return true;
+    }
+
+    if (pathname === '/api/audit/output') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      const id = (urlObj.searchParams.get('id') || '').trim();
+      const stream = (urlObj.searchParams.get('stream') || 'stdout').trim();
+      try {
+        const data = hostController.getAuditCommandOutput(id, stream);
+        writeJson(res, 200, { ok: true, data });
+      } catch (err) {
+        writeJson(res, 404, { ok: false, error: { code: (err && err.code) || 'OUTPUT_NOT_FOUND', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/snapshots') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      const rawLimit = Number(urlObj.searchParams.get('limit'));
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.trunc(rawLimit)) : 50;
+      const snapshots = hostController.listSnapshots(limit);
+      writeJson(res, 200, { ok: true, data: { snapshots, count: snapshots.length } });
+      return true;
+    }
+
+    if (pathname === '/api/snapshots/restore') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      const snapshotId = typeof body.snapshotId === 'string' ? body.snapshotId.trim() : '';
+      if (!snapshotId) {
+        writeJson(res, 400, { ok: false, error: { code: 'INVALID_ARGS', message: 'body.snapshotId is required' } });
+        return true;
+      }
+      try {
+        const data = hostController.restoreSnapshot(snapshotId, { force: body.force === true });
+        writeJson(res, 200, { ok: true, data });
+      } catch (err) {
+        const status = err && err.code === 'SNAPSHOT_CONFLICT' ? 409 : 400;
+        writeJson(res, status, {
+          ok: false,
+          error: {
+            code: (err && err.code) || 'SNAPSHOT_RESTORE_FAILED',
+            message: (err && err.message) || String(err),
+            ...(err && err.conflicts ? { conflicts: err.conflicts } : {}),
+          },
+        });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/fs/dirs') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      const target = urlObj.searchParams.get('path') || '';
+      try {
+        const data = hostController.browseLocalDirs(target);
+        writeJson(res, 200, { ok: true, data });
+      } catch (err) {
+        writeJson(res, 400, { ok: false, error: { code: (err && err.code) || 'DIR_BROWSE_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/starter-prompt') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      writeJson(res, 200, { ok: true, data: hostController.buildStarterPrompt() });
+      return true;
+    }
+
+    if (pathname === '/api/approvals') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      const items = hostController.listPendingApprovals();
+      writeJson(res, 200, { ok: true, data: { approvals: items, count: items.length } });
+      return true;
+    }
+
+    if (pathname === '/api/approvals/resolve') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      const result = hostController.resolveToolApproval(body.id, { decision: body.decision, reason: body.reason });
+      if (!result.ok) {
+        writeJson(res, 404, { ok: false, error: { code: result.code || 'APPROVAL_NOT_FOUND', message: result.message || 'Not found' } });
+        return true;
+      }
+      writeJson(res, 200, { ok: true, data: result });
+      return true;
+    }
+
+    if (pathname === '/api/activity/abort') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      if (typeof body.auditId !== 'string' || !body.auditId.trim()) {
+        writeJson(res, 400, { ok: false, error: { code: 'INVALID_ARGS', message: 'body.auditId is required' } });
+        return true;
+      }
+      writeJson(res, 200, { ok: true, data: hostController.abortCall(body.auditId.trim()) });
+      return true;
+    }
+
+    if (pathname === '/api/host/shutdown') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      try { await readBody(req); } catch (_) { /* ignore */ }
+      writeJson(res, 200, { ok: true, data: hostController.requestShutdown() });
+      return true;
+    }
+
     // ---- MCP Lifecycle ----
     if (pathname === '/api/mcp/start') {
       if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
@@ -429,6 +579,38 @@ export function createAdminPanel(options = {}) {
       } catch (err) {
         writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'MCP_RESTART_FAILED', message: (err && err.message) || String(err) } });
       }
+      return true;
+    }
+
+    if (pathname === '/api/mcp/pause') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      try { await readBody(req); } catch (_) { /* ignore */ }
+      try {
+        const status = hostController.pauseMcp();
+        writeJson(res, 200, { ok: true, data: { paused: true, status } });
+      } catch (err) {
+        writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'PAUSE_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/mcp/resume') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      try { await readBody(req); } catch (_) { /* ignore */ }
+      try {
+        const status = hostController.resumeMcp();
+        writeJson(res, 200, { ok: true, data: { paused: false, status } });
+      } catch (err) {
+        writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'RESUME_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/mcp/kill-switch') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      try { await readBody(req); } catch (_) { /* ignore */ }
+      const result = hostController.killSwitch();
+      writeJson(res, 200, { ok: true, data: result });
       return true;
     }
 
@@ -537,6 +719,43 @@ export function createAdminPanel(options = {}) {
       return true;
     }
 
+    if (pathname === '/api/oauth/client-mode') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      if (typeof body.clientId !== 'string' || !body.clientId.trim()) {
+        writeJson(res, 400, { ok: false, error: { code: 'INVALID_ARGS', message: 'body.clientId is required' } });
+        return true;
+      }
+      try {
+        const result = hostController.setOAuthClientMaxMode(body.clientId.trim(), body.maxMode);
+        writeJson(res, 200, { ok: true, data: result });
+      } catch (err) {
+        writeJson(res, 400, { ok: false, error: { code: (err && err.code) || 'INVALID_MODE', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/oauth/pending') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      const pending = hostController.listPendingOAuth();
+      writeJson(res, 200, { ok: true, data: { pending, count: pending.length } });
+      return true;
+    }
+
+    if (pathname === '/api/oauth/pending/resolve') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      const result = hostController.resolvePendingOAuth(body.nonce, body.decision);
+      if (!result.ok) {
+        writeJson(res, 400, { ok: false, error: { code: result.code || 'OAUTH_RESOLVE_FAILED', message: result.message || 'Failed' } });
+        return true;
+      }
+      writeJson(res, 200, { ok: true, data: result });
+      return true;
+    }
+
     if (pathname === '/api/oauth/revoke-client') {
       if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
       const body = await readJsonBody(req, res);
@@ -601,7 +820,7 @@ export function createAdminPanel(options = {}) {
         return true;
       }
       if (hostController) {
-        const st = hostController.setMode(next);
+        const st = hostController.setMode(next, { ttlMinutes: body.ttlMinutes });
         writeJson(res, 200, {
           ok: true,
           data: {
@@ -609,6 +828,7 @@ export function createAdminPanel(options = {}) {
             readOnly: st.readOnly,
             allowWrite: st.allowWrite,
             allowShell: st.allowShell,
+            elevationExpiresAt: st.elevationExpiresAt || null,
             tools: st.tools,
           },
         });
@@ -694,6 +914,7 @@ export function createAdminPanel(options = {}) {
         const st = hostController.setProtection({
           sandbox: hasSandbox ? body.sandbox : undefined,
           sensitiveFilter: hasSensitive ? body.sensitiveFilter : undefined,
+          ttlMinutes: body.ttlMinutes,
         });
         writeJson(res, 200, {
           ok: true,
@@ -703,6 +924,7 @@ export function createAdminPanel(options = {}) {
             sensitiveFilter: st.sensitiveFilter,
             allowSensitive: st.allowSensitive,
             stateDirProtected: st.stateDirProtected,
+            elevationExpiresAt: st.elevationExpiresAt || null,
             mode: st.mode,
             tools: st.tools,
           },

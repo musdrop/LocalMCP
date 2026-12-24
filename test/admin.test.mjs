@@ -194,7 +194,7 @@ test('admin API requires the local admin token and reports live status', async (
   assert.equal(st.sensitiveFilter, true);
   assert.equal(st.allowSensitive, false);
   assert.equal(st.stateDirProtected, true);
-  assert.deepEqual(st.tools, ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'workspace_info']);
+  assert.deepEqual(st.tools, ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info']);
   assert.equal(st.localMcpUrl, `${info.baseUrl}/mcp`);
   assert.equal(st.tunnel.publicMcpUrl, 'https://demo.trycloudflare.com/mcp');
   assert.equal(JSON.stringify(json).includes(ADMIN_TOKEN), false, 'status must not leak the admin token');
@@ -224,7 +224,7 @@ test('admin API audit returns newest-first template-free tool records', async ()
 });
 
 test('POST /api/mode hot-swaps permission modes, enforces origin checks and updates tools/list', async () => {
-  assert.deepEqual(await mcpListTools(), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'workspace_info']);
+  assert.deepEqual(await mcpListTools(), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info']);
 
   // cross-origin and missing-token attempts do nothing
   let res = await fetch(`${info.baseUrl}/api/mode`, {
@@ -246,14 +246,14 @@ test('POST /api/mode hot-swaps permission modes, enforces origin checks and upda
   assert.ok(json.data.tools.includes('write_file'));
   assert.ok(!json.data.tools.includes('run_command'));
   assert.equal(tools.mode, 'write');
-  assert.deepEqual(await mcpListTools(), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
+  assert.deepEqual(await mcpListTools(), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
 
   res = await api('/api/mode', { method: 'POST', body: { mode: 'full' } });
   json = await res.json();
   assert.equal(json.data.mode, 'full');
   assert.equal(json.data.allowShell, true);
   assert.ok(json.data.tools.includes('run_command'));
-  assert.deepEqual(await mcpListTools(), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'write_file', 'edit_file', 'apply_patch', 'run_command', 'workspace_info']);
+  assert.deepEqual(await mcpListTools(), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'run_command', 'read_command_output', 'workspace_info']);
   const run = await tools.execute('run_command', { command: 'echo admin-mode-full' });
   assert.equal(run.result.ok, true);
   assert.match(run.result.stdout, /admin-mode-full/);

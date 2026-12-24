@@ -12,18 +12,23 @@ export const CONFIG_SCHEMA_VERSION = 1;
 export const DEFAULT_PANEL_PORT = 18765;
 export const DEFAULT_MCP_PORT = 8766;
 
-export const PUBLISHING_PROVIDERS = ['external', 'auto', 'quick', 'named', 'ssh', 'none'];
+export const PUBLISHING_PROVIDERS = ['auto', 'external', 'tailscale', 'quick', 'named', 'ssh', 'none'];
 export const FRP_PROXY_TYPES = ['http', 'https', 'tcp'];
+export const APPROVAL_MODES = ['off', 'shell', 'mutations'];
 export const ALL_TOOL_NAMES = [
   'list_dir',
   'search_files',
   'find_files',
   'read_file',
+  'read_many_files',
+  'read_media',
   'get_file_info',
+  'git_inspect',
   'write_file',
   'edit_file',
   'apply_patch',
   'run_command',
+  'read_command_output',
   'workspace_info',
 ];
 
@@ -77,9 +82,13 @@ export function createDefaultConfig({ workspaceDir = process.cwd() } = {}) {
       skipDirs: ['.git', 'node_modules'],
       disabledTools: [],
       commandTimeoutMs: 30000,
+      requireApproval: 'off',
+      approvalTimeoutSec: 60,
+      snapshotsEnabled: true,
+      maxSnapshots: 100,
     },
     publishing: {
-      provider: 'external',
+      provider: 'auto',
       publicBaseUrl: '',
       forcePublicOrigin: true,
       frp: {
@@ -95,6 +104,9 @@ export function createDefaultConfig({ workspaceDir = process.cwd() } = {}) {
         autoDownload: true,
       },
       ssh: {
+        binPath: '',
+      },
+      tailscale: {
         binPath: '',
       },
     },
@@ -185,6 +197,7 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
   const frpIn = (pubIn.frp && typeof pubIn.frp === 'object') ? pubIn.frp : {};
   const cfIn = (pubIn.cloudflared && typeof pubIn.cloudflared === 'object') ? pubIn.cloudflared : {};
   const sshIn = (pubIn.ssh && typeof pubIn.ssh === 'object') ? pubIn.ssh : {};
+  const tsIn = (pubIn.tailscale && typeof pubIn.tailscale === 'object') ? pubIn.tailscale : {};
   const oauthIn = (src.oauth && typeof src.oauth === 'object') ? src.oauth : {};
   const logIn = (src.logging && typeof src.logging === 'object') ? src.logging : {};
 
@@ -240,6 +253,12 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
     allowedSet: new Set(ALL_TOOL_NAMES),
   });
 
+  const rawApproval = typeof wsIn.requireApproval === 'string' ? wsIn.requireApproval.trim().toLowerCase() : def.workspace.requireApproval;
+  if (!APPROVAL_MODES.includes(rawApproval) && strict) {
+    throw makeConfigError('INVALID_CONFIG', `workspace.requireApproval 必须是 ${APPROVAL_MODES.join(' / ')} 之一`);
+  }
+  const requireApproval = APPROVAL_MODES.includes(rawApproval) ? rawApproval : def.workspace.requireApproval;
+
   const presets = asStringList(wsIn.presets, def.workspace.presets, { maxItems: 30 })
     .map((p) => {
       const exp = expandHomeDir(p);
@@ -272,6 +291,10 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
       skipDirs: asStringList(wsIn.skipDirs, def.workspace.skipDirs, { maxItems: 100 }),
       disabledTools,
       commandTimeoutMs: asIntInRange(wsIn.commandTimeoutMs, def.workspace.commandTimeoutMs, 1000, 300000, 'workspace.commandTimeoutMs', strict),
+      requireApproval,
+      approvalTimeoutSec: asIntInRange(wsIn.approvalTimeoutSec, def.workspace.approvalTimeoutSec, 15, 300, 'workspace.approvalTimeoutSec', strict),
+      snapshotsEnabled: wsIn.snapshotsEnabled !== undefined ? Boolean(wsIn.snapshotsEnabled) : def.workspace.snapshotsEnabled,
+      maxSnapshots: asIntInRange(wsIn.maxSnapshots, def.workspace.maxSnapshots, 10, 1000, 'workspace.maxSnapshots', strict),
     },
     publishing: {
       provider,
@@ -291,6 +314,9 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
       },
       ssh: {
         binPath: typeof sshIn.binPath === 'string' ? sshIn.binPath.trim() : def.publishing.ssh.binPath,
+      },
+      tailscale: {
+        binPath: typeof tsIn.binPath === 'string' ? tsIn.binPath.trim() : def.publishing.tailscale.binPath,
       },
     },
     oauth: {
@@ -342,14 +368,26 @@ export function loadConfig(stateDir, { workspaceDir = process.cwd(), configPath 
   return {
     path: file,
     exists: true,
-    config: normalizeConfig(parsed, { workspaceDir, strict: false }),
+    config: (() => {
+      const cfg = normalizeConfig(parsed, { workspaceDir, strict: false });
+      // Security invariant: disabling path sandbox or sensitive path filter is
+      // strictly session-only and always recovers to enabled on restart.
+      cfg.workspace.sandbox = true;
+      cfg.workspace.sensitiveFilter = true;
+      return cfg;
+    })(),
   };
 }
 
 export function saveConfig(stateDir, config, { configPath, workspaceDir } = {}) {
   const file = configPath ? path.resolve(configPath) : configFilePath(stateDir);
   const normalized = normalizeConfig(config, { workspaceDir: workspaceDir || (config && config.workspace && config.workspace.root) || process.cwd(), strict: true });
-  atomicWriteFile(file, JSON.stringify(normalized, null, 2) + '\n', 0o600);
+  // Never persist disabled safety guards (sandbox=false / sensitiveFilter=false)
+  // to config.json; they remain in-memory only for the current session.
+  const diskCopy = JSON.parse(JSON.stringify(normalized));
+  diskCopy.workspace.sandbox = true;
+  diskCopy.workspace.sensitiveFilter = true;
+  atomicWriteFile(file, JSON.stringify(diskCopy, null, 2) + '\n', 0o600);
   return { path: file, config: normalized };
 }
 
@@ -390,6 +428,7 @@ export function classifyConfigChanges(prev, next) {
   if (!eq(prev.publishing.forcePublicOrigin, next.publishing.forcePublicOrigin)) mcpRestart.push('publishing.forcePublicOrigin');
   if (!eq(prev.publishing.cloudflared, next.publishing.cloudflared)) mcpRestart.push('publishing.cloudflared');
   if (!eq(prev.publishing.ssh, next.publishing.ssh)) mcpRestart.push('publishing.ssh');
+  if (!eq(prev.publishing.tailscale, next.publishing.tailscale)) mcpRestart.push('publishing.tailscale');
   if (!eq(prev.publishing.frp, next.publishing.frp)) hot.push('publishing.frp');
 
   if (!eq(prev.workspace, next.workspace)) hot.push('workspace');

@@ -69,7 +69,7 @@ test('health is public, leaks no workspace path, and sends no wildcard CORS', as
   assert.equal(json.ok, true);
   assert.equal(json.name, 'localmcp-workspace');
   assert.equal(json.mode, 'write');
-  assert.deepEqual(json.tools, ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
+  assert.deepEqual(json.tools, ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
   assert.equal(json.workspaceRoot, undefined);
 
   res = await fetch(info.healthUrl, { headers: { authorization: `Bearer ${ownerToken}` } });
@@ -104,7 +104,7 @@ test('MCP JSON-RPC handles initialize, tools/list, tools/call, notifications, ba
 
   const listed = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { headers: { 'mcp-session-id': sid } });
   assert.equal(listed.status, 200);
-  assert.deepEqual(listed.json.result.tools.map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
+  assert.deepEqual(listed.json.result.tools.map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
 
   const ping = await rpc({ jsonrpc: '2.0', id: 3, method: 'ping' });
   assert.deepEqual(ping.json.result, {});
@@ -571,7 +571,7 @@ test('readonly mode server hides mutating tools and enforces it on calls', async
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     });
     let json = await r.json();
-    assert.deepEqual(json.result.tools.map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'workspace_info']);
+    assert.deepEqual(json.result.tools.map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info']);
 
     r = await fetch(roInfo.endpointUrl, {
       method: 'POST',

@@ -356,17 +356,19 @@ function renderApprovalPage({
   nonce,
   authEnabled = true,
   ownerTokenRequired = false,
+  lang = 'en',
 }) {
+  const isZh = lang === 'zh';
   const pkceLabel = codeChallenge
     ? `PKCE (${codeChallengeMethod || 'plain'})`
-    : 'No PKCE';
+    : (isZh ? '无 PKCE' : 'No PKCE');
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="${isZh ? 'zh-CN' : 'en'}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Authorize Access - LocalMCP Workspace MCP</title>
+  <title>${isZh ? '授权工作区访问 - LocalMCP' : 'Authorize Access - LocalMCP Workspace MCP'}</title>
   <style>
     :root {
       color-scheme: dark;
@@ -507,20 +509,35 @@ function renderApprovalPage({
       color: var(--muted);
       line-height: 1.4;
     }
+    .panel-tip {
+      margin-bottom: 16px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      font-size: 12.5px;
+      color: #bae6fd;
+      line-height: 1.45;
+    }
   </style>
 </head>
 <body>
   <main class="card">
     <div class="badge">LocalMCP Workspace MCP &middot; OAuth 2.0</div>
-    <h1>Authorize Workspace Access</h1>
-    <p class="sub"><strong>${escapeHtml(clientName || clientId)}</strong> is requesting permission to call sandboxed MCP workspace tools on this machine.</p>
+    <h1>${isZh ? '授权访问本地工作区' : 'Authorize Workspace Access'}</h1>
+    <p class="sub">${isZh
+      ? `<strong>${escapeHtml(clientName || clientId)}</strong> 正在请求调用你本机受沙箱保护的 MCP 工作区工具。`
+      : `<strong>${escapeHtml(clientName || clientId)}</strong> is requesting permission to call sandboxed MCP workspace tools on this machine.`}</p>
     <div class="meta">
-      <div class="row"><span class="label">Server</span><span class="val">${escapeHtml(origin)}</span></div>
-      <div class="row"><span class="label">Client ID</span><span class="val">${escapeHtml(clientId)}</span></div>
-      <div class="row"><span class="label">Redirect URI</span><span class="val">${escapeHtml(redirectUri)}</span></div>
-      <div class="row"><span class="label">Scope</span><span class="val">${escapeHtml(scope)}</span></div>
-      <div class="row"><span class="label">Security</span><span class="val">${escapeHtml(pkceLabel)}</span></div>
+      <div class="row"><span class="label">${isZh ? '服务端' : 'Server'}</span><span class="val">${escapeHtml(origin)}</span></div>
+      <div class="row"><span class="label">${isZh ? '客户端 ID' : 'Client ID'}</span><span class="val">${escapeHtml(clientId)}</span></div>
+      <div class="row"><span class="label">${isZh ? '回调地址' : 'Redirect URI'}</span><span class="val">${escapeHtml(redirectUri)}</span></div>
+      <div class="row"><span class="label">${isZh ? '权限范围' : 'Scope'}</span><span class="val">${escapeHtml(scope)}</span></div>
+      <div class="row"><span class="label">${isZh ? '安全校验' : 'Security'}</span><span class="val">${escapeHtml(pkceLabel)}</span></div>
     </div>
+    <div class="panel-tip" id="panelTip">${isZh
+      ? '💡 快捷方式：你也可以直接在本机 LocalMCP 管理后台顶部横幅点击「一键批准」，本页将自动跳转，无需复制粘贴令牌。'
+      : '💡 Tip: You can also click "One-Click Approve" in your local LocalMCP Admin Panel — this page will redirect automatically without pasting the token.'}</div>
     <form method="POST" action="/oauth/authorize">
       <input type="hidden" name="nonce" value="${escapeHtml(nonce)}">
       <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
@@ -530,17 +547,36 @@ function renderApprovalPage({
       <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}">
       <input type="hidden" name="code_challenge_method" value="${escapeHtml(codeChallengeMethod)}">
       ${authEnabled ? `<div class="token-box">
-        <label for="owner_token">Workspace Owner Token${ownerTokenRequired ? ' (Required)' : ''}</label>
-        <input type="password" id="owner_token" name="owner_token" autocomplete="off" placeholder="${ownerTokenRequired ? 'Enter the Owner Token printed in your terminal' : 'Enter the Owner Token'}"${ownerTokenRequired ? ' required' : ''}>
-        <div class="hint">${ownerTokenRequired ? 'Approval requires the Owner Token printed in your terminal (also saved in owner-token.txt in the LocalMCP state directory).' : 'Enter the Owner Token to approve access.'}</div>
+        <label for="owner_token">${isZh ? 'Workspace Owner Token（必填）' : `Workspace Owner Token${ownerTokenRequired ? ' (Required)' : ''}`}</label>
+        <input type="password" id="owner_token" name="owner_token" autocomplete="off" placeholder="${isZh ? '粘贴终端或管理后台复制的完整 Owner Token' : (ownerTokenRequired ? 'Enter the Owner Token printed in your terminal' : 'Enter the Owner Token')}"${ownerTokenRequired ? ' required' : ''}>
+        <div class="hint">${isZh ? '请粘贴终端输出、owner-token.txt 或管理后台“复制”按钮获取的 48 位令牌。' : (ownerTokenRequired ? 'Approval requires the Owner Token printed in your terminal (also saved in owner-token.txt in the LocalMCP state directory).' : 'Enter the Owner Token to approve access.')}</div>
       </div>` : ''}
       <div class="actions">
-        <button type="submit" name="decision" value="approve" class="btn-approve">Approve Access</button>
-        <button type="submit" name="decision" value="deny" class="btn-deny">Deny</button>
+        <button type="submit" name="decision" value="approve" class="btn-approve">${isZh ? '批准授权' : 'Approve Access'}</button>
+        <button type="submit" name="decision" value="deny" class="btn-deny">${isZh ? '拒绝' : 'Deny'}</button>
       </div>
     </form>
-    <div class="foot">Tokens are stored locally in oauth.json. Tool availability follows the --allow-write / --allow-shell mode of the server.</div>
+    <div class="foot">${isZh ? '令牌保存在本地 oauth.json，可用工具严格遵循当前管理后台设置的权限模式。' : 'Tokens are stored locally in oauth.json. Tool availability follows the --allow-write / --allow-shell mode of the server.'}</div>
   </main>
+  <script>
+    (function () {
+      var nonce = ${JSON.stringify(nonce)};
+      var timer = setInterval(function () {
+        fetch('/oauth/authorize/status?nonce=' + encodeURIComponent(nonce), { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (d) {
+            if (!d) return;
+            if (d.status === 'completed' && d.redirectLocation) {
+              clearInterval(timer);
+              window.location.href = d.redirectLocation;
+            } else if (d.status === 'expired') {
+              clearInterval(timer);
+            }
+          })
+          .catch(function () {});
+      }, 1500);
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -560,6 +596,7 @@ export function createOAuthManager({
   accessTokenTtlSec = ACCESS_TOKEN_TTL_SEC,
   refreshTokenTtlSec = Math.round(REFRESH_TOKEN_TTL_MS / 1000),
   authCodeTtlSec = Math.round(AUTH_CODE_TTL_MS / 1000),
+  onPendingChange = null,
 } = {}) {
   let currentExpectedToken = typeof expectedToken === 'string' ? expectedToken : '';
   let currentPublicBaseUrl = typeof publicBaseUrl === 'string' ? publicBaseUrl.trim().replace(/\/+$/, '') : '';
@@ -567,7 +604,14 @@ export function createOAuthManager({
   let currentAccessTokenTtlSec = Number.isFinite(Number(accessTokenTtlSec)) && Number(accessTokenTtlSec) >= 60 ? Math.trunc(Number(accessTokenTtlSec)) : ACCESS_TOKEN_TTL_SEC;
   let currentRefreshTokenTtlMs = Number.isFinite(Number(refreshTokenTtlSec)) && Number(refreshTokenTtlSec) >= 300 ? Math.trunc(Number(refreshTokenTtlSec)) * 1000 : REFRESH_TOKEN_TTL_MS;
   let currentAuthCodeTtlMs = Number.isFinite(Number(authCodeTtlSec)) && Number(authCodeTtlSec) >= 30 ? Math.trunc(Number(authCodeTtlSec)) * 1000 : AUTH_CODE_TTL_MS;
+  let pendingChangeCallback = typeof onPendingChange === 'function' ? onPendingChange : null;
   const isEffectiveAuthEnabled = () => Boolean(authEnabled && currentExpectedToken.length > 0);
+
+  function notifyPendingChanged() {
+    if (typeof pendingChangeCallback === 'function') {
+      try { pendingChangeCallback(listPendingAuthorizations()); } catch (_) { /* ignore */ }
+    }
+  }
   const dir = path.resolve(stateDir);
   const oauthFilePath = path.join(dir, 'oauth.json');
 
@@ -716,20 +760,32 @@ export function createOAuthManager({
     }
   }
 
-  function verifyAccessToken(bearerToken) {
-    if (typeof bearerToken !== 'string' || !bearerToken) return false;
+  function verifyAccessTokenInfo(bearerToken) {
+    if (typeof bearerToken !== 'string' || !bearerToken) return null;
     const now = Date.now();
     let rec = store.accessTokens[bearerToken];
     if (!rec) {
       loadStore();
       rec = store.accessTokens[bearerToken];
     }
-    if (!rec || typeof rec !== 'object') return false;
+    if (!rec || typeof rec !== 'object') return null;
     if (typeof rec.expiresAt !== 'number' || rec.expiresAt <= now) {
       delete store.accessTokens[bearerToken];
-      return false;
+      return null;
     }
-    return safeEqual(bearerToken, rec.token || bearerToken);
+    if (!safeEqual(bearerToken, rec.token || bearerToken)) return null;
+    const client = (rec.client_id && store.clients[rec.client_id]) || null;
+    return {
+      ok: true,
+      clientId: rec.client_id || null,
+      clientName: (client && client.client_name) || rec.client_id || 'OAuth Client',
+      scope: rec.scope || 'mcp:tools',
+      maxMode: (client && typeof client.maxMode === 'string') ? client.maxMode : null,
+    };
+  }
+
+  function verifyAccessToken(bearerToken) {
+    return Boolean(verifyAccessTokenInfo(bearerToken));
   }
 
   function issueTokenPair(clientId, scope = 'mcp:tools') {
@@ -901,16 +957,21 @@ export function createOAuthManager({
     const nonce = crypto.randomBytes(18).toString('base64url');
     pendingNonces.set(nonce, {
       client_id: clientId,
+      client_name: client.client_name || clientId,
       redirect_uri: redirectUri,
       state,
       scope,
       code_challenge: codeChallenge,
       code_challenge_method: codeChallengeMethod,
       requireOwnerToken: ownerTokenRequired,
+      createdAt: Date.now(),
       expiresAt: Date.now() + NONCE_TTL_MS,
     });
+    notifyPendingChanged();
 
     const origin = getOrigin(req);
+    const acceptLang = String((req.headers && req.headers['accept-language']) || '').trim().toLowerCase();
+    const lang = acceptLang.startsWith('zh') ? 'zh' : 'en';
     const html = renderApprovalPage({
       origin,
       clientName: client.client_name,
@@ -923,9 +984,29 @@ export function createOAuthManager({
       nonce,
       authEnabled: isEffectiveAuthEnabled(),
       ownerTokenRequired,
+      lang,
     });
 
     writeHtml(res, 200, html, corsHeaders);
+  }
+
+  function handleAuthorizeStatusGet(res, urlObj) {
+    pruneInMemory();
+    const nonce = (urlObj.searchParams.get('nonce') || '').trim();
+    if (!nonce) {
+      writeJson(res, 400, { status: 'invalid' }, corsHeaders);
+      return;
+    }
+    const pending = pendingNonces.get(nonce);
+    if (!pending || pending.expiresAt <= Date.now()) {
+      writeJson(res, 200, { status: 'expired' }, corsHeaders);
+      return;
+    }
+    if (pending.completed && pending.redirectLocation) {
+      writeJson(res, 200, { status: 'completed', redirectLocation: pending.redirectLocation }, corsHeaders);
+      return;
+    }
+    writeJson(res, 200, { status: 'pending' }, corsHeaders);
   }
 
   async function handleAuthorizePost(req, res) {
@@ -1073,6 +1154,7 @@ export function createOAuthManager({
 
     pending.completed = true;
     pending.redirectLocation = targetUrl.toString();
+    notifyPendingChanged();
     writeEmpty(res, 302, {
       ...corsHeaders,
       Location: pending.redirectLocation,
@@ -1316,6 +1398,15 @@ export function createOAuthManager({
     }
 
     // Authorization Endpoint (GET approval page, POST approval decision)
+    if (pathname === '/oauth/authorize/status' || pathname === '/oauth/authorize/status/') {
+      if (method !== 'GET') {
+        writeJson(res, 405, { error: 'invalid_request', error_description: 'Use GET' }, { ...corsHeaders, Allow: 'GET' });
+        return true;
+      }
+      handleAuthorizeStatusGet(res, urlObj);
+      return true;
+    }
+
     if (pathname === '/oauth/authorize' || pathname === '/oauth/authorize/') {
       if (method === 'OPTIONS') {
         writeEmpty(res, 204, corsHeaders);
@@ -1365,7 +1456,94 @@ export function createOAuthManager({
     pendingNonces.clear();
     authCodes.clear();
     saveStore();
+    notifyPendingChanged();
     return counts;
+  }
+
+  function listPendingAuthorizations() {
+    pruneInMemory();
+    const now = Date.now();
+    const list = [];
+    for (const [nonce, rec] of pendingNonces.entries()) {
+      if (!rec || rec.completed || rec.expiresAt <= now) continue;
+      list.push({
+        nonce,
+        clientId: rec.client_id,
+        clientName: rec.client_name || rec.client_id,
+        redirectUri: rec.redirect_uri,
+        scope: rec.scope || 'mcp:tools',
+        createdAt: rec.createdAt || now,
+        expiresAt: rec.expiresAt,
+      });
+    }
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return list;
+  }
+
+  function resolvePendingAuthorization(nonce, decision) {
+    pruneInMemory();
+    const key = typeof nonce === 'string' ? nonce.trim() : '';
+    const pending = key ? pendingNonces.get(key) : null;
+    if (!pending || pending.expiresAt <= Date.now()) {
+      if (key) pendingNonces.delete(key);
+      notifyPendingChanged();
+      return { ok: false, code: 'NONCE_EXPIRED', message: '授权请求不存在或已过期' };
+    }
+    if (pending.completed) {
+      return { ok: true, alreadyCompleted: true, clientId: pending.client_id, clientName: pending.client_name || pending.client_id };
+    }
+    const act = String(decision || '').trim().toLowerCase();
+    if (act !== 'approve' && act !== 'deny') {
+      return { ok: false, code: 'INVALID_DECISION', message: 'decision 必须是 approve 或 deny' };
+    }
+    let targetUrl;
+    try { targetUrl = new URL(pending.redirect_uri); } catch (_) {
+      return { ok: false, code: 'INVALID_REDIRECT_URI', message: '回调地址无效' };
+    }
+    if (act === 'approve') {
+      const code = 'gbc_' + crypto.randomBytes(24).toString('base64url');
+      authCodes.set(code, {
+        client_id: pending.client_id,
+        redirect_uri: pending.redirect_uri,
+        scope: pending.scope,
+        code_challenge: pending.code_challenge,
+        code_challenge_method: pending.code_challenge_method,
+        expiresAt: Date.now() + currentAuthCodeTtlMs,
+      });
+      targetUrl.searchParams.set('code', code);
+      if (pending.state) targetUrl.searchParams.set('state', pending.state);
+    } else {
+      targetUrl.searchParams.set('error', 'access_denied');
+      targetUrl.searchParams.set('error_description', 'Owner denied the authorization request');
+      if (pending.state) targetUrl.searchParams.set('state', pending.state);
+    }
+    pending.completed = true;
+    pending.redirectLocation = targetUrl.toString();
+    notifyPendingChanged();
+    return {
+      ok: true,
+      decision: act,
+      clientId: pending.client_id,
+      clientName: pending.client_name || pending.client_id,
+    };
+  }
+
+  function setClientMaxMode(clientId, maxMode) {
+    const id = typeof clientId === 'string' ? clientId.trim() : '';
+    if (!id) return { found: false, maxMode: null };
+    const normalized = (maxMode === null || maxMode === undefined || maxMode === '' || maxMode === 'inherit')
+      ? null
+      : String(maxMode).trim().toLowerCase();
+    if (normalized !== null && !['readonly', 'write', 'full'].includes(normalized)) {
+      throw Object.assign(new Error('maxMode 必须是 null/inherit | readonly | write | full'), { code: 'INVALID_MODE' });
+    }
+    loadStore();
+    const client = store.clients && store.clients[id];
+    if (!client) return { found: false, maxMode: null };
+    if (normalized === null) delete client.maxMode;
+    else client.maxMode = normalized;
+    saveStore();
+    return { found: true, client_id: id, client_name: client.client_name || id, maxMode: normalized };
   }
 
   function listClients() {
@@ -1385,6 +1563,7 @@ export function createOAuthManager({
       client_name: c.client_name || c.client_id,
       redirect_uris: Array.isArray(c.redirect_uris) ? [...c.redirect_uris] : [],
       scope: c.scope || 'mcp:tools',
+      maxMode: typeof c.maxMode === 'string' ? c.maxMode : null,
       issuedAt: c.client_id_issued_at ? c.client_id_issued_at * 1000 : null,
       activeAccessTokens: accessByClient.get(c.client_id) || 0,
       activeRefreshTokens: refreshByClient.get(c.client_id) || 0,
@@ -1442,16 +1621,23 @@ export function createOAuthManager({
     if (Number.isFinite(Number(patch.authCodeTtlSec)) && Number(patch.authCodeTtlSec) >= 30) {
       currentAuthCodeTtlMs = Math.trunc(Number(patch.authCodeTtlSec)) * 1000;
     }
+    if (patch.onPendingChange !== undefined) {
+      pendingChangeCallback = typeof patch.onPendingChange === 'function' ? patch.onPendingChange : null;
+    }
   }
 
   return {
     oauthFilePath,
     getOrigin,
     verifyAccessToken,
+    verifyAccessTokenInfo,
     handleRequest,
     revokeAll,
     listClients,
     revokeClient,
+    setClientMaxMode,
+    listPendingAuthorizations,
+    resolvePendingAuthorization,
     updateOptions,
   };
 }

@@ -26,37 +26,61 @@ export function renderOAuthView(root, ctx) {
             el('th', { text: '客户端名称' }),
             el('th', { text: 'Client ID' }),
             el('th', { text: '回调地址' }),
+            el('th', { text: '权限上限' }),
             el('th', { text: '有效令牌' }),
             el('th', { text: '授权时间' }),
             el('th', { className: 'col-right', text: '操作' })
           )
         ),
         el('tbody', null,
-          clients.map((c) => el('tr', null,
-            el('td', { text: c.client_name || '—' }),
-            el('td', { className: 'mono cell-nowrap', text: c.client_id }),
-            el('td', { className: 'mono cell-clip', title: (c.redirect_uris || []).join(', '), text: (c.redirect_uris || []).join(', ') || '—' }),
-            el('td', { className: 'cell-nowrap', text: `A:${c.activeAccessTokens} / R:${c.activeRefreshTokens}` }),
-            el('td', { className: 'mono cell-nowrap', text: formatTime(c.issuedAt) }),
-            el('td', { className: 'col-right' },
-              el('button', {
-                className: 'btn danger-ghost sm',
-                type: 'button',
-                text: '吊销',
-                onClick: async () => {
-                  const ok = await ctx.confirm(`吊销客户端「${c.client_name}」？`, '该客户端的所有 Access / Refresh Token 将立即失效。');
-                  if (!ok) return;
-                  try {
-                    await ctx.api('POST', '/api/oauth/revoke-client', { clientId: c.client_id });
-                    ctx.toast(`已吊销 ${c.client_name}`, 'ok');
-                    await ctx.refresh();
-                  } catch (err) {
-                    ctx.toast(err.message, 'err');
-                  }
-                },
-              })
-            )
-          ))
+          clients.map((c) => {
+            const maxModeSelect = el('select', {
+              className: 'client-mode-select',
+              title: '限制此客户端最高可使用的权限档位（不超过全局模式）',
+              onChange: async () => {
+                const nextMode = maxModeSelect.value === 'inherit' ? null : maxModeSelect.value;
+                try {
+                  await ctx.api('POST', '/api/oauth/client-mode', { clientId: c.client_id, maxMode: nextMode });
+                  ctx.toast(`已更新 ${c.client_name} 权限上限`, 'ok');
+                  await ctx.refresh();
+                } catch (err) {
+                  ctx.toast(err.message, 'err');
+                  loadClients();
+                }
+              },
+            },
+              el('option', { value: 'inherit', text: '跟随全局', selected: !c.maxMode ? 'selected' : null }),
+              el('option', { value: 'readonly', text: '仅只读', selected: c.maxMode === 'readonly' ? 'selected' : null }),
+              el('option', { value: 'write', text: '仅可写', selected: c.maxMode === 'write' ? 'selected' : null }),
+              el('option', { value: 'full', text: '允许完整', selected: c.maxMode === 'full' ? 'selected' : null })
+            );
+            return el('tr', null,
+              el('td', { text: c.client_name || '—' }),
+              el('td', { className: 'mono cell-nowrap', text: c.client_id }),
+              el('td', { className: 'mono cell-clip', title: (c.redirect_uris || []).join(', '), text: (c.redirect_uris || []).join(', ') || '—' }),
+              el('td', { className: 'cell-nowrap' }, maxModeSelect),
+              el('td', { className: 'cell-nowrap', text: `A:${c.activeAccessTokens} / R:${c.activeRefreshTokens}` }),
+              el('td', { className: 'mono cell-nowrap', text: formatTime(c.issuedAt) }),
+              el('td', { className: 'col-right' },
+                el('button', {
+                  className: 'btn danger-ghost sm',
+                  type: 'button',
+                  text: '吊销',
+                  onClick: async () => {
+                    const ok = await ctx.confirm(`吊销客户端「${c.client_name}」？`, '该客户端的所有 Access / Refresh Token 将立即失效。');
+                    if (!ok) return;
+                    try {
+                      await ctx.api('POST', '/api/oauth/revoke-client', { clientId: c.client_id });
+                      ctx.toast(`已吊销 ${c.client_name}`, 'ok');
+                      await ctx.refresh();
+                    } catch (err) {
+                      ctx.toast(err.message, 'err');
+                    }
+                  },
+                })
+              )
+            );
+          })
         )
       );
       clientsBody.replaceChildren(table);

@@ -71,10 +71,35 @@ export function renderWorkspaceView(root, ctx) {
       )
     ),
     el('div', { className: 'stack' },
+      st.workspaceWarning
+        ? el('div', { className: 'banner warn banner-inline' },
+            el('div', { className: 'banner-body' },
+              el('strong', { text: '目录范围提醒：' }),
+              el('span', { text: st.workspaceWarning })
+            ))
+        : null,
       el('div', { className: 'field' },
         el('label', { for: 'workspaceInput', text: '绝对路径' }),
         el('div', { className: 'input-group' },
           wsInput,
+          el('button', {
+            className: 'btn',
+            type: 'button',
+            text: '浏览目录…',
+            onClick: () => ctx.openFolderPicker({
+              initialPath: wsInput.value.trim() || st.workspaceRoot,
+              onSelect: async (chosen) => {
+                wsInput.value = chosen;
+                try {
+                  await ctx.api('POST', '/api/workspace', { workspace: chosen });
+                  ctx.toast('工作区已热切换', 'ok');
+                  await ctx.refresh();
+                } catch (err) {
+                  ctx.toast(err.message, 'err');
+                }
+              },
+            }),
+          }),
           el('button', {
             className: 'btn primary',
             type: 'button',

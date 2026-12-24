@@ -32,9 +32,9 @@
 - **默认安全、按需放权**：默认 `readonly` 只读模式 + 「工作区路径沙箱」+ 「敏感路径过滤」（自动屏蔽 `.env*`、私钥、`.git`、云凭据与状态目录）；随时可在本地后台一键切换 `readonly` / `write` / `full` 权限，且高风险开关不持久化。
 - **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 独立监听（默认 `127.0.0.1:8766`）；公网仅转发 MCP 端口，管理面板永不暴露公网，启停或重启 MCP 时后台不断线。
 - **7 视图本地 Web 管理后台**：覆盖总览、网络与公网发布、工作区与工具、安全与防护、OAuth 与凭证、日志与审计、系统与配置；所有配置自动持久化到 `~/.localmcp/config.json`。
-- **灵活的公网发布**：既支持零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），也一等支持自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
-- **克制而可靠的工具集**：10 个高频工作区工具，内置严格 UTF-8 校验、raw-byte SHA-256 乐观锁、原子写、批量补丁失败自动回滚，以及 worker 线程超时搜索，尽量避免 AI 误改或损坏本地文件。
-- **标准 MCP + OAuth 2.0**：内置完整 OAuth 2.0（动态客户端注册、PKCE、强制 Owner Token 同意页、单独/全量吊销），兼容 MCP `2024-11-05` 及 `2026-07-28` 最小特性集。
+- **灵活的公网发布**：默认零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），一等支持 **Tailscale Funnel（免费永久固定 `.ts.net` HTTPS 域名）** 与自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
+- **专为网页端 AI 优化的工具集**：14 个高复用工作区工具——新增批量读取 `read_many_files`、多模态看图 `read_media`、只读安全审查 `git_inspect`、长命令日志续读 `read_command_output`，并增强单文件多块编辑、`apply_patch` 移动重命名与搜索上下文行；内置严格 UTF-8 校验、raw-byte SHA-256 乐观锁、原子写、**写前自动快照与一键回滚**，以及可选的**本地面板实时人工审批**。
+- **标准 MCP + OAuth 2.0**：内置完整 OAuth 2.0（动态客户端注册、PKCE、中英双语同意页、**本地管理后台一键批准免复制令牌**、按客户端独立最高权限上限与单独/全量吊销），兼容 MCP `2024-11-05` 及 `2026-07-28` 最小特性集。
 
 ## 文档导航
 
@@ -78,7 +78,7 @@ node src/cli.mjs mcp start
 
 ```text
 ========================================================================
-  LocalMCP v0.2.1 — 本地管理后台 + MCP 服务
+  LocalMCP v0.3.0 — 本地管理后台 + MCP 服务
 ========================================================================
   管理后台    : http://127.0.0.1:18765/panel#token=<持久化 Admin Token>
   收藏夹地址  : http://127.0.0.1:18765/panel（Admin Token 已持久化保存）
@@ -128,12 +128,12 @@ node src/cli.mjs mcp start
 │   └─ 回环 Admin API（需 X-LocalMCP-Admin + 同源校验）                 │
 │                                                                      │
 │  [数据面] 127.0.0.1:8766（可独立启停 / 热切换 / 重启）                 │
-│   ├─ Streamable HTTP MCP（JSON-RPC 2.0）+ 10 个工作区工具与审计        │
-│   └─ OAuth 2.0 授权服务器（动态注册 / PKCE / 同意页 / 吊销 / Origin 锁定）│
+│   ├─ Streamable HTTP MCP（JSON-RPC 2.0）+ 14 个工作区工具与审批/审计     │
+│   └─ OAuth 2.0 授权服务器（DCR / PKCE / 一键批准 / 客户端限权 / 吊销）   │
 │                                                                      │
 │  [本地状态目录] ~/.localmcp/                                          │
 │   └─ config.json / admin-token.txt / owner-token.txt / oauth.json /  │
-│      mcp-audit.jsonl / runtime.json / tool-output/                   │
+│      mcp-audit.jsonl / runtime.json / snapshots/ / tool-output/      │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -143,14 +143,18 @@ node src/cli.mjs mcp start
 |---|---|:--:|:--:|:--:|
 | `workspace_info` | 返回工作区根目录、权限模式、可用工具清单与各项上限 | ✅ | ✅ | ✅ |
 | `list_dir` | 列出目录树（深度 1–4，上限 300 条，自动跳过 `.git` / `node_modules`） | ✅ | ✅ | ✅ |
-| `search_files` | 搜索 UTF-8 文本（正则/字面量、`include`/`exclude`、`filesOnly`，worker 超时保护） | ✅ | ✅ | ✅ |
+| `search_files` | 搜索 UTF-8 文本（正则/字面量、`include`/`exclude`、`filesOnly`、`contextLines` 上下文行，worker 超时保护） | ✅ | ✅ | ✅ |
 | `find_files` | 按路径 glob 或子串查找文件（`*.md` 匹配任意深度，worker 超时保护） | ✅ | ✅ | ✅ |
 | `read_file` | 按行读取（≤800 行 / 64KB，超长行截断；返回 raw-byte `sha256` 与截断原因） | ✅ | ✅ | ✅ |
+| `read_many_files` | 单次批量读取最多 20 个文件（共享 128KB–192KB 预算），大幅减少网页端 AI 往返轮次 | ✅ | ✅ | ✅ |
+| `read_media` | 读取工作区图片（`.png`/`.jpg`/`.webp`/`.gif`/`.svg`，≤4MB）并以多模态 image 块返回给网页 AI | ✅ | ✅ | ✅ |
 | `get_file_info` | 返回文件类型、大小、mtime、权限、硬链接数、SHA-256 与 `validUtf8` 标志 | ✅ | ✅ | ✅ |
-| `write_file` | 创建/覆写文件（原子写，支持 `expectedSha256` 乐观锁） | ❌ | ✅ | ✅ |
-| `edit_file` | 精确文本替换（默认要求唯一匹配；支持 `replaceAll`、`dryRun` 与逐行 EOL 保留） | ❌ | ✅ | ✅ |
-| `apply_patch` | 多文件 `create`/`replace`/`delete`（≤50 项，先全量校验，失败自动回滚，`dryRun`） | ❌ | ✅ | ✅ |
-| `run_command` | 在工作区执行 Shell 命令（头尾各 16KB 输出 + 完整输出落盘，超时终止整个进程树） | ❌ | ❌ | ✅ |
+| `git_inspect` | 受控只读 Git 审查（`status`/`diff`/`log`/`show`，自动脱敏屏蔽敏感文件，无需开启 `full` 模式） | ✅ | ✅ | ✅ |
+| `write_file` | 创建/覆写文件（原子写，支持 `expectedSha256` 乐观锁、`dryRun` 与写前快照） | ❌ | ✅ | ✅ |
+| `edit_file` | 精确文本替换（支持单块或 `edits[]` 多块顺序替换、唯一匹配、`dryRun` 与逐行 EOL 保留） | ❌ | ✅ | ✅ |
+| `apply_patch` | 多文件 `create`/`replace`（支持多块 `edits[]`）/`delete`/`move`（含二进制移动，≤50 项，失败自动回滚） | ❌ | ✅ | ✅ |
+| `run_command` | 在工作区执行 Shell 命令（头尾各 16KB 输出 + 完整输出落盘并返回 `outputId`，支持面板随时中止） | ❌ | ❌ | ✅ |
+| `read_command_output` | 按 `outputId` 分段读取或正则检索 `run_command` 落盘的完整 stdout/stderr 日志 | ❌ | ❌ | ✅ |
 
 - **严格隔离**：未授权工具不会出现在 `tools/list` 中，直接调用也会被拒绝；所有工具均带诚实的 MCP `annotations`。
 - **不损坏文件**：`edit_file` / `apply_patch` 采用严格 UTF-8 解码，非 UTF-8 / 二进制文件直接报错且不改动原字节；BOM 与未触碰行的换行符（CRLF / LF / 混合）原样保留。
@@ -172,21 +176,23 @@ node src/cli.mjs mcp start
 |---|---|
 | `localmcp [选项]` / `localmcp panel` | 默认命令：仅启动本地 Web 管理后台（MCP 待机） |
 | `localmcp start [选项]` / `localmcp --start` | 启动管理后台并立即拉起 MCP 服务 |
+| `localmcp daemon <start\|stop\|status\|logs>` | 后台无窗口常驻运行管理后台与 MCP 服务 |
 | `localmcp mcp <start\|stop\|restart>` | 远程启停或重启后台中的 MCP 服务 |
+| `localmcp pause` / `resume` / `kill` | 暂停/恢复 MCP（不断开托管隧道），或触发紧急熔断（中止在途任务并降级只读） |
 | `localmcp status [--json]` | 查看实例实时状态（面板端口、MCP 状态、工作区、模式、公网地址） |
 | `localmcp use [目录]` | 热切换工作区并持久化至 `config.json`（支持 `~/xxx`） |
-| `localmcp mode <readonly\|write\|full>` | 热切换权限模式 |
-| `localmcp sandbox <on\|off>` / `localmcp sensitive <on\|off>` | 运行期开关两层安全保护 |
+| `localmcp mode <readonly\|write\|full> [--ttl <分钟>]` | 热切换权限模式（附 `--ttl` 到期自动恢复只读） |
+| `localmcp sandbox <on\|off>` / `localmcp sensitive <on\|off>` | 运行期临时开关两层安全保护（仅本次会话有效，绝不持久化，支持 `--ttl`） |
 | `localmcp reconnect` | 立即重连内置托管隧道 |
 | `localmcp doctor [--json]` | 环境与运行实例一键自检 |
 | `localmcp help` / `localmcp version` | 查看帮助 / 版本号 |
 
-常用参数：`--panel-port <端口>`（默认 `18765`）、`--port <端口>`（默认 `8766`）、`--host <地址>`、`-w/--workspace <目录>`、`--config <路径>`、`--save`、`--read-only` / `--allow-write` / `--allow-shell`、`--tunnel <external\|auto\|quick\|named\|ssh\|none>`、`--public-url <url>`、`--tunnel-token <token>`、`--state-dir <目录>`、`--no-sandbox`、`--allow-sensitive`、`--no-auth`、`--no-tunnel`、`--no-download`、`--open`。
+常用参数：`--panel-port <端口>`（默认 `18765`）、`--port <端口>`（默认 `8766`）、`--host <地址>`、`-w/--workspace <目录>`、`--config <路径>`、`--save`、`--read-only` / `--allow-write` / `--allow-shell`、`--tunnel <auto\|external\|tailscale\|quick\|named\|ssh\|none>`、`--ttl <分钟>`、`--panel-only`、`--public-url <url>`、`--tunnel-token <token>`、`--state-dir <目录>`、`--no-sandbox`、`--allow-sensitive`、`--no-auth`、`--no-tunnel`、`--no-download`、`--open`。
 
 ## 测试与验证
 
 ```bash
-# 运行 74 项离线自动化测试（Windows：73 通过 + 1 项 POSIX 专属跳过）
+# 运行 80 项离线自动化测试（Windows：79 通过 + 1 项 POSIX 专属跳过）
 npm test
 
 # 真实公网隧道端到端冒烟测试（需联网，不随 npm test 运行）
@@ -202,7 +208,8 @@ src/
   config.mjs         # config.json 持久化、校验、配置生成器与持久化 admin-token.txt
   app.mjs            # 兼容入口（导出 startLocalMcpHost 及旧版 startLocalMcp）
   server.mjs         # Streamable HTTP MCP 路由（含 2026-07-28 最小兼容）与鉴权
-  tools.mjs          # 10 个工作区工具、双层防护、原子写、SHA-256 乐观锁与审计
+  tools.mjs          # 14 个工作区工具、双层防护、原子写、SHA-256 乐观锁、审批钩子与审计
+  snapshots.mjs      # 写前自动文件快照与冲突检测一键回滚引擎
   oauth.mjs          # 零依赖 OAuth 2.0 授权服务器（Origin 锁定、客户端管理与吊销）
   tunnel.mjs         # cloudflared 与 localhost.run SSH 隧道管理器
   supervisor.mjs     # 隧道监督器（存活探测、指数退避重试、手动重连）

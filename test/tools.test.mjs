@@ -50,7 +50,7 @@ test('createWorkspaceTools validates workspace and mode', () => {
 
 test('readonly mode advertises only read tools and blocks mutations', async () => {
   const tools = createWorkspaceTools({ workspaceDir: ws, mode: 'readonly', stateDir });
-  assert.deepEqual(tools.listTools().map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'workspace_info']);
+  assert.deepEqual(tools.listTools().map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info']);
 
   const info = await tools.execute('workspace_info', {});
   assert.equal(info.result.mode, 'readonly');
@@ -105,7 +105,7 @@ test('path sandbox rejects traversal, absolute outside paths and symlink escape'
 
 test('write mode writes and edits files, logs an audit diff and has no shell tool', async () => {
   const tools = createWorkspaceTools({ workspaceDir: ws, mode: 'write', stateDir });
-  assert.deepEqual(tools.listTools().map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
+  assert.deepEqual(tools.listTools().map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
 
   const w = await tools.execute('write_file', { path: 'nested/dir/hello.txt', content: 'hello world\nsecond line\n' });
   assert.equal(w.result.ok, true);
@@ -213,7 +213,7 @@ test('audit log records calls with diff preview', () => {
 
 test('setMode hot-swaps the permission mode and tool list immediately', async () => {
   const tools = createWorkspaceTools({ workspaceDir: ws, mode: 'readonly', stateDir });
-  assert.deepEqual(tools.listTools().map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'workspace_info']);
+  assert.deepEqual(tools.listTools().map((t) => t.name), ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info']);
 
   assert.equal(tools.setMode('write'), 'write');
   assert.equal(tools.mode, 'write');

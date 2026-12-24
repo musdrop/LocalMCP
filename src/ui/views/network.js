@@ -4,8 +4,9 @@
 import { el, copyText, downloadTextFile, createSettingRow } from '../api.js';
 
 const PROVIDERS = [
+  { id: 'auto', title: 'Cloudflare Quick（默认）', desc: '零配置免费 trycloudflare.com 隧道，失败回退 SSH' },
+  { id: 'tailscale', title: 'Tailscale Funnel', desc: '零成本永久固定 .ts.net HTTPS 域名（无需自有服务器）' },
   { id: 'external', title: '外部 FRP / 反向代理', desc: '由外部 frpc 或反代转发到固定端口（不托管 frpc）' },
-  { id: 'auto', title: 'Cloudflare Quick', desc: '临时 trycloudflare.com 隧道，失败回退 SSH' },
   { id: 'named', title: 'Cloudflare Named', desc: '使用 Tunnel Token 绑定自有域名' },
   { id: 'ssh', title: 'localhost.run SSH', desc: '使用本机 ssh 建立临时公网转发' },
   { id: 'none', title: '仅本机访问', desc: '仅监听本机回环，不对外发布' },
@@ -261,6 +262,34 @@ export function renderNetworkView(root, ctx) {
     sshBinInput
   );
 
+  const tsInfo = ctx.status.tailscale || {};
+  const tsBinInput = el('input', {
+    id: 'cfgTailscaleBin',
+    type: 'text',
+    className: 'mono',
+    placeholder: '留空自动检测 tailscale CLI',
+    value: (cfg.publishing.tailscale && cfg.publishing.tailscale.binPath) || '',
+  });
+  const tailscaleSection = el('div', { className: 'stack' },
+    el('div', { className: `banner ${tsInfo.loggedIn ? 'info' : 'warn'} banner-inline` },
+      el('div', { className: 'banner-body' },
+        el('strong', { text: tsInfo.loggedIn ? '已检测到本机 Tailscale：' : 'Tailscale 状态：' }),
+        el('span', {
+          className: tsInfo.loggedIn ? 'mono' : '',
+          text: tsInfo.loggedIn
+            ? `${tsInfo.publicBaseUrl}（无需买域名即可永久固定公网地址；请确认在 Tailscale 控制台已开启 Funnel）`
+            : (tsInfo.installed
+              ? `已安装 ${tsInfo.binPath}，但当前未登录或未连接，请先登录 Tailscale。`
+              : '未检测到 tailscale CLI。安装并登录 Tailscale 后即可获得免费永久固定的 .ts.net HTTPS 地址。'),
+        })
+      )
+    ),
+    el('div', { className: 'field' },
+      el('label', { for: 'cfgTailscaleBin', text: 'tailscale 可执行文件路径（可选）' }),
+      tsBinInput
+    )
+  );
+
   const choiceCards = new Map();
   function syncProviderUI() {
     for (const [id, node] of choiceCards.entries()) {
@@ -269,6 +298,7 @@ export function renderNetworkView(root, ctx) {
     frpSection.hidden = selectedProvider !== 'external' && selectedProvider !== 'named';
     cloudflaredSection.hidden = !['auto', 'quick', 'named'].includes(selectedProvider);
     sshSection.hidden = selectedProvider !== 'ssh' && selectedProvider !== 'auto';
+    tailscaleSection.hidden = selectedProvider !== 'tailscale';
     updatePreview();
   }
 
@@ -322,6 +352,9 @@ export function renderNetworkView(root, ctx) {
         ssh: {
           binPath: sshBinInput.value.trim(),
         },
+        tailscale: {
+          binPath: tsBinInput.value.trim(),
+        },
       },
     };
   }
@@ -354,7 +387,8 @@ export function renderNetworkView(root, ctx) {
       providerGrid,
       frpSection,
       cloudflaredSection,
-      sshSection
+      sshSection,
+      tailscaleSection
     ),
     el('div', { className: 'card-foot' },
       el('span', { className: 'muted-sm', text: '端口与公网配置变更将在启动或重启 MCP 后生效。' }),

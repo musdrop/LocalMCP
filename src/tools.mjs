@@ -10,8 +10,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
+
+import { savePreWriteSnapshot } from './snapshots.mjs';
 
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const MAX_LIST_ENTRIES = 300;
@@ -37,6 +39,26 @@ const MAX_FIND_DEPTH = 32;
 const MAX_SEARCH_FILES = 20000;
 const MAX_SEARCH_ENTRIES = 100000;
 const MAX_SEARCH_PATTERN_LENGTH = 256;
+const MAX_READ_MANY_FILES = 20;
+const DEFAULT_READ_MANY_BYTES = 128 * 1024;
+const MAX_READ_MANY_BYTES = 192 * 1024;
+const MAX_MEDIA_FILE_BYTES = 4 * 1024 * 1024; // 4MB
+const MAX_GIT_OUTPUT_BYTES = 64 * 1024; // 64KB
+const MAX_EDIT_MULTI_HUNKS = 30;
+const MAX_TOOL_OUTPUT_FILES = 100;
+const MAX_TOOL_OUTPUT_TOTAL_BYTES = 30 * 1024 * 1024; // 30MB
+const OUTPUT_ID_RE = /^[a-f0-9]{8,32}$/i;
+const GIT_REF_RE = /^[A-Za-z0-9._/@^~-]+$/;
+const MEDIA_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+};
+const MODE_RANK = { readonly: 0, write: 1, full: 2 };
+const APPROVAL_MODES = new Set(['off', 'shell', 'mutations']);
 
 // Default sensitive-path protection (can be fully disabled with --allow-sensitive,
 // including the LocalMCP state directory; opt-out is explicit and warned).
@@ -652,17 +674,40 @@ export function summarizeToolArgs(toolName, args = {}) {
         : '';
       return truncStr(`path="${truncStr(a.path || '', 140)}"${range}`, 240);
     }
+    case 'read_many_files': {
+      const files = Array.isArray(a.files) ? a.files : [];
+      const names = files.slice(0, 4).map((f) => truncStr(typeof f === 'string' ? f : ((f && f.path) || '?'), 60)).join(', ');
+      return truncStr(`files=${files.length} [${names}${files.length > 4 ? ', ...' : ''}]`, 240);
+    }
+    case 'read_media':
+      return truncStr(`path="${truncStr(a.path || '', 140)}"`, 240);
+    case 'git_inspect': {
+      const extras = [];
+      if (a.staged) extras.push('staged');
+      if (a.ref) extras.push(`ref="${truncStr(a.ref, 40)}"`);
+      if (a.path) extras.push(`path="${truncStr(a.path, 80)}"`);
+      return truncStr(`action=${a.action || '?'}${extras.length ? ' ' + extras.join(' ') : ''}`, 240);
+    }
+    case 'read_command_output':
+      return truncStr(`outputId=${truncStr(a.outputId || '', 32)} stream=${a.stream || 'stdout'}${a.pattern ? ` pattern="${truncStr(a.pattern, 60)}"` : ''}`, 240);
     case 'write_file': {
       const bytes = typeof a.content === 'string' ? Buffer.byteLength(a.content, 'utf8') : 0;
       return truncStr(`path="${truncStr(a.path || '', 140)}" (${bytes} bytes)`, 240);
     }
-    case 'edit_file':
+    case 'edit_file': {
+      if (Array.isArray(a.edits) && a.edits.length > 0) {
+        return truncStr(`path="${truncStr(a.path || '', 100)}" edits=${a.edits.length}`, 240);
+      }
       return truncStr(`path="${truncStr(a.path || '', 100)}" target="${truncStr(a.target || '', 70)}"`, 240);
+    }
     case 'get_file_info':
       return truncStr(`path="${truncStr(a.path || '', 140)}"`, 240);
     case 'apply_patch': {
       const changes = Array.isArray(a.changes) ? a.changes : [];
-      const paths = changes.slice(0, 4).map((c) => truncStr((c && c.path) || '?', 70)).join(', ');
+      const paths = changes.slice(0, 4).map((c) => {
+        if (!c) return '?';
+        return c.type === 'move' ? `${truncStr(c.path || '?', 35)}->${truncStr(c.toPath || '?', 35)}` : truncStr(c.path || '?', 70);
+      }).join(', ');
       return truncStr(`changes=${changes.length} [${paths}${changes.length > 4 ? ', ...' : ''}]`, 240);
     }
     case 'run_command': {
@@ -797,6 +842,7 @@ export function runSearchFiles(rootDir, args = {}, ctx = {}) {
   const caseSensitive = args.caseSensitive !== false; // default: true (historical behaviour)
   const literal = args.literal === true;
   const filesOnly = args.filesOnly === true;
+  const contextLines = clampInt(args.contextLines, 0, 0, 5);
   const flags = caseSensitive ? '' : 'i';
   let re;
   if (literal) {
@@ -854,7 +900,20 @@ export function runSearchFiles(rootDir, args = {}, ctx = {}) {
         }
         if (matches.length >= maxResults) { truncated = true; return; }
         const text = lines[i].length > 400 ? lines[i].slice(0, 400) + '...' : lines[i];
-        matches.push({ path: rel, line: i + 1, text });
+        const entry = { path: rel, line: i + 1, text };
+        if (contextLines > 0) {
+          const before = [];
+          for (let b = Math.max(0, i - contextLines); b < i; b++) {
+            before.push(lines[b].length > 400 ? lines[b].slice(0, 400) + '...' : lines[b]);
+          }
+          const after = [];
+          for (let a = i + 1; a <= Math.min(lines.length - 1, i + contextLines); a++) {
+            after.push(lines[a].length > 400 ? lines[a].slice(0, 400) + '...' : lines[a]);
+          }
+          entry.before = before;
+          entry.after = after;
+        }
+        matches.push(entry);
       }
     }
   }
@@ -946,6 +1005,11 @@ function runWorkerTool(operation, rootDir, args = {}, ctx = {}) {
           : `Search exceeded ${timeoutMs}ms budget (possible catastrophic regex backtracking or a very large workspace). Simplify the pattern, add include/exclude filters, or use literal: true.`
       ));
     }, timeoutMs);
+    if (ctx && typeof ctx.registerAbort === 'function') {
+      ctx.registerAbort(() => {
+        finish(reject, makeToolError('CALL_ABORTED', 'Search was aborted by the owner.'));
+      });
+    }
     worker.once('message', (msg) => {
       if (msg && msg.ok) finish(resolve, msg.result);
       else {
@@ -998,6 +1062,9 @@ export function toolReadFile(rootDir, args = {}, ctx = {}) {
     ? clampInt(args.endLine, totalLines, startLine, Math.max(startLine, totalLines))
     : totalLines;
   const maxEnd = Math.min(totalLines, requestedEnd, startLine + MAX_READ_LINES - 1);
+  const outputByteCap = Number.isFinite(Number(ctx && ctx._maxOutputBytes)) && Number(ctx._maxOutputBytes) > 0
+    ? Math.min(MAX_READ_OUTPUT_BYTES, Math.trunc(Number(ctx._maxOutputBytes)))
+    : MAX_READ_OUTPUT_BYTES;
 
   const outLines = [];
   let bytesUsed = 0;
@@ -1014,7 +1081,7 @@ export function toolReadFile(rootDir, args = {}, ctx = {}) {
     }
     const formatted = `${ln}: ${shownLine}`;
     const lineBytes = Buffer.byteLength(formatted, 'utf8') + (outLines.length > 0 ? 1 : 0);
-    if (bytesUsed + lineBytes > MAX_READ_OUTPUT_BYTES) {
+    if (bytesUsed + lineBytes > outputByteCap) {
       truncatedByBytes = true;
       break;
     }
@@ -1046,6 +1113,485 @@ export function toolReadFile(rootDir, args = {}, ctx = {}) {
     truncatedReasons,
     content: outLines.join('\n'),
   };
+}
+
+export function toolReadManyFiles(rootDir, args = {}, ctx = {}) {
+  const rawFiles = Array.isArray(args.files) ? args.files : null;
+  if (!rawFiles || rawFiles.length === 0) {
+    throw makeToolError('INVALID_ARGS', 'files must be a non-empty array (1 to 20 items)');
+  }
+  if (rawFiles.length > MAX_READ_MANY_FILES) {
+    throw makeToolError('INVALID_ARGS', `Too many files requested (max ${MAX_READ_MANY_FILES})`);
+  }
+  const maxTotalBytes = clampInt(args.maxTotalBytes, DEFAULT_READ_MANY_BYTES, 4096, MAX_READ_MANY_BYTES);
+  const results = [];
+  let totalBytes = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let budgetTruncated = false;
+  let resolvedRoot = rootDir;
+
+  for (let i = 0; i < rawFiles.length; i++) {
+    const entry = rawFiles[i];
+    const item = typeof entry === 'string'
+      ? { path: entry }
+      : (entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : null);
+    if (!item || typeof item.path !== 'string' || !item.path.trim()) {
+      failed++;
+      results.push({ ok: false, path: '', error: { code: 'INVALID_ARGS', message: `files[${i}].path is required` } });
+      continue;
+    }
+    const remaining = maxTotalBytes - totalBytes;
+    if (remaining < 256) {
+      budgetTruncated = true;
+      failed++;
+      results.push({
+        ok: false,
+        path: item.path,
+        error: { code: 'BATCH_BYTE_BUDGET_EXCEEDED', message: `Shared byte budget (${maxTotalBytes} bytes) exhausted; read remaining files in a follow-up call.` },
+      });
+      continue;
+    }
+    try {
+      const r = toolReadFile(rootDir, {
+        path: item.path,
+        startLine: item.startLine,
+        endLine: item.endLine,
+      }, { ...ctx, _maxOutputBytes: Math.min(MAX_READ_OUTPUT_BYTES, remaining) });
+      resolvedRoot = r.workspaceRoot || resolvedRoot;
+      totalBytes += Buffer.byteLength(r.content || '', 'utf8');
+      if (r.truncatedReasons && r.truncatedReasons.includes('byte_limit') && remaining < MAX_READ_OUTPUT_BYTES) {
+        budgetTruncated = true;
+      }
+      succeeded++;
+      const { workspaceRoot: _ws, ...rest } = r;
+      results.push(rest);
+    } catch (err) {
+      failed++;
+      results.push({
+        ok: false,
+        path: item.path,
+        error: {
+          code: (err && (err.toolCode || err.code)) || 'TOOL_ERROR',
+          message: (err && err.message) || String(err),
+        },
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    workspaceRoot: resolvedRoot,
+    files: results,
+    totalRequested: rawFiles.length,
+    succeeded,
+    failed,
+    totalBytes,
+    maxTotalBytes,
+    budgetTruncated,
+  };
+}
+
+function matchesMediaMagic(buf, mimeType) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  if (mimeType === 'image/png') {
+    return buf.length >= 8
+      && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+      && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+  }
+  if (mimeType === 'image/jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mimeType === 'image/gif') {
+    const h = buf.subarray(0, 6).toString('ascii');
+    return h === 'GIF87a' || h === 'GIF89a';
+  }
+  if (mimeType === 'image/webp') {
+    return buf.length >= 12
+      && buf.subarray(0, 4).toString('ascii') === 'RIFF'
+      && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  }
+  return true;
+}
+
+export function toolReadMedia(rootDir, args = {}, ctx = {}) {
+  if (typeof args.path !== 'string' || !args.path.trim()) {
+    throw makeToolError('INVALID_ARGS', 'path is required');
+  }
+  const { realPath, relativePath, rootReal } = resolveSafePath(rootDir, args.path, { allowOutside: outsideAllowed(ctx) });
+  assertNotSensitive(realPath, relativePath, ctx);
+
+  const ext = path.extname(realPath).toLowerCase();
+  const mimeType = MEDIA_MIME_BY_EXT[ext];
+  if (!mimeType) {
+    throw makeToolError('UNSUPPORTED_MEDIA', `Unsupported media format "${ext || '(none)'}". Supported: .png, .jpg, .jpeg, .webp, .gif, .svg`);
+  }
+
+  let st;
+  try { st = fs.statSync(realPath); } catch (_) { throw makeToolError('FILE_NOT_FOUND', `File not found: ${relativePath}`); }
+  if (!st.isFile()) throw makeToolError('NOT_A_FILE', `Path is not a file: ${relativePath}`);
+  if (st.size > MAX_MEDIA_FILE_BYTES) {
+    throw makeToolError('FILE_TOO_LARGE', `Media file exceeds ${Math.round(MAX_MEDIA_FILE_BYTES / (1024 * 1024))}MB limit: ${relativePath} (${st.size} bytes)`);
+  }
+
+  const buf = fs.readFileSync(realPath);
+  const sha256 = sha256Buffer(buf);
+
+  if (mimeType === 'image/svg+xml') {
+    const text = decodeUtf8Strict(buf, relativePath);
+    const capped = text.length > MAX_READ_OUTPUT_BYTES ? text.slice(0, MAX_READ_OUTPUT_BYTES) + '\n... [svg truncated]' : text;
+    return {
+      ok: true,
+      workspaceRoot: rootReal,
+      path: relativePath,
+      mimeType,
+      byteSize: buf.length,
+      sha256,
+      content: capped,
+      truncated: text.length > MAX_READ_OUTPUT_BYTES,
+    };
+  }
+
+  if (!matchesMediaMagic(buf, mimeType)) {
+    throw makeToolError('INVALID_MEDIA', `File header does not match ${mimeType}: ${relativePath}`);
+  }
+
+  const meta = {
+    ok: true,
+    workspaceRoot: rootReal,
+    path: relativePath,
+    mimeType,
+    byteSize: buf.length,
+    sha256,
+    encoding: 'base64',
+  };
+  const base64 = buf.toString('base64');
+  return {
+    ...meta,
+    __mcpContent: [
+      { type: 'text', text: JSON.stringify(meta, null, 2) },
+      { type: 'image', data: base64, mimeType },
+    ],
+  };
+}
+
+function unquoteGitPath(p) {
+  let s = String(p || '').trim();
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try { s = JSON.parse(s); } catch (_) { s = s.slice(1, -1); }
+  }
+  return s.replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+function isGitRelPathSensitive(rootReal, relPath, ctx) {
+  if (ctx && ctx.allowSensitive) return false;
+  const clean = unquoteGitPath(relPath);
+  if (!clean) return false;
+  const abs = path.resolve(rootReal, clean);
+  return Boolean(sensitivePathReason(abs, clean, ctx));
+}
+
+function redactSensitiveDiffOutput(rawDiff, rootReal, ctx) {
+  if (!rawDiff || (ctx && ctx.allowSensitive)) return { text: rawDiff, redactedFiles: 0 };
+  const lines = rawDiff.split('\n');
+  const out = [];
+  let redactedFiles = 0;
+  let skipping = false;
+
+  for (const line of lines) {
+    const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (m) {
+      const pA = unquoteGitPath(m[1]);
+      const pB = unquoteGitPath(m[2]);
+      if (isGitRelPathSensitive(rootReal, pA, ctx) || isGitRelPathSensitive(rootReal, pB, ctx)) {
+        skipping = true;
+        redactedFiles++;
+        out.push(`diff --git a/${pA} b/${pB}`);
+        out.push('[redacted: sensitive path protected by LocalMCP]');
+        continue;
+      }
+      skipping = false;
+      out.push(line);
+      continue;
+    }
+    if (!skipping) out.push(line);
+  }
+  return { text: out.join('\n'), redactedFiles };
+}
+
+function runGitExec(rootReal, gitArgs, ctx = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile('git', gitArgs, {
+      cwd: rootReal,
+      shell: false,
+      windowsHide: true,
+      timeout: 10000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+    }, (err, stdout, stderr) => {
+      if (err) {
+        if (err.code === 'ENOENT') {
+          reject(makeToolError('GIT_UNAVAILABLE', 'git executable is not installed or not in PATH'));
+          return;
+        }
+        const msg = String(stderr || err.message || 'git command failed').trim();
+        if (/not a git repository/i.test(msg)) {
+          reject(makeToolError('NOT_A_GIT_REPO', `Workspace is not a git repository: ${rootReal}`));
+          return;
+        }
+        reject(makeToolError('GIT_ERROR', msg.slice(0, 800)));
+        return;
+      }
+      resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+    if (ctx && typeof ctx.registerAbort === 'function') {
+      ctx.registerAbort(() => {
+        try { child.kill('SIGKILL'); } catch (_) { /* ignore */ }
+      });
+    }
+  });
+}
+
+export async function toolGitInspect(rootDir, args = {}, ctx = {}) {
+  const action = String(args.action || '').trim().toLowerCase();
+  if (!['status', 'diff', 'log', 'show'].includes(action)) {
+    throw makeToolError('INVALID_ARGS', 'action must be one of: status | diff | log | show');
+  }
+  const rootReal = resolveWorkspaceRoot(rootDir);
+
+  let targetRel = '';
+  if (args.path !== undefined && args.path !== null && String(args.path).trim() !== '') {
+    const resolved = resolveSafePath(rootReal, String(args.path), { allowOutside: false });
+    assertNotSensitive(resolved.realPath, resolved.relativePath, ctx);
+    targetRel = resolved.relativePath === '.' ? '' : resolved.relativePath;
+  }
+
+  let ref = '';
+  if (args.ref !== undefined && args.ref !== null && String(args.ref).trim() !== '') {
+    ref = String(args.ref).trim();
+    if (ref.startsWith('-') || !GIT_REF_RE.test(ref) || ref.length > 128) {
+      throw makeToolError('INVALID_ARGS', `Invalid git ref: ${ref}`);
+    }
+  }
+
+  const statOnly = args.statOnly === true;
+  const staged = args.staged === true;
+  const limit = clampInt(args.limit, 15, 1, 50);
+
+  if (action === 'status') {
+    const gitArgs = ['status', '--porcelain=v1', '-b', '-uall'];
+    if (targetRel) gitArgs.push('--', targetRel);
+    const { stdout } = await runGitExec(rootReal, gitArgs, ctx);
+    const lines = stdout.split(/\r?\n/).filter(Boolean);
+    let branch = '';
+    const entries = [];
+    let redactedSensitive = 0;
+    for (const line of lines) {
+      if (line.startsWith('## ')) {
+        branch = line.slice(3).trim();
+        continue;
+      }
+      const code = line.slice(0, 2);
+      const rest = line.slice(3);
+      const parts = rest.includes(' -> ') ? rest.split(' -> ') : [rest];
+      const isSens = parts.some((p) => isGitRelPathSensitive(rootReal, p, ctx));
+      if (isSens) {
+        redactedSensitive++;
+        continue;
+      }
+      entries.push({ status: code, path: unquoteGitPath(parts[parts.length - 1]), ...(parts.length > 1 ? { from: unquoteGitPath(parts[0]) } : {}) });
+    }
+    return {
+      ok: true,
+      workspaceRoot: rootReal,
+      action: 'status',
+      branch,
+      clean: entries.length === 0 && redactedSensitive === 0,
+      entries: entries.slice(0, 300),
+      truncated: entries.length > 300,
+      redactedSensitive,
+    };
+  }
+
+  if (action === 'log') {
+    const gitArgs = ['log', '-n', String(limit), '--date=iso-strict', '--format=%H%x09%h%x09%an%x09%ad%x09%s'];
+    if (ref) gitArgs.push(ref);
+    if (targetRel) gitArgs.push('--', targetRel);
+    const { stdout } = await runGitExec(rootReal, gitArgs, ctx);
+    const commits = stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+      const [hash, shortHash, author, date, ...subj] = line.split('\t');
+      return { hash, shortHash, author, date, subject: subj.join('\t') };
+    });
+    return {
+      ok: true,
+      workspaceRoot: rootReal,
+      action: 'log',
+      ref: ref || 'HEAD',
+      path: targetRel || '.',
+      commits,
+    };
+  }
+
+  if (action === 'diff') {
+    const gitArgs = ['diff', '--no-color'];
+    if (staged) gitArgs.push('--staged');
+    if (statOnly) gitArgs.push('--stat');
+    if (ref) gitArgs.push(ref);
+    if (targetRel) gitArgs.push('--', targetRel);
+    const { stdout } = await runGitExec(rootReal, gitArgs, ctx);
+    const redacted = statOnly
+      ? { text: stdout, redactedFiles: 0 }
+      : redactSensitiveDiffOutput(stdout, rootReal, ctx);
+    const truncated = Buffer.byteLength(redacted.text, 'utf8') > MAX_GIT_OUTPUT_BYTES;
+    const output = truncated
+      ? Buffer.from(redacted.text, 'utf8').subarray(0, MAX_GIT_OUTPUT_BYTES).toString('utf8') + '\n... [diff truncated at 64KB]'
+      : redacted.text;
+    return {
+      ok: true,
+      workspaceRoot: rootReal,
+      action: 'diff',
+      staged,
+      statOnly,
+      ref: ref || null,
+      path: targetRel || '.',
+      redactedSensitiveFiles: redacted.redactedFiles,
+      truncated,
+      output,
+    };
+  }
+
+  // action === 'show'
+  const showRef = ref || 'HEAD';
+  const gitArgs = ['show', '--no-color', ...(statOnly ? ['--stat'] : []), showRef];
+  if (targetRel) gitArgs.push('--', targetRel);
+  const { stdout } = await runGitExec(rootReal, gitArgs, ctx);
+  const redacted = statOnly
+    ? { text: stdout, redactedFiles: 0 }
+    : redactSensitiveDiffOutput(stdout, rootReal, ctx);
+  const truncated = Buffer.byteLength(redacted.text, 'utf8') > MAX_GIT_OUTPUT_BYTES;
+  const output = truncated
+    ? Buffer.from(redacted.text, 'utf8').subarray(0, MAX_GIT_OUTPUT_BYTES).toString('utf8') + '\n... [show output truncated at 64KB]'
+    : redacted.text;
+  return {
+    ok: true,
+    workspaceRoot: rootReal,
+    action: 'show',
+    ref: showRef,
+    statOnly,
+    path: targetRel || '.',
+    redactedSensitiveFiles: redacted.redactedFiles,
+    truncated,
+    output,
+  };
+}
+
+export function cleanupToolOutputDir(stateDir, { maxFiles = MAX_TOOL_OUTPUT_FILES, maxTotalBytes = MAX_TOOL_OUTPUT_TOTAL_BYTES } = {}) {
+  if (!stateDir) return;
+  const dir = path.join(path.resolve(stateDir), 'tool-output');
+  if (!fs.existsSync(dir)) return;
+  try {
+    const files = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isFile() && /\.(stdout|stderr)\.log$/i.test(d.name))
+      .map((d) => {
+        const full = path.join(dir, d.name);
+        const st = fs.statSync(full);
+        return { full, mtimeMs: st.mtimeMs, size: st.size };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs); // newest first
+    let totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+    while (files.length > maxFiles || (totalBytes > maxTotalBytes && files.length > 2)) {
+      const victim = files.pop();
+      if (!victim) break;
+      totalBytes -= victim.size;
+      try { fs.unlinkSync(victim.full); } catch (_) { /* ignore */ }
+    }
+  } catch (_) { /* best-effort */ }
+}
+
+export function readSpilledCommandOutput(stateDir, { outputId, stream = 'stdout', startLine, endLine, pattern, maxMatches } = {}) {
+  const id = typeof outputId === 'string' ? outputId.trim() : '';
+  if (!OUTPUT_ID_RE.test(id)) {
+    throw makeToolError('INVALID_ARGS', 'outputId must be a valid hex id returned by run_command');
+  }
+  const stName = String(stream || 'stdout').trim().toLowerCase();
+  if (stName !== 'stdout' && stName !== 'stderr') {
+    throw makeToolError('INVALID_ARGS', 'stream must be "stdout" or "stderr"');
+  }
+  if (!stateDir) {
+    throw makeToolError('OUTPUT_NOT_AVAILABLE', 'State directory is not configured for spilled command outputs');
+  }
+  const filePath = path.join(path.resolve(stateDir), 'tool-output', `${id}.${stName}.log`);
+  if (!fs.existsSync(filePath)) {
+    throw makeToolError('OUTPUT_NOT_FOUND', `Saved ${stName} log not found for outputId "${id}" (it may have been cleaned up)`);
+  }
+  const buf = fs.readFileSync(filePath);
+  const text = buf.toString('utf8');
+  const allLines = text === '' ? [] : text.split(/\r?\n/);
+  const totalLines = allLines.length;
+
+  if (typeof pattern === 'string' && pattern.length > 0) {
+    const cap = clampInt(maxMatches, 50, 1, 200);
+    let re;
+    try { re = new RegExp(pattern, 'i'); } catch (_) { re = new RegExp(escapeRegex(pattern), 'i'); }
+    const matches = [];
+    let truncated = false;
+    for (let i = 0; i < allLines.length; i++) {
+      const probe = allLines[i].length > 8000 ? allLines[i].slice(0, 8000) : allLines[i];
+      if (re.test(probe)) {
+        if (matches.length >= cap) { truncated = true; break; }
+        matches.push({ line: i + 1, text: allLines[i].length > 400 ? allLines[i].slice(0, 400) + '...' : allLines[i] });
+      }
+    }
+    return {
+      ok: true,
+      outputId: id,
+      stream: stName,
+      totalLines,
+      byteSize: buf.length,
+      pattern,
+      matches,
+      totalReturned: matches.length,
+      truncated,
+    };
+  }
+
+  const sLine = clampInt(startLine, 1, 1, Math.max(1, totalLines));
+  const reqEnd = endLine !== undefined && endLine !== null
+    ? clampInt(endLine, totalLines, sLine, Math.max(sLine, totalLines))
+    : totalLines;
+  const maxEnd = Math.min(totalLines, reqEnd, sLine + MAX_READ_LINES - 1);
+  const outLines = [];
+  let bytesUsed = 0;
+  let truncatedByBytes = false;
+  let actualEnd = sLine - 1;
+  for (let ln = sLine; ln <= maxEnd; ln++) {
+    const raw = allLines[ln - 1] ?? '';
+    const shown = raw.length > MAX_READ_LINE_CHARS ? raw.slice(0, MAX_READ_LINE_CHARS) + '... [line truncated]' : raw;
+    const formatted = `${ln}: ${shown}`;
+    const lineBytes = Buffer.byteLength(formatted, 'utf8') + (outLines.length > 0 ? 1 : 0);
+    if (bytesUsed + lineBytes > MAX_READ_OUTPUT_BYTES) {
+      truncatedByBytes = true;
+      break;
+    }
+    outLines.push(formatted);
+    bytesUsed += lineBytes;
+    actualEnd = ln;
+  }
+  return {
+    ok: true,
+    outputId: id,
+    stream: stName,
+    startLine: totalLines === 0 ? 0 : sLine,
+    endLine: totalLines === 0 ? 0 : actualEnd,
+    totalLines,
+    byteSize: buf.length,
+    truncated: truncatedByBytes || maxEnd < reqEnd,
+    content: outLines.join('\n'),
+  };
+}
+
+export function toolReadCommandOutput(_rootDir, args = {}, ctx = {}) {
+  return readSpilledCommandOutput(ctx && ctx.stateDir, args);
 }
 
 export function toolWriteFile(rootDir, args = {}, ctx = null) {
@@ -1104,17 +1650,33 @@ export function toolWriteFile(rootDir, args = {}, ctx = null) {
     );
   }
 
-  fs.mkdirSync(path.dirname(realPath), { recursive: true });
-  // Re-verify after creating parent directories (defends against symlink tricks).
-  const verified = resolveSafePath(rootReal, realPath, { allowOutside: outsideAllowed(ctx) });
-  assertNotSensitive(verified.realPath, relativePath, ctx || {});
-  atomicWriteFile(verified.realPath, args.content);
-
   const afterSha256 = sha256Text(args.content);
+  const diff = beforeContent !== null
+    ? computeDiffPreview(relativePath, beforeContent, args.content)
+    : computeDiffPreview(relativePath, prevStat ? `(${prevBuf ? 'non-UTF-8' : 'large'} file replaced; no text diff)` : null, args.content);
+  const dryRun = args.dryRun === true;
+
+  if (!dryRun) {
+    fs.mkdirSync(path.dirname(realPath), { recursive: true });
+    // Re-verify after creating parent directories (defends against symlink tricks).
+    const verified = resolveSafePath(rootReal, realPath, { allowOutside: outsideAllowed(ctx) });
+    assertNotSensitive(verified.realPath, relativePath, ctx || {});
+    if (ctx && typeof ctx.recordSnapshotItems === 'function') {
+      ctx.recordSnapshotItems([{
+        relativePath,
+        realPath: verified.realPath,
+        action: prevStat ? 'write' : 'create',
+        existed: Boolean(prevStat),
+        beforeBuffer: prevBuf,
+        beforeMode: prevStat ? prevStat.mode : null,
+        beforeSha256,
+        afterSha256,
+      }]);
+    }
+    atomicWriteFile(verified.realPath, args.content);
+  }
+
   if (ctx && typeof ctx.setDiffPreview === 'function') {
-    const diff = beforeContent !== null
-      ? computeDiffPreview(relativePath, beforeContent, args.content)
-      : computeDiffPreview(relativePath, prevStat ? `(${prevBuf ? 'non-UTF-8' : 'large'} file replaced; no text diff)` : null, args.content);
     ctx.setDiffPreview(diff);
   }
 
@@ -1126,13 +1688,29 @@ export function toolWriteFile(rootDir, args = {}, ctx = null) {
     beforeSha256,
     afterSha256,
     sha256: afterSha256,
+    ...(dryRun ? { dryRun: true } : {}),
   };
 }
 
 export function toolEditFile(rootDir, args = {}, ctx = null) {
   if (typeof args.path !== 'string' || !args.path.trim()) throw makeToolError('INVALID_ARGS', 'path is required');
-  if (typeof args.target !== 'string' || args.target.length === 0) throw makeToolError('INVALID_ARGS', 'target must be a non-empty string');
-  if (typeof args.replacement !== 'string') throw makeToolError('INVALID_ARGS', 'replacement must be a string');
+  const hasEditsArray = Array.isArray(args.edits);
+  let editList;
+  if (hasEditsArray) {
+    if (args.edits.length === 0 || args.edits.length > MAX_EDIT_MULTI_HUNKS) {
+      throw makeToolError('INVALID_ARGS', `edits must contain between 1 and ${MAX_EDIT_MULTI_HUNKS} items`);
+    }
+    editList = args.edits.map((e, i) => {
+      if (!e || typeof e !== 'object' || Array.isArray(e)) throw makeToolError('INVALID_ARGS', `edits[${i}] must be an object`);
+      if (typeof e.target !== 'string' || e.target.length === 0) throw makeToolError('INVALID_ARGS', `edits[${i}].target must be a non-empty string`);
+      if (typeof e.replacement !== 'string') throw makeToolError('INVALID_ARGS', `edits[${i}].replacement must be a string`);
+      return { target: e.target, replacement: e.replacement, replaceAll: e.replaceAll === true };
+    });
+  } else {
+    if (typeof args.target !== 'string' || args.target.length === 0) throw makeToolError('INVALID_ARGS', 'target must be a non-empty string (or provide edits array)');
+    if (typeof args.replacement !== 'string') throw makeToolError('INVALID_ARGS', 'replacement must be a string');
+    editList = [{ target: args.target, replacement: args.replacement, replaceAll: args.replaceAll === true }];
+  }
 
   const { realPath, relativePath, rootReal } = resolveSafePath(rootDir, args.path, { allowOutside: outsideAllowed(ctx) });
   assertNotSensitive(realPath, relativePath, ctx || {});
@@ -1146,26 +1724,48 @@ export function toolEditFile(rootDir, args = {}, ctx = null) {
   assertExpectedSha256(originalBuffer, normalizeExpectedSha256(args.expectedSha256, 'expectedSha256'), relativePath);
   const originalContent = decodeUtf8Strict(originalBuffer, relativePath);
 
-  const replaceAll = args.replaceAll === true;
-  const result = computeTextReplacement(originalContent, args.target, args.replacement, replaceAll);
-  if (result.matchCount === 0) {
-    const suggestion = closestLineSuggestions(originalContent, args.target);
-    throw makeToolError(
-      'TARGET_NOT_FOUND',
-      `Target text not found in ${relativePath}.${suggestion ? ' Closest lines — ' + suggestion : ''}`
-    );
-  }
-  if (result.matchCount > 1 && !replaceAll) {
-    throw makeToolError(
-      'TARGET_NOT_UNIQUE',
-      `Target text occurs ${result.matchCount} times in ${relativePath}. Include more surrounding context so it matches exactly once, or set replaceAll: true. First matches:\n${describeOccurrencesAt(originalContent, result.matches, 2)}`
-    );
+  let working = originalContent;
+  let totalMatchCount = 0;
+  let anyEolNormalized = false;
+  for (let i = 0; i < editList.length; i++) {
+    const item = editList[i];
+    const prefix = hasEditsArray ? `edits[${i}]: ` : '';
+    const res = computeTextReplacement(working, item.target, item.replacement, item.replaceAll);
+    if (res.matchCount === 0) {
+      const suggestion = closestLineSuggestions(working, item.target);
+      throw makeToolError(
+        'TARGET_NOT_FOUND',
+        `${prefix}Target text not found in ${relativePath}.${suggestion ? ' Closest lines — ' + suggestion : ''}`
+      );
+    }
+    if (res.matchCount > 1 && !item.replaceAll) {
+      throw makeToolError(
+        'TARGET_NOT_UNIQUE',
+        `${prefix}Target text occurs ${res.matchCount} times in ${relativePath}. Include more surrounding context so it matches exactly once, or set replaceAll: true. First matches:\n${describeOccurrencesAt(working, res.matches, 2)}`
+      );
+    }
+    working = res.updated;
+    totalMatchCount += res.matchCount;
+    if (res.eolNormalized) anyEolNormalized = true;
   }
 
-  const updated = result.updated;
+  const updated = working;
+  const noChange = updated === originalContent;
   const afterSha256 = sha256Text(updated);
   const dryRun = args.dryRun === true;
-  if (!result.noChange && !dryRun) {
+  if (!noChange && !dryRun) {
+    if (ctx && typeof ctx.recordSnapshotItems === 'function') {
+      ctx.recordSnapshotItems([{
+        relativePath,
+        realPath,
+        action: 'edit',
+        existed: true,
+        beforeBuffer: originalBuffer,
+        beforeMode: st.mode,
+        beforeSha256,
+        afterSha256,
+      }]);
+    }
     atomicWriteFile(realPath, updated);
   }
 
@@ -1177,11 +1777,12 @@ export function toolEditFile(rootDir, args = {}, ctx = null) {
     ok: true,
     workspaceRoot: rootReal,
     path: relativePath,
-    matchCount: result.matchCount,
-    replaced: result.matchCount,
-    replaceAll,
-    eolNormalized: result.eolNormalized,
-    noChange: result.noChange,
+    matchCount: totalMatchCount,
+    replaced: totalMatchCount,
+    editsApplied: editList.length,
+    replaceAll: hasEditsArray ? editList.some((e) => e.replaceAll) : editList[0].replaceAll,
+    eolNormalized: anyEolNormalized,
+    noChange,
     dryRun,
     beforeSha256,
     afterSha256,
@@ -1347,8 +1948,8 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
       throw makeToolError('INVALID_ARGS', `changes[${idx}] must be an object`);
     }
     const type = String(ch.type || '').trim().toLowerCase();
-    if (!['create', 'replace', 'delete'].includes(type)) {
-      throw makeToolError('INVALID_ARGS', `changes[${idx}].type must be create | replace | delete`);
+    if (!['create', 'replace', 'delete', 'move'].includes(type)) {
+      throw makeToolError('INVALID_ARGS', `changes[${idx}].type must be create | replace | delete | move`);
     }
     if (typeof ch.path !== 'string' || !ch.path.trim()) {
       throw makeToolError('INVALID_ARGS', `changes[${idx}].path is required`);
@@ -1379,6 +1980,8 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
     let newContent = null;
     let eolNormalized = false;
     let noChange = false;
+    let toRealPath = null;
+    let toRelativePath = null;
 
     if (type === 'create') {
       if (expectedSha) throw makeToolError('INVALID_ARGS', `changes[${idx}].expectedSha256 is not valid for create (there is no existing file to hash)`);
@@ -1395,30 +1998,73 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
       assertExpectedSha256(beforeBuffer, expectedSha, resolved.relativePath);
       beforeContent = decodeUtf8Strict(beforeBuffer, resolved.relativePath);
       binary = false;
-      if (typeof ch.oldText !== 'string' || ch.oldText.length === 0) {
-        throw makeToolError('INVALID_ARGS', `changes[${idx}].oldText must be a non-empty string for replace`);
+      let hunks;
+      if (Array.isArray(ch.edits)) {
+        if (ch.edits.length === 0 || ch.edits.length > MAX_EDIT_MULTI_HUNKS) {
+          throw makeToolError('INVALID_ARGS', `changes[${idx}].edits must contain 1 to ${MAX_EDIT_MULTI_HUNKS} hunks`);
+        }
+        hunks = ch.edits.map((h, hi) => {
+          if (!h || typeof h !== 'object' || Array.isArray(h)) throw makeToolError('INVALID_ARGS', `changes[${idx}].edits[${hi}] must be an object`);
+          if (typeof h.oldText !== 'string' || h.oldText.length === 0) throw makeToolError('INVALID_ARGS', `changes[${idx}].edits[${hi}].oldText must be a non-empty string`);
+          if (typeof h.newText !== 'string') throw makeToolError('INVALID_ARGS', `changes[${idx}].edits[${hi}].newText must be a string`);
+          return h;
+        });
+      } else {
+        if (typeof ch.oldText !== 'string' || ch.oldText.length === 0) {
+          throw makeToolError('INVALID_ARGS', `changes[${idx}].oldText must be a non-empty string for replace`);
+        }
+        if (typeof ch.newText !== 'string') {
+          throw makeToolError('INVALID_ARGS', `changes[${idx}].newText must be a string for replace`);
+        }
+        hunks = [{ oldText: ch.oldText, newText: ch.newText }];
       }
-      if (typeof ch.newText !== 'string') {
-        throw makeToolError('INVALID_ARGS', `changes[${idx}].newText must be a string for replace`);
+      let working = beforeContent;
+      for (let hi = 0; hi < hunks.length; hi++) {
+        const rep = computeTextReplacement(working, hunks[hi].oldText, hunks[hi].newText, false);
+        if (rep.matchCount === 0) {
+          const suggestion = closestLineSuggestions(working, hunks[hi].oldText);
+          throw makeToolError(
+            'PATCH_TARGET_NOT_FOUND',
+            `oldText not found in ${resolved.relativePath}.${suggestion ? ' Closest lines — ' + suggestion : ''}`
+          );
+        }
+        if (rep.matchCount > 1) {
+          throw makeToolError(
+            'PATCH_TARGET_AMBIGUOUS',
+            `oldText occurs ${rep.matchCount} times in ${resolved.relativePath}; include more surrounding context so it is unique.\n${describeOccurrencesAt(working, rep.matches, 2)}`
+          );
+        }
+        working = rep.updated;
+        if (rep.eolNormalized) eolNormalized = true;
       }
-      const rep = computeTextReplacement(beforeContent, ch.oldText, ch.newText, false);
-      if (rep.matchCount === 0) {
-        const suggestion = closestLineSuggestions(beforeContent, ch.oldText);
-        throw makeToolError(
-          'PATCH_TARGET_NOT_FOUND',
-          `oldText not found in ${resolved.relativePath}.${suggestion ? ' Closest lines — ' + suggestion : ''}`
-        );
-      }
-      if (rep.matchCount > 1) {
-        throw makeToolError(
-          'PATCH_TARGET_AMBIGUOUS',
-          `oldText occurs ${rep.matchCount} times in ${resolved.relativePath}; include more surrounding context so it is unique.\n${describeOccurrencesAt(beforeContent, rep.matches, 2)}`
-        );
-      }
-      newContent = rep.updated;
-      eolNormalized = rep.eolNormalized;
-      noChange = rep.noChange;
+      newContent = working;
+      noChange = newContent === beforeContent;
       totalStagedBytes += Buffer.byteLength(newContent, 'utf8') + beforeBuffer.length;
+    } else if (type === 'move') {
+      if (typeof ch.toPath !== 'string' || !ch.toPath.trim()) {
+        throw makeToolError('INVALID_ARGS', `changes[${idx}].toPath is required for move`);
+      }
+      const resolvedTo = resolveSafePath(rootDir, ch.toPath, { allowOutside: outsideAllowed(ctx) });
+      const toKey = process.platform === 'win32' ? resolvedTo.realPath.toLowerCase() : resolvedTo.realPath;
+      if (seenPaths.has(toKey)) {
+        throw makeToolError('DUPLICATE_PATCH_PATH', `Destination path conflicts with another path in changes: ${resolvedTo.relativePath}`);
+      }
+      seenPaths.add(toKey);
+      assertNotSensitive(resolvedTo.realPath, resolvedTo.relativePath, ctx);
+      if (!st) throw makeToolError('FILE_NOT_FOUND', `File not found: ${resolved.relativePath}`);
+      if (!st.isFile()) throw makeToolError('NOT_A_FILE', `Only files can be moved with apply_patch: ${resolved.relativePath}`);
+      let toSt = null;
+      try { toSt = fs.statSync(resolvedTo.realPath); } catch (err) {
+        if (!err || !['ENOENT', 'ENOTDIR'].includes(err.code)) throw err;
+      }
+      if (toSt) throw makeToolError('ALREADY_EXISTS', `Destination path already exists: ${resolvedTo.relativePath}`);
+      beforeMode = st.mode;
+      beforeBuffer = fs.readFileSync(resolved.realPath);
+      assertExpectedSha256(beforeBuffer, expectedSha, resolved.relativePath);
+      binary = isBinaryBuffer(beforeBuffer);
+      toRealPath = resolvedTo.realPath;
+      toRelativePath = resolvedTo.relativePath;
+      totalStagedBytes += beforeBuffer.length;
     } else { // delete
       if (!st) throw makeToolError('FILE_NOT_FOUND', `File not found: ${resolved.relativePath}`);
       if (!st.isFile()) throw makeToolError('NOT_A_FILE', `Only files can be deleted with apply_patch: ${resolved.relativePath}`);
@@ -1443,6 +2089,8 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
       type,
       realPath: resolved.realPath,
       relativePath: resolved.relativePath,
+      toRealPath,
+      toRelativePath,
       beforeBuffer,
       beforeContent,
       beforeMode,
@@ -1467,12 +2115,47 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
 
   // All validation passed — apply, rolling back on the first failure.
   if (!dryRun) {
+    if (ctx && typeof ctx.recordSnapshotItems === 'function') {
+      const snapItems = staged
+        .filter((item) => !(item.type === 'replace' && item.noChange))
+        .map((item) => ({
+          relativePath: item.relativePath,
+          realPath: item.realPath,
+          action: item.type,
+          toPath: item.toRelativePath || null,
+          toRealPath: item.toRealPath || null,
+          existed: item.type !== 'create',
+          beforeBuffer: item.beforeBuffer,
+          beforeMode: item.beforeMode,
+          beforeSha256: item.beforeBuffer ? sha256Buffer(item.beforeBuffer) : null,
+          afterSha256: item.type === 'move'
+            ? (item.beforeBuffer ? sha256Buffer(item.beforeBuffer) : null)
+            : (item.newContent !== null ? sha256Text(item.newContent) : null),
+        }));
+      if (snapItems.length) ctx.recordSnapshotItems(snapItems);
+    }
     const applied = [];
     try {
       for (const item of staged) {
         if (item.type === 'delete') {
           fs.unlinkSync(item.realPath);
           applied.push({ item, createdDirs: [] });
+        } else if (item.type === 'move') {
+          const createdDirs = collectMissingDirs(path.dirname(item.toRealPath));
+          try {
+            fs.mkdirSync(path.dirname(item.toRealPath), { recursive: true });
+            const verifiedTo = resolveSafePath(rootDir, item.toRealPath, { allowOutside: outsideAllowed(ctx) });
+            assertNotSensitive(verifiedTo.realPath, item.toRelativePath, ctx);
+            atomicWriteFile(verifiedTo.realPath, item.beforeBuffer, item.beforeMode);
+            fs.unlinkSync(item.realPath);
+          } catch (moveErr) {
+            try { if (fs.existsSync(item.toRealPath)) fs.unlinkSync(item.toRealPath); } catch (_) { /* ignore */ }
+            for (const d of createdDirs) {
+              try { fs.rmdirSync(d); } catch (_) { /* ignore */ }
+            }
+            throw moveErr;
+          }
+          applied.push({ item, createdDirs });
         } else if (item.type === 'replace' && item.noChange) {
           applied.push({ item, createdDirs: [], skipped: true });
         } else {
@@ -1503,6 +2186,12 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
             for (const d of createdDirs) {
               try { fs.rmdirSync(d); } catch (_) { /* only empty dirs are removed */ }
             }
+          } else if (item.type === 'move') {
+            atomicWriteFile(item.realPath, item.beforeBuffer, item.beforeMode);
+            try { if (fs.existsSync(item.toRealPath)) fs.unlinkSync(item.toRealPath); } catch (_) { /* ignore */ }
+            for (const d of createdDirs) {
+              try { fs.rmdirSync(d); } catch (_) { /* ignore */ }
+            }
           } else if (item.type === 'delete') {
             atomicWriteFile(item.realPath, item.beforeBuffer, item.beforeMode);
           } else if (!item.noChange) {
@@ -1519,6 +2208,8 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
   for (const item of staged) {
     if (item.type === 'replace' || item.type === 'create') {
       previewParts.push(computeDiffPreview(item.relativePath, item.beforeContent, item.newContent));
+    } else if (item.type === 'move') {
+      previewParts.push(`--- ${item.relativePath}\n+++ ${item.toRelativePath}\n (moved ${item.beforeBuffer.length} bytes)`);
     } else {
       previewParts.push(item.binary
         ? `--- ${item.relativePath}\n+++ /dev/null\n (binary file deleted, ${item.beforeBuffer.length} bytes)`
@@ -1526,9 +2217,12 @@ export function toolApplyPatch(rootDir, args = {}, ctx = {}) {
     }
     summary.push({
       path: item.relativePath,
+      ...(item.toRelativePath ? { toPath: item.toRelativePath } : {}),
       type: item.type,
       beforeSha256: item.beforeBuffer ? sha256Buffer(item.beforeBuffer) : null,
-      afterSha256: item.newContent !== null ? sha256Text(item.newContent) : null,
+      afterSha256: item.type === 'move'
+        ? (item.beforeBuffer ? sha256Buffer(item.beforeBuffer) : null)
+        : (item.newContent !== null ? sha256Text(item.newContent) : null),
       eolNormalized: item.eolNormalized,
       noChange: item.noChange,
     });
@@ -1624,6 +2318,7 @@ export function toolRunCommand(rootDir, args = {}, ctx = {}) {
     const stdoutCollector = makeCollector();
     const stderrCollector = makeCollector();
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let timeoutTimer = null;
     let killTimer = null;
@@ -1650,29 +2345,35 @@ export function toolRunCommand(rootDir, args = {}, ctx = {}) {
 
       let stdoutPath = null;
       let stderrPath = null;
+      let outputId = null;
       if (ctx && ctx.stateDir) {
         try {
           const outputDir = path.join(path.resolve(ctx.stateDir), 'tool-output');
           fs.mkdirSync(outputDir, { recursive: true });
           const base = String(ctx.auditId || crypto.randomBytes(6).toString('hex'));
+          outputId = base;
           stdoutPath = path.join(outputDir, `${base}.stdout.log`);
           stderrPath = path.join(outputDir, `${base}.stderr.log`);
           fs.writeFileSync(stdoutPath, stdoutInfo.spillBuffer);
           fs.writeFileSync(stderrPath, stderrInfo.spillBuffer);
+          cleanupToolOutputDir(ctx.stateDir);
+          if (typeof ctx.setOutputId === 'function') ctx.setOutputId(outputId);
         } catch (_) {
           stdoutPath = null;
           stderrPath = null;
+          outputId = null;
         }
       }
 
-      const exitCode = typeof code === 'number' ? code : (timedOut ? -1 : 1);
+      const exitCode = typeof code === 'number' ? code : (timedOut || aborted ? -1 : 1);
       resolve({
-        ok: exitCode === 0 && !timedOut && !forced,
+        ok: exitCode === 0 && !timedOut && !aborted && !forced,
         workspaceRoot: rootReal,
         cwd: cwdReal,
         exitCode,
         signal: signal || null,
         timedOut,
+        ...(aborted ? { aborted: true } : {}),
         forceSettled: forced || undefined,
         stdout: stdoutInfo.text,
         stderr: stderrInfo.text,
@@ -1680,10 +2381,11 @@ export function toolRunCommand(rootDir, args = {}, ctx = {}) {
         stderrTruncated: stderrInfo.truncated,
         stdoutBytes: stdoutInfo.totalBytes,
         stderrBytes: stderrInfo.totalBytes,
+        outputId,
         stdoutPath,
         stderrPath,
         outputSpillTruncated: stdoutInfo.spillTruncated || stderrInfo.spillTruncated,
-        outputLengthNote: 'displayed output keeps at most 16KB head + 16KB tail per stream; full output (up to 2MB per stream) is written under the LocalMCP state directory tool-output/',
+        outputLengthNote: 'displayed output keeps at most 16KB head + 16KB tail per stream; if truncated, call read_command_output with outputId to inspect or search the full log (up to 2MB per stream).',
       });
     };
 
@@ -1713,6 +2415,20 @@ export function toolRunCommand(rootDir, args = {}, ctx = {}) {
       }, 4500);
       settleTimer.unref?.();
     }, timeoutMs);
+
+    if (ctx && typeof ctx.registerAbort === 'function') {
+      ctx.registerAbort(() => {
+        if (settled) return;
+        aborted = true;
+        killTree();
+        settleTimer = setTimeout(() => {
+          try { child.stdout?.destroy(); } catch (_) { /* ignore */ }
+          try { child.stderr?.destroy(); } catch (_) { /* ignore */ }
+          finish(-1, 'SIGKILL', true);
+        }, 1500);
+        settleTimer.unref?.();
+      });
+    }
 
     child.on('error', (err) => {
       if (settled) return;
@@ -1749,7 +2465,7 @@ const TOOL_DEFS = [
   {
     name: 'search_files',
     description:
-      'Search UTF-8 text files inside the workspace using a regex or literal substring pattern (runs in a worker thread with a timeout, default 3000ms). Supports include/exclude path globs, caseSensitive, literal, and filesOnly. Skips binary files, files >1MB, .git, node_modules and protected sensitive paths.',
+      'Search UTF-8 text files inside the workspace using a regex or literal substring pattern (runs in a worker thread with a timeout, default 3000ms). Supports include/exclude path globs, caseSensitive, literal, filesOnly, and contextLines (0-5 surrounding lines). Skips binary files, files >1MB, .git, node_modules and protected sensitive paths.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1762,6 +2478,7 @@ const TOOL_DEFS = [
         caseSensitive: { type: 'boolean', description: 'Case-sensitive matching (default true).' },
         literal: { type: 'boolean', description: 'Treat pattern as a literal string instead of a regular expression.' },
         filesOnly: { type: 'boolean', description: 'Return only matching file paths instead of line matches.' },
+        contextLines: { type: 'integer', minimum: 0, maximum: 5, description: 'Include up to N lines of before/after context for each match (default 0).' },
         timeoutMs: { type: 'integer', minimum: 100, maximum: 15000, description: 'Search time budget in ms (default 3000, max 15000).' },
       },
       required: ['pattern'],
@@ -1804,6 +2521,50 @@ const TOOL_DEFS = [
     },
   },
   {
+    name: 'read_many_files',
+    description:
+      'Batch-read up to 20 workspace text files in a single round-trip with a shared byte budget (default 128KB, max 192KB). Returns per-file line-numbered content and raw-byte sha256; individual errors do not fail the rest of the batch. Prefer this over repeated read_file calls when inspecting multiple files.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        files: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: 'List of files (with optional line ranges) to read.',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
+              startLine: { type: 'integer', minimum: 1, description: 'Optional 1-based start line.' },
+              endLine: { type: 'integer', minimum: 1, description: 'Optional 1-based inclusive end line.' },
+            },
+            required: ['path'],
+            additionalProperties: false,
+          },
+        },
+        maxTotalBytes: { type: 'integer', minimum: 4096, maximum: 196608, description: 'Shared byte budget across all files (default 131072, max 196608).' },
+      },
+      required: ['files'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_media',
+    description:
+      'Read a local image/visual asset (.png, .jpg, .jpeg, .webp, .gif, .svg, up to 4MB) inside the workspace and return it as a multimodal image block (or UTF-8 XML for SVG) so Web AI can inspect screenshots, diagrams, and UI assets directly.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', minLength: 1, description: 'Image file path inside the workspace.' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'get_file_info',
     description:
       'Return metadata for a workspace path: type (file/directory), size, mtime, and SHA-256 for files up to 20MB. Use the SHA-256 as expectedSha256 for replace/delete changes in apply_patch.',
@@ -1819,6 +2580,25 @@ const TOOL_DEFS = [
     },
   },
   {
+    name: 'git_inspect',
+    description:
+      'Safely inspect Git repository state in readonly/write/full mode without exposing .git internals or requiring shell access. Supports fixed read-only actions: status (branch & modified files), diff (unstaged/staged diff), log (recent commits), and show (commit details). Sensitive file paths and their diffs are automatically redacted.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'diff', 'log', 'show'], description: 'Read-only Git operation to run.' },
+        staged: { type: 'boolean', description: 'For diff: inspect staged (--staged) changes instead of working tree changes.' },
+        statOnly: { type: 'boolean', description: 'For diff/show: return compact --stat summary instead of full patch.' },
+        ref: { type: 'string', description: 'Optional git ref/commit/range (e.g. "HEAD~1", "main..HEAD") for log, diff, or show.' },
+        path: { type: 'string', description: 'Optional workspace-relative path to scope the inspection.' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'For log: number of recent commits to return (default 15, max 50).' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'write_file',
     description:
       'Create or overwrite a UTF-8 file inside the workspace (automatically creates parent directories). Only available in write/full mode. expectedSha256 is the raw-byte SHA-256 from read_file/get_file_info; overwriting an existing non-UTF-8/binary file requires it.',
@@ -1829,6 +2609,7 @@ const TOOL_DEFS = [
         path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
         content: { type: 'string', description: 'Full UTF-8 file content to write.' },
         expectedSha256: { type: 'string', description: 'Optional raw-byte SHA-256 of the current file (from read_file/get_file_info) to guard against overwriting newer changes.' },
+        dryRun: { type: 'boolean', description: 'Validate and preview diff without writing to disk.' },
       },
       required: ['path', 'content'],
       additionalProperties: false,
@@ -1837,26 +2618,42 @@ const TOOL_DEFS = [
   {
     name: 'edit_file',
     description:
-      'Perform an exact string replacement in a valid UTF-8 file inside the workspace (non-UTF-8 files are refused with NOT_VALID_UTF8). target must match EXACTLY ONCE by default (TARGET_NOT_UNIQUE lists first matches); set replaceAll: true for every occurrence. LF targets match CRLF files while preserving each untouched line ending. Errors if target is not found and suggests closest lines. dryRun:true validates/diffs without writing; identical replacement returns noChange:true without touching disk. Only available in write/full mode.',
+      'Perform one or more exact string replacements in a valid UTF-8 file inside the workspace (non-UTF-8 files are refused with NOT_VALID_UTF8). Supply either target+replacement OR edits:[{target,replacement,replaceAll?}] (up to 30 sequential hunks applied atomically). Each target must match EXACTLY ONCE by default; set replaceAll: true for every occurrence. LF targets match CRLF files while preserving each untouched line ending. dryRun:true validates/diffs without writing. Only available in write/full mode.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
-        target: { type: 'string', minLength: 1, description: 'Exact existing text to replace.' },
-        replacement: { type: 'string', description: 'Replacement text.' },
+        target: { type: 'string', minLength: 1, description: 'Exact existing text to replace (for single-hunk edit).' },
+        replacement: { type: 'string', description: 'Replacement text (for single-hunk edit).' },
         replaceAll: { type: 'boolean', description: 'Replace every occurrence instead of requiring a unique match (default false).' },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 30,
+          description: 'Multiple sequential replacements in the same file (use instead of target/replacement).',
+          items: {
+            type: 'object',
+            properties: {
+              target: { type: 'string', minLength: 1, description: 'Exact existing text to replace.' },
+              replacement: { type: 'string', description: 'Replacement text.' },
+              replaceAll: { type: 'boolean', description: 'Replace every occurrence of this hunk (default false).' },
+            },
+            required: ['target', 'replacement'],
+            additionalProperties: false,
+          },
+        },
         expectedSha256: { type: 'string', description: 'Optional raw-byte SHA-256 of the current file (from read_file/get_file_info) to guard against stale edits.' },
         dryRun: { type: 'boolean', description: 'Validate and return diff/hashes without writing to disk.' },
       },
-      required: ['path', 'target', 'replacement'],
+      required: ['path'],
       additionalProperties: false,
     },
   },
   {
     name: 'apply_patch',
     description:
-      'Apply a structured multi-file patch in write/full mode: up to 50 create/replace/delete changes. All changes are validated first; replace requires oldText to occur exactly once (UTF-8 strict, LF targets match CRLF files while preserving EOLs); optional raw-byte expectedSha256 prevents stale writes (not allowed for create); failed applies are rolled back preserving file mode and cleaning created empty directories. dryRun:true returns planned hashes/diffs without writing. Total staged payload is capped at 64MB. Prefer this over many edit_file calls for multi-step edits.',
+      'Apply a structured multi-file patch in write/full mode: up to 50 create/replace/delete/move changes. All changes are validated first; replace supports single oldText/newText OR edits:[{oldText,newText}] for multiple non-adjacent hunks in one file; move renames/relocates text or binary files atomically via toPath; optional raw-byte expectedSha256 prevents stale writes (not allowed for create); failed applies are rolled back automatically. dryRun:true validates without writing. Prefer this over many edit_file calls for multi-file edits.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -1868,12 +2665,28 @@ const TOOL_DEFS = [
           items: {
             type: 'object',
             properties: {
-              type: { type: 'string', enum: ['create', 'replace', 'delete'] },
+              type: { type: 'string', enum: ['create', 'replace', 'delete', 'move'] },
               path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
+              toPath: { type: 'string', minLength: 1, description: 'Destination path inside the workspace (required for move).' },
               content: { type: 'string', description: 'Full content for create.' },
               oldText: { type: 'string', minLength: 1, description: 'Exact text to replace (must occur exactly once) for replace.' },
               newText: { type: 'string', description: 'Replacement text for replace.' },
-              expectedSha256: { type: 'string', description: 'Optional raw-byte SHA-256 of the current file for replace/delete (not allowed for create).' },
+              edits: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 30,
+                description: 'Multiple sequential {oldText, newText} hunks for a single replace entry.',
+                items: {
+                  type: 'object',
+                  properties: {
+                    oldText: { type: 'string', minLength: 1 },
+                    newText: { type: 'string' },
+                  },
+                  required: ['oldText', 'newText'],
+                  additionalProperties: false,
+                },
+              },
+              expectedSha256: { type: 'string', description: 'Optional raw-byte SHA-256 of the current file for replace/delete/move (not allowed for create).' },
             },
             required: ['type', 'path'],
             additionalProperties: false,
@@ -1888,7 +2701,7 @@ const TOOL_DEFS = [
   {
     name: 'run_command',
     description:
-      'Execute a shell command with the workspace as working directory (default timeout 30s, max 120s). Output shows at most 16KB head + 16KB tail per stream; complete output up to 2MB per stream is saved under the LocalMCP state directory tool-output/ and its paths are returned. On timeout the whole process tree is terminated (POSIX process group, Windows taskkill /T /F). Only available in full mode. Commands run with your user privileges: the working directory is constrained, the process is NOT sandboxed.',
+      'Execute a shell command with the workspace as working directory (default timeout 30s, max 120s). Output shows at most 16KB head + 16KB tail per stream; when truncated, pass the returned outputId to read_command_output to inspect or search the full log (up to 2MB per stream). On timeout the whole process tree is terminated. Only available in full mode. Commands run with your user privileges: the working directory is constrained, the process is NOT sandboxed.',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
@@ -1902,6 +2715,25 @@ const TOOL_DEFS = [
     },
   },
   {
+    name: 'read_command_output',
+    description:
+      'Read or search the full spilled stdout/stderr log saved by a previous run_command call using its outputId. Solves sandbox restrictions on reading state-directory log paths directly. Only available in full mode.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outputId: { type: 'string', minLength: 8, description: 'The outputId returned by run_command.' },
+        stream: { type: 'string', enum: ['stdout', 'stderr'], description: 'Which stream log to inspect (default "stdout").' },
+        startLine: { type: 'integer', minimum: 1, description: '1-based start line (when reading a range).' },
+        endLine: { type: 'integer', minimum: 1, description: '1-based inclusive end line.' },
+        pattern: { type: 'string', description: 'Optional regex/text filter to search matching lines inside the full output.' },
+        maxMatches: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum matching lines when pattern is specified (default 50).' },
+      },
+      required: ['outputId'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'workspace_info',
     description: 'Return the workspace root, current permission mode, and available tools.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1910,9 +2742,9 @@ const TOOL_DEFS = [
 ];
 
 const TOOL_NAMES_BY_MODE = {
-  readonly: ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'workspace_info'],
-  write: ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'write_file', 'edit_file', 'apply_patch', 'workspace_info'],
-  full: ['list_dir', 'search_files', 'find_files', 'read_file', 'get_file_info', 'write_file', 'edit_file', 'apply_patch', 'run_command', 'workspace_info'],
+  readonly: ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info'],
+  write: ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'workspace_info'],
+  full: ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'run_command', 'read_command_output', 'workspace_info'],
 };
 
 /**
@@ -1963,10 +2795,16 @@ export function createWorkspaceTools({
   commandTimeoutMs: initialCommandTimeoutMs = 30000,
   auditEnabled: initialAuditEnabled = true,
   maxAuditLines: initialMaxAuditLines = MAX_AUDIT_LINES,
+  snapshotsEnabled: initialSnapshotsEnabled = true,
+  maxSnapshots: initialMaxSnapshots = 100,
+  requireApproval: initialRequireApproval = 'off',
+  requestApproval: defaultRequestApproval = null,
+  onEvent = null,
 } = {}) {
   if (!MODES.includes(initialMode)) throw new Error(`Invalid mode: ${initialMode} (expected ${MODES.join(' | ')})`);
   let rootReal = resolveWorkspaceRoot(workspaceDir);
   const initialRoot = rootReal;
+  let workspaceEpoch = 1;
   const stateDirReal = stateDir
     ? (() => {
         const resolved = path.resolve(stateDir);
@@ -1985,12 +2823,35 @@ export function createWorkspaceTools({
   let commandTimeoutMs = clampInt(initialCommandTimeoutMs, 30000, 1000, 300000);
   let auditEnabled = initialAuditEnabled !== false;
   let maxAuditLines = clampInt(initialMaxAuditLines, MAX_AUDIT_LINES, 50, 50000);
+  let snapshotsEnabled = initialSnapshotsEnabled !== false;
+  let maxSnapshots = clampInt(initialMaxSnapshots, 100, 10, 1000);
+  let requireApproval = APPROVAL_MODES.has(initialRequireApproval) ? initialRequireApproval : 'off';
+  let approvalHook = typeof defaultRequestApproval === 'function' ? defaultRequestApproval : null;
   let allowedNames = new Set();
   let advertised = [];
+  const activeCalls = new Map();
+
+  function emitEvent(evt) {
+    if (typeof onEvent === 'function') {
+      try { onEvent(evt); } catch (_) { /* best-effort */ }
+    }
+  }
+
+  function effectiveModeForCaller(caller) {
+    const cap = caller && typeof caller.maxMode === 'string' && MODES.includes(caller.maxMode)
+      ? caller.maxMode
+      : null;
+    if (!cap) return mode;
+    return MODE_RANK[cap] < MODE_RANK[mode] ? cap : mode;
+  }
+
+  function allowedNamesForMode(effMode) {
+    const byMode = TOOL_NAMES_BY_MODE[effMode] || [];
+    return new Set(byMode.filter((name) => !disabledTools.has(name)));
+  }
 
   function recomputeTools() {
-    const byMode = TOOL_NAMES_BY_MODE[mode] || [];
-    allowedNames = new Set(byMode.filter((name) => !disabledTools.has(name)));
+    allowedNames = allowedNamesForMode(mode);
     advertised = TOOL_DEFS.filter((t) => allowedNames.has(t.name));
   }
   recomputeTools();
@@ -2007,6 +2868,7 @@ export function createWorkspaceTools({
     allowShell = mode === 'full';
     recomputeTools();
     log(`[mode] permission mode changed to ${mode}`);
+    emitEvent({ type: 'mode_changed', mode });
     return mode;
   }
 
@@ -2018,6 +2880,10 @@ export function createWorkspaceTools({
     const nextReal = resolveWorkspaceRoot(nextDir);
     const prev = rootReal;
     rootReal = nextReal;
+    if (nextReal !== prev) {
+      workspaceEpoch += 1;
+      emitEvent({ type: 'workspace_changed', previousRoot: prev, root: nextReal, workspaceEpoch });
+    }
     log(`[workspace] root changed: ${prev} -> ${nextReal}`);
     return rootReal;
   }
@@ -2072,6 +2938,51 @@ export function createWorkspaceTools({
     if (maxLines !== undefined) maxAuditLines = clampInt(maxLines, MAX_AUDIT_LINES, 50, 50000);
   }
 
+  function setSnapshotConfig({ enabled, maxCount } = {}) {
+    if (typeof enabled === 'boolean') snapshotsEnabled = enabled;
+    if (maxCount !== undefined) maxSnapshots = clampInt(maxCount, 100, 10, 1000);
+  }
+
+  function setApprovalConfig({ mode: nextApprovalMode, handler } = {}) {
+    if (typeof nextApprovalMode === 'string' && APPROVAL_MODES.has(nextApprovalMode)) {
+      requireApproval = nextApprovalMode;
+    }
+    if (handler !== undefined) {
+      approvalHook = typeof handler === 'function' ? handler : null;
+    }
+  }
+
+  function listActiveCalls() {
+    const now = Date.now();
+    return Array.from(activeCalls.values()).map((c) => ({
+      auditId: c.auditId,
+      tool: c.tool,
+      argsSummary: c.argsSummary,
+      startedAt: c.startedAt,
+      elapsedMs: Math.max(0, now - c.startedAt),
+      clientId: c.clientId || null,
+      clientName: c.clientName || null,
+      canAbort: typeof c.abortFn === 'function',
+    }));
+  }
+
+  function abortCall(auditId) {
+    const rec = activeCalls.get(String(auditId || ''));
+    if (!rec || typeof rec.abortFn !== 'function') return false;
+    try { rec.abortFn(); } catch (_) { /* ignore */ }
+    return true;
+  }
+
+  function abortAllCalls() {
+    let count = 0;
+    for (const rec of activeCalls.values()) {
+      if (typeof rec.abortFn === 'function') {
+        try { rec.abortFn(); count++; } catch (_) { /* ignore */ }
+      }
+    }
+    return count;
+  }
+
   function listAllToolCatalog() {
     const byMode = new Set(TOOL_NAMES_BY_MODE[mode] || []);
     return TOOL_DEFS.map((t) => ({
@@ -2091,83 +3002,191 @@ export function createWorkspaceTools({
     search_files: toolSearchFilesTimed,
     find_files: toolFindFilesTimed,
     read_file: toolReadFile,
+    read_many_files: toolReadManyFiles,
+    read_media: toolReadMedia,
     get_file_info: toolGetFileInfo,
+    git_inspect: toolGitInspect,
     write_file: toolWriteFile,
     edit_file: toolEditFile,
     apply_patch: toolApplyPatch,
     run_command: toolRunCommand,
-    workspace_info: () => ({
-      ok: true,
-      workspaceRoot: rootReal,
-      mode,
-      readOnly: mode === 'readonly',
-      allowWrite,
-      allowShell,
-      sandboxDisabled,
-      sandboxEnabled: !sandboxDisabled,
-      sensitivePathsProtected: !allowSensitive,
-      allowSensitive,
-      stateDirProtected: !allowSensitive,
-      platform: process.platform,
-      tools: advertised.map((t) => t.name),
-      limits: {
-        readLines: MAX_READ_LINES,
-        readBytes: MAX_READ_OUTPUT_BYTES,
-        readLineChars: MAX_READ_LINE_CHARS,
-        hashFileBytes: MAX_HASH_FILE_BYTES,
-        patchChanges: MAX_PATCH_CHANGES,
-        patchTotalBytes: MAX_PATCH_TOTAL_BYTES,
-        commandDisplayBytesPerStream: MAX_CMD_OUTPUT_BYTES,
-        commandSpillBytesPerStream: MAX_CMD_SPILL_BYTES,
-        findEntries: MAX_FIND_ENTRIES,
-        searchEntries: MAX_SEARCH_ENTRIES,
-      },
-    }),
+    read_command_output: toolReadCommandOutput,
+    workspace_info: (_r, _a, ctx) => {
+      const effMode = (ctx && ctx.effectiveMode) || mode;
+      const effAllowed = allowedNamesForMode(effMode);
+      return {
+        ok: true,
+        workspaceRoot: rootReal,
+        mode: effMode,
+        globalMode: mode,
+        readOnly: effMode === 'readonly',
+        allowWrite: effMode === 'write' || effMode === 'full',
+        allowShell: effMode === 'full',
+        sandboxDisabled,
+        sandboxEnabled: !sandboxDisabled,
+        sensitivePathsProtected: !allowSensitive,
+        allowSensitive,
+        stateDirProtected: !allowSensitive,
+        requireApproval,
+        snapshotsEnabled,
+        platform: process.platform,
+        tools: TOOL_DEFS.filter((t) => effAllowed.has(t.name)).map((t) => t.name),
+        limits: {
+          readLines: MAX_READ_LINES,
+          readBytes: MAX_READ_OUTPUT_BYTES,
+          readLineChars: MAX_READ_LINE_CHARS,
+          readManyFiles: MAX_READ_MANY_FILES,
+          readManyBytes: MAX_READ_MANY_BYTES,
+          mediaFileBytes: MAX_MEDIA_FILE_BYTES,
+          hashFileBytes: MAX_HASH_FILE_BYTES,
+          patchChanges: MAX_PATCH_CHANGES,
+          patchTotalBytes: MAX_PATCH_TOTAL_BYTES,
+          commandDisplayBytesPerStream: MAX_CMD_OUTPUT_BYTES,
+          commandSpillBytesPerStream: MAX_CMD_SPILL_BYTES,
+          findEntries: MAX_FIND_ENTRIES,
+          searchEntries: MAX_SEARCH_ENTRIES,
+        },
+      };
+    },
   };
 
-  function listTools() {
-    return advertised.map((t) => ({ ...t }));
+  function listTools(caller = null) {
+    const effMode = effectiveModeForCaller(caller);
+    if (effMode === mode) return advertised.map((t) => ({ ...t }));
+    const effAllowed = allowedNamesForMode(effMode);
+    return TOOL_DEFS.filter((t) => effAllowed.has(t.name)).map((t) => ({ ...t }));
   }
 
-  async function execute(name, args) {
+  async function execute(name, args, callCtx = {}) {
     const startMs = Date.now();
     const auditId = crypto.randomBytes(6).toString('hex');
     const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
     const argsSummary = summarizeToolArgs(name, safeArgs);
     let diffPreview = null;
+    let outputId = null;
+    let snapshotId = null;
+    let pendingSnapshotItems = null;
     const callRoot = rootReal;
+    const caller = (callCtx && callCtx.caller) || null;
+    const effMode = effectiveModeForCaller(caller);
+    const effAllowWrite = effMode === 'write' || effMode === 'full';
+    const effAllowShell = effMode === 'full';
+    const effAllowed = allowedNamesForMode(effMode);
+    const clientId = (caller && caller.clientId) || null;
+    const clientName = (caller && caller.clientName) || null;
+    const authType = (caller && caller.type) || null;
 
     const recordAudit = ({ ok, exitCode = null, errorCode = null, errorMessage = null }) => {
-      if (!auditEnabled) return;
-      appendAuditEntry(stateDir, {
+      const entry = {
         id: auditId,
         ts: Date.now(),
         tool: String(name || ''),
         workspace: callRoot,
-        mode,
+        mode: effMode,
         argsSummary,
         ok: !!ok,
         durationMs: Math.max(0, Date.now() - startMs),
         exitCode: typeof exitCode === 'number' ? exitCode : null,
         diffPreview: diffPreview || null,
+        snapshotId: snapshotId || null,
+        outputId: outputId || null,
+        clientId,
+        clientName,
+        authType,
         errorCode: errorCode || null,
         errorMessage: errorMessage || null,
-      }, maxAuditLines);
+      };
+      if (auditEnabled) {
+        appendAuditEntry(stateDir, entry, maxAuditLines);
+      }
+      emitEvent({ type: 'call_end', entry });
     };
+
+    const activeRec = {
+      auditId,
+      tool: String(name || ''),
+      argsSummary,
+      startedAt: startMs,
+      clientId,
+      clientName,
+      abortFn: null,
+    };
+    activeCalls.set(auditId, activeRec);
+    emitEvent({ type: 'call_start', call: { auditId, tool: activeRec.tool, argsSummary, startedAt: startMs, clientId, clientName } });
 
     try {
       const handler = handlers[name];
-      if (!handler || !allowedNames.has(name)) {
+      if (!handler || !effAllowed.has(name)) {
         if (handler && disabledTools.has(name)) {
           throw makeToolError('TOOL_DISABLED', `Tool "${name}" is disabled in LocalMCP configuration.`);
         }
-        if (name === 'run_command' && !allowShell) {
-          throw makeToolError('SHELL_DISABLED', 'run_command is disabled in this mode. Start the server with --allow-shell (full mode) to enable it.');
+        if ((name === 'run_command' || name === 'read_command_output') && !effAllowShell) {
+          const cappedHint = caller && caller.maxMode && MODE_RANK[caller.maxMode] < MODE_RANK[mode]
+            ? ` (client "${clientName || clientId}" is capped at maxMode=${caller.maxMode})`
+            : '';
+          throw makeToolError('SHELL_DISABLED', `${name} is disabled in this mode${cappedHint}. Start the server with --allow-shell (full mode) to enable it.`);
         }
-        if ((name === 'write_file' || name === 'edit_file' || name === 'apply_patch') && !allowWrite) {
-          throw makeToolError('READ_ONLY_MODE', READ_ONLY_ERROR_MESSAGE);
+        if ((name === 'write_file' || name === 'edit_file' || name === 'apply_patch') && !effAllowWrite) {
+          const cappedHint = caller && caller.maxMode && MODE_RANK[caller.maxMode] < MODE_RANK[mode]
+            ? ` (client "${clientName || clientId}" is capped at maxMode=${caller.maxMode})`
+            : '';
+          throw makeToolError('READ_ONLY_MODE', READ_ONLY_ERROR_MESSAGE + cappedHint);
         }
         throw Object.assign(makeToolError('UNKNOWN_TOOL', `Unknown tool: ${name}`), { rpcCode: -32602 });
+      }
+
+      const activeApprovalHook = (callCtx && typeof callCtx.requestApproval === 'function')
+        ? callCtx.requestApproval
+        : approvalHook;
+      const needsApproval = Boolean(activeApprovalHook) && (
+        (requireApproval === 'shell' && name === 'run_command')
+        || (requireApproval === 'mutations' && (
+          name === 'run_command'
+          || ((name === 'write_file' || name === 'edit_file' || name === 'apply_patch') && safeArgs.dryRun !== true)
+        ))
+      );
+
+      if (needsApproval) {
+        let previewDiff = null;
+        let previewCmd = null;
+        let previewCwd = null;
+        if (name === 'write_file' || name === 'edit_file' || name === 'apply_patch') {
+          await handler(callRoot, { ...safeArgs, dryRun: true }, {
+            stateDirReal,
+            stateDir: stateDir ? path.resolve(stateDir) : null,
+            auditId,
+            allowSensitive,
+            sandboxDisabled,
+            skipDirs,
+            extraSensitivePatterns,
+            commandTimeoutMs,
+            effectiveMode: effMode,
+            setDiffPreview: (d) => { previewDiff = d; },
+          });
+        } else if (name === 'run_command') {
+          const cmd = typeof safeArgs.command === 'string' ? safeArgs.command.trim() : '';
+          if (!cmd) throw makeToolError('INVALID_ARGS', 'command is required and must be a non-empty string');
+          const blockedReason = checkCommandBlocked(cmd);
+          if (blockedReason) throw makeToolError('COMMAND_BLOCKED', `Command blocked by safety policy: ${blockedReason}`);
+          const resolvedCwd = resolveSafePath(callRoot, safeArgs.cwd || '.', { allowOutside: sandboxDisabled });
+          previewCmd = cmd;
+          previewCwd = resolvedCwd.realPath;
+        }
+        const decision = await activeApprovalHook({
+          auditId,
+          tool: name,
+          argsSummary,
+          workspace: callRoot,
+          diffPreview: previewDiff,
+          command: previewCmd,
+          cwd: previewCwd,
+          clientId,
+          clientName,
+        });
+        if (!decision || decision.approved !== true) {
+          const note = decision && decision.reason ? `: ${decision.reason}` : '';
+          throw makeToolError('USER_REJECTED', `Owner denied "${name}" in LocalMCP Admin Panel${note}`);
+        }
       }
 
       const result = await handler(callRoot, safeArgs, {
@@ -2179,24 +3198,45 @@ export function createWorkspaceTools({
         skipDirs,
         extraSensitivePatterns,
         commandTimeoutMs,
+        effectiveMode: effMode,
         setDiffPreview: (d) => { diffPreview = d; },
+        setOutputId: (id) => { outputId = id; },
+        recordSnapshotItems: (items) => { pendingSnapshotItems = items; },
+        registerAbort: (fn) => { activeRec.abortFn = typeof fn === 'function' ? fn : null; },
       });
+
+      if (snapshotsEnabled && stateDir && Array.isArray(pendingSnapshotItems) && pendingSnapshotItems.length > 0) {
+        const saved = savePreWriteSnapshot(stateDir, {
+          id: auditId,
+          tool: name,
+          workspace: callRoot,
+          argsSummary,
+          clientName,
+          diffPreview,
+          items: pendingSnapshotItems,
+          maxSnapshots,
+        });
+        if (saved) snapshotId = saved.id;
+      }
 
       const ok = !(result && result.ok === false);
       recordAudit({ ok, exitCode: result && typeof result.exitCode === 'number' ? result.exitCode : null });
-      return { result, workspace: { root: callRoot }, mode };
+      return { result, workspace: { root: callRoot }, mode: effMode, auditId, snapshotId };
     } catch (err) {
       const errorCode = (err && (err.toolCode || err.code)) || 'TOOL_ERROR';
       const errorMessage = (err && err.message) || String(err);
       recordAudit({ ok: false, errorCode, errorMessage });
       log(`[tool] ${name} failed: ${errorCode}: ${errorMessage}`);
       throw err;
+    } finally {
+      activeCalls.delete(auditId);
     }
   }
 
   return {
     get root() { return rootReal; },
     get initialRoot() { return initialRoot; },
+    get workspaceEpoch() { return workspaceEpoch; },
     get mode() { return mode; },
     get allowWrite() { return allowWrite; },
     get allowShell() { return allowShell; },
@@ -2208,6 +3248,8 @@ export function createWorkspaceTools({
     get skipDirs() { return [...skipDirs]; },
     get extraSensitivePatterns() { return [...extraSensitivePatterns]; },
     get commandTimeoutMs() { return commandTimeoutMs; },
+    get requireApproval() { return requireApproval; },
+    get snapshotsEnabled() { return snapshotsEnabled; },
     stateDir: stateDir || null,
     setMode,
     setWorkspace,
@@ -2218,6 +3260,11 @@ export function createWorkspaceTools({
     setExtraSensitivePatterns,
     setCommandTimeoutMs,
     setAuditConfig,
+    setSnapshotConfig,
+    setApprovalConfig,
+    listActiveCalls,
+    abortCall,
+    abortAllCalls,
     listAllToolCatalog,
     listTools,
     execute,

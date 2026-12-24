@@ -228,6 +228,7 @@ export function modeLabel(mode) {
 export function providerLabel(provider) {
   const map = {
     external: '外部 FRP / 反向代理',
+    tailscale: 'Tailscale Funnel（永久固定域名）',
     auto: 'Cloudflare Quick（失败回退 SSH）',
     quick: 'Cloudflare Quick Tunnel',
     named: 'Cloudflare Named Tunnel',
@@ -235,4 +236,142 @@ export function providerLabel(provider) {
     none: '仅本机访问',
   };
   return map[provider] || provider || '未配置';
+}
+
+export function formatRemaining(expiresAt) {
+  if (!expiresAt) return '';
+  const ms = Math.max(0, Number(expiresAt) - Date.now());
+  const sec = Math.ceil(ms / 1000);
+  if (sec < 60) return `${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return remSec ? `${min} 分 ${remSec} 秒` : `${min} 分钟`;
+  const hr = Math.floor(min / 60);
+  return `${hr} 小时 ${min % 60} 分`;
+}
+
+/**
+ * Renders a unified diff string safely with per-line color highlighting (zero innerHTML).
+ */
+export function renderDiffBlock(diffText) {
+  const box = el('div', { className: 'diff-box' });
+  const lines = String(diffText || '').split(/\r?\n/);
+  for (const line of lines) {
+    let cls = 'diff-line';
+    if (line.startsWith('+++') || line.startsWith('---')) cls += ' diff-meta';
+    else if (line.startsWith('@@')) cls += ' diff-hunk';
+    else if (line.startsWith('+')) cls += ' diff-add';
+    else if (line.startsWith('-')) cls += ' diff-del';
+    box.appendChild(el('div', { className: cls, text: line || ' ' }));
+  }
+  return box;
+}
+
+/**
+ * Reusable local Folder Picker modal backed by GET /api/fs/dirs.
+ */
+export function openLocalFolderPicker(ctx, { initialPath = '', onSelect } = {}) {
+  const dlg = document.getElementById('folderPickerDialog');
+  const body = document.getElementById('dirPickerBody');
+  const btnClose = document.getElementById('btnDirClose');
+  const btnCancel = document.getElementById('btnDirCancel');
+  const btnSelect = document.getElementById('btnDirSelect');
+  if (!dlg || !body) return;
+
+  let currentPath = initialPath || (ctx.status && ctx.status.workspaceRoot) || '';
+  let currentWarning = null;
+
+  const cleanup = () => {
+    btnClose.onclick = null;
+    btnCancel.onclick = null;
+    btnSelect.onclick = null;
+    if (dlg.open) dlg.close();
+  };
+
+  async function loadDir(targetPath) {
+    body.replaceChildren(el('div', { className: 'empty-state', text: '正在读取目录…' }));
+    try {
+      const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
+      const data = await ctx.api('GET', `/api/fs/dirs${qs}`);
+      currentPath = data.current;
+      currentWarning = data.sensitiveWarning || null;
+
+      const pathInput = el('input', {
+        type: 'text',
+        className: 'mono',
+        value: data.current,
+        onKeydown: (e) => { if (e.key === 'Enter') loadDir(pathInput.value.trim()); },
+      });
+
+      const toolbar = el('div', { className: 'dir-toolbar' },
+        el('button', {
+          className: 'btn sm',
+          type: 'button',
+          disabled: !data.parent,
+          text: '↑ 上级目录',
+          onClick: () => data.parent && loadDir(data.parent),
+        }),
+        data.home
+          ? el('button', { className: 'btn sm', type: 'button', text: '主目录', onClick: () => loadDir(data.home) })
+          : null,
+        ...(data.drives || []).map((drv) => el('button', {
+          className: 'btn sm mono',
+          type: 'button',
+          text: drv,
+          onClick: () => loadDir(drv),
+        }))
+      );
+
+      const pathBar = el('div', { className: 'field' },
+        el('div', { className: 'input-group' },
+          pathInput,
+          el('button', { className: 'btn sm', type: 'button', text: '跳转', onClick: () => loadDir(pathInput.value.trim()) })
+        )
+      );
+
+      const warnBanner = data.sensitiveWarning
+        ? el('div', { className: 'banner warn banner-inline' },
+            el('div', { className: 'banner-body' },
+              el('strong', { text: '范围提醒：' }),
+              el('span', { text: data.sensitiveWarning })
+            ))
+        : null;
+
+      const list = el('div', { className: 'dir-list' },
+        data.entries && data.entries.length
+          ? data.entries.map((entry) => el('div', {
+              className: 'dir-item',
+              onClick: () => loadDir(entry.path),
+            },
+              el('span', { className: 'dir-item-name', text: `📁 ${entry.name}` }),
+              entry.isGitRepo ? el('span', { className: 'pill ok', text: 'Git' }) : null
+            ))
+          : el('div', { className: 'empty-state', text: '此目录下没有子文件夹，可直接点击下方「设为当前工作区」。' })
+      );
+
+      body.replaceChildren(toolbar, pathBar, ...(warnBanner ? [warnBanner] : []), list);
+    } catch (err) {
+      body.replaceChildren(
+        el('div', { className: 'banner danger banner-inline' },
+          el('div', { className: 'banner-body' }, el('span', { text: err.message }))),
+        el('button', { className: 'btn sm', type: 'button', text: '返回当前工作区', onClick: () => loadDir('') })
+      );
+    }
+  }
+
+  btnClose.onclick = cleanup;
+  btnCancel.onclick = cleanup;
+  btnSelect.onclick = async () => {
+    if (!currentPath) return;
+    if (currentWarning) {
+      const ok = await ctx.confirm('确认选择敏感/宽泛根目录？', `${currentWarning}\n\n目录：${currentPath}`);
+      if (!ok) return;
+    }
+    const chosen = currentPath;
+    cleanup();
+    if (typeof onSelect === 'function') onSelect(chosen);
+  };
+
+  dlg.showModal();
+  loadDir(currentPath);
 }
