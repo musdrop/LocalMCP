@@ -291,7 +291,7 @@ test('Host v0.3: session-only high-risk guards, pause/kill-switch, snapshots rol
     const initRes = await mcpRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', clientInfo: { name: 'test', version: '1' }, capabilities: {} } });
     const sid = initRes.headers.get('mcp-session-id');
     const initJson = await initRes.json();
-    assert.match(initJson.result.instructions, /LocalMCP workspace server/);
+    assert.match(initJson.result.instructions, /LocalMCP Workspace server/);
     assert.match(initJson.result.instructions, /read_many_files/);
 
     const imgRpc = await mcpRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_media', arguments: { path: 'pic.png' } } }, { sessionId: sid });

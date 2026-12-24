@@ -24,7 +24,11 @@ export const VERSION = '0.3.0';
 export const PROTOCOL_VERSION = '2024-11-05';
 export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MODERN_VERSIONS = [MODERN_PROTOCOL_VERSION];
-export const SERVER_INFO = { name: 'localmcp-workspace', version: VERSION };
+export const SERVER_INFO = {
+  name: 'LocalMCP Workspace',
+  title: 'LocalMCP Workspace',
+  version: VERSION,
+};
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4MB
 const MAX_SESSIONS = 500;
@@ -163,7 +167,7 @@ function buildServerInstructions(tools, caller = null) {
     ? 'Windows (win32; run_command executes via cmd.exe)'
     : (process.platform === 'darwin' ? 'macOS (darwin; run_command executes via sh)' : 'Linux (run_command executes via sh)');
   const lines = [
-    `LocalMCP workspace server connected to "${path.basename(root) || root}" (${plat}).`,
+    `LocalMCP Workspace server connected to "${path.basename(root) || root}" (${plat}).`,
     `Current mode: ${tools.mode}. Active tools (${effTools.length}): ${effTools.join(', ')}.`,
     'Best practices for Web AI:',
     '- Use read_many_files to read multiple files in one round-trip instead of repeated read_file calls.',
@@ -330,6 +334,7 @@ export function createWorkspaceServer(options = {}) {
             _meta: {
               'io.modelcontextprotocol/serverInfo': {
                 name: SERVER_INFO.name,
+                title: SERVER_INFO.title,
                 version: SERVER_INFO.version,
               },
             },
@@ -496,6 +501,7 @@ export function createWorkspaceServer(options = {}) {
       writeJson(res, 200, {
         ok: true,
         name: SERVER_INFO.name,
+        title: SERVER_INFO.title,
         version: VERSION,
         authEnabled,
         oauthSupported: true,
@@ -543,7 +549,7 @@ export function createWorkspaceServer(options = {}) {
       writeJson(
         res,
         401,
-        { ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid or missing Workspace MCP token' } },
+        { ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid or missing LocalMCP Workspace token' } },
         { 'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` }
       );
       return;

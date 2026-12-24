@@ -67,7 +67,8 @@ test('health is public, leaks no workspace path, and sends no wildcard CORS', as
   assert.equal(res.headers.get('access-control-allow-origin'), null);
   let json = await res.json();
   assert.equal(json.ok, true);
-  assert.equal(json.name, 'localmcp-workspace');
+  assert.equal(json.name, 'LocalMCP Workspace');
+  assert.equal(json.title, 'LocalMCP Workspace');
   assert.equal(json.mode, 'write');
   assert.deepEqual(json.tools, ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'workspace_info']);
   assert.equal(json.workspaceRoot, undefined);
@@ -97,7 +98,8 @@ test('MCP JSON-RPC handles initialize, tools/list, tools/call, notifications, ba
   const sid = init.headers.get('mcp-session-id');
   assert.ok(sid);
   assert.equal(init.json.result.protocolVersion, '2024-11-05');
-  assert.equal(init.json.result.serverInfo.name, 'localmcp-workspace');
+  assert.equal(init.json.result.serverInfo.name, 'LocalMCP Workspace');
+  assert.equal(init.json.result.serverInfo.title, 'LocalMCP Workspace');
 
   const note = await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' }, { headers: { 'mcp-session-id': sid } });
   assert.equal(note.status, 202);
@@ -265,6 +267,7 @@ test('OAuth discovery documents expose the expected endpoints', async () => {
   let res = await fetch(`${info.baseUrl}/.well-known/oauth-protected-resource`);
   let json = await res.json();
   assert.equal(json.resource, `${info.baseUrl}/mcp`);
+  assert.equal(json.resource_name, 'LocalMCP Workspace');
   assert.deepEqual(json.authorization_servers, [info.baseUrl]);
   assert.deepEqual(json.scopes_supported, ['mcp:tools']);
 
@@ -643,7 +646,8 @@ test('MCP 2026-07-28 minimal compatibility: server/discover, resultType, cache h
   assert.equal(discovered.resultType, 'complete');
   assert.deepEqual(discovered.supportedVersions, ['2026-07-28']);
   assert.deepEqual(discovered.capabilities, { tools: {} });
-  assert.equal(discovered._meta['io.modelcontextprotocol/serverInfo'].name, 'localmcp-workspace');
+  assert.equal(discovered._meta['io.modelcontextprotocol/serverInfo'].name, 'LocalMCP Workspace');
+  assert.equal(discovered._meta['io.modelcontextprotocol/serverInfo'].title, 'LocalMCP Workspace');
   assert.equal(typeof discovered.ttlMs, 'number');
   assert.equal(discovered.cacheScope, 'private');
 
@@ -652,6 +656,8 @@ test('MCP 2026-07-28 minimal compatibility: server/discover, resultType, cache h
   assert.equal(r.json.result.ttlMs, 0);
   assert.equal(r.json.result.cacheScope, 'private');
   const defs = Object.fromEntries(r.json.result.tools.map((t) => [t.name, t]));
+  assert.equal(defs.read_file.title, 'Read File');
+  assert.equal(defs.read_file.annotations.title, 'Read File');
   assert.equal(defs.read_file.annotations.readOnlyHint, true);
   assert.equal(defs.write_file.annotations.readOnlyHint, false);
   assert.equal(defs.apply_patch.annotations.destructiveHint, true);

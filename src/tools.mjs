@@ -76,7 +76,7 @@ const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|
 export const MODES = ['readonly', 'write', 'full'];
 
 export const READ_ONLY_ERROR_MESSAGE =
-  'Workspace MCP is in read-only mode: write_file / edit_file / run_command are disabled';
+  'LocalMCP Workspace is in read-only mode: write_file / edit_file / apply_patch / run_command are disabled';
 
 function makeSkipDirSet(ctx) {
   if (ctx && Array.isArray(ctx.skipDirs) && ctx.skipDirs.length > 0) {
@@ -2450,9 +2450,10 @@ export function toolRunCommand(rootDir, args = {}, ctx = {}) {
 const TOOL_DEFS = [
   {
     name: 'list_dir',
+    title: 'List Directory',
     description:
       'List files and directories inside the sandboxed workspace. Skips .git and node_modules, caps at 300 entries.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'List Directory', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2464,9 +2465,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'search_files',
+    title: 'Search Files',
     description:
       'Search UTF-8 text files inside the workspace using a regex or literal substring pattern (runs in a worker thread with a timeout, default 3000ms). Supports include/exclude path globs, caseSensitive, literal, filesOnly, and contextLines (0-5 surrounding lines). Skips binary files, files >1MB, .git, node_modules and protected sensitive paths.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Search Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2487,9 +2489,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'find_files',
+    title: 'Find Files',
     description:
       'Find files by path glob or substring (case-insensitive) in a worker thread with a timeout. Supports *, ** and ?. A pattern without "/" matches basenames at any depth ("*.md" == "**/*.md"); use "src/*.js" for a specific directory. Supports exclude/maxDepth, skips .git, node_modules and protected sensitive paths. Returns up to 500 matches.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Find Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2506,9 +2509,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'read_file',
+    title: 'Read File',
     description:
       'Read lines from a text file inside the workspace (1-based inclusive line numbers, capped at 800 lines or 64KB; lines longer than 2000 characters are truncated with a marker). Returns raw-byte sha256, byteSize and validUtf8; feed sha256 into expectedSha256 before writing. truncated=true covers line/byte/range truncation and reports truncatedReason(s).',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Read File', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2522,9 +2526,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'read_many_files',
+    title: 'Read Multiple Files',
     description:
       'Batch-read up to 20 workspace text files in a single round-trip with a shared byte budget (default 128KB, max 192KB). Returns per-file line-numbered content and raw-byte sha256; individual errors do not fail the rest of the batch. Prefer this over repeated read_file calls when inspecting multiple files.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Read Multiple Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2552,9 +2557,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'read_media',
+    title: 'Read Image / Media',
     description:
       'Read a local image/visual asset (.png, .jpg, .jpeg, .webp, .gif, .svg, up to 4MB) inside the workspace and return it as a multimodal image block (or UTF-8 XML for SVG) so Web AI can inspect screenshots, diagrams, and UI assets directly.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Read Image / Media', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2566,10 +2572,11 @@ const TOOL_DEFS = [
   },
   {
     name: 'get_file_info',
+    title: 'Get File Info',
     description:
       'Return metadata for a workspace path: type (file/directory), size, mtime, and SHA-256 for files up to 20MB. Use the SHA-256 as expectedSha256 for replace/delete changes in apply_patch.',
     // (metadata fields include mode, modeOctal, hardLinks, birthtime, validUtf8 when readable)
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Get File Info', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2581,9 +2588,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'git_inspect',
+    title: 'Inspect Git Repository',
     description:
       'Safely inspect Git repository state in readonly/write/full mode without exposing .git internals or requiring shell access. Supports fixed read-only actions: status (branch & modified files), diff (unstaged/staged diff), log (recent commits), and show (commit details). Sensitive file paths and their diffs are automatically redacted.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Inspect Git Repository', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2600,9 +2608,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'write_file',
+    title: 'Write File',
     description:
       'Create or overwrite a UTF-8 file inside the workspace (automatically creates parent directories). Only available in write/full mode. expectedSha256 is the raw-byte SHA-256 from read_file/get_file_info; overwriting an existing non-UTF-8/binary file requires it.',
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Write File', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2617,9 +2626,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'edit_file',
+    title: 'Edit File',
     description:
       'Perform one or more exact string replacements in a valid UTF-8 file inside the workspace (non-UTF-8 files are refused with NOT_VALID_UTF8). Supply either target+replacement OR edits:[{target,replacement,replaceAll?}] (up to 30 sequential hunks applied atomically). Each target must match EXACTLY ONCE by default; set replaceAll: true for every occurrence. LF targets match CRLF files while preserving each untouched line ending. dryRun:true validates/diffs without writing. Only available in write/full mode.',
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    annotations: { title: 'Edit File', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2652,9 +2662,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'apply_patch',
+    title: 'Apply Multi-File Patch',
     description:
       'Apply a structured multi-file patch in write/full mode: up to 50 create/replace/delete/move changes. All changes are validated first; replace supports single oldText/newText OR edits:[{oldText,newText}] for multiple non-adjacent hunks in one file; move renames/relocates text or binary files atomically via toPath; optional raw-byte expectedSha256 prevents stale writes (not allowed for create); failed applies are rolled back automatically. dryRun:true validates without writing. Prefer this over many edit_file calls for multi-file edits.',
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    annotations: { title: 'Apply Multi-File Patch', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2700,9 +2711,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'run_command',
+    title: 'Run Shell Command',
     description:
       'Execute a shell command with the workspace as working directory (default timeout 30s, max 120s). Output shows at most 16KB head + 16KB tail per stream; when truncated, pass the returned outputId to read_command_output to inspect or search the full log (up to 2MB per stream). On timeout the whole process tree is terminated. Only available in full mode. Commands run with your user privileges: the working directory is constrained, the process is NOT sandboxed.',
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    annotations: { title: 'Run Shell Command', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2716,9 +2728,10 @@ const TOOL_DEFS = [
   },
   {
     name: 'read_command_output',
+    title: 'Read Command Output',
     description:
       'Read or search the full spilled stdout/stderr log saved by a previous run_command call using its outputId. Solves sandbox restrictions on reading state-directory log paths directly. Only available in full mode.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Read Command Output', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -2735,8 +2748,9 @@ const TOOL_DEFS = [
   },
   {
     name: 'workspace_info',
+    title: 'Get Workspace Info',
     description: 'Return the workspace root, current permission mode, and available tools.',
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { title: 'Get Workspace Info', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
 ];

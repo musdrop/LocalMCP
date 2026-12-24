@@ -21,6 +21,7 @@ import {
   defaultStateDir,
   loadOrCreateOwnerToken,
   rotateOwnerToken as rotateOwnerTokenFile,
+  SERVER_INFO,
   VERSION,
 } from './server.mjs';
 import { createOAuthManager } from './oauth.mjs';
@@ -795,7 +796,7 @@ export async function startLocalMcpHost(options = {}) {
         const ms = Date.now() - t0;
         if (res.ok) {
           const json = await res.json().catch(() => null);
-          if (json && json.name === 'localmcp-workspace') {
+          if (json && (json.name === SERVER_INFO.name || json.name === 'localmcp-workspace')) {
             publicReachable = true;
             add('public_health', '公网 /health 穿透连通性', 'PASS', `${target}/health 连通成功（${ms}ms，v${json.version}）`, { latencyMs: ms });
           } else {
