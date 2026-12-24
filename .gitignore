@@ -1,0 +1,16 @@
+node_modules/
+.localmcp/
+*.log
+*.tgz
+coverage/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

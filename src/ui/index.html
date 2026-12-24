@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>LocalMCP · 管理后台</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div id="authGate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="logo-mark" aria-hidden="true">LM</div>
+        <span>LocalMCP</span>
+      </div>
+      <h1>验证本地管理令牌</h1>
+      <p class="auth-desc">管理后台仅监听本机回环地址。请粘贴终端输出或状态目录 <code>admin-token.txt</code> 中的 Admin Token。</p>
+      <div class="field">
+        <label for="authTokenInput">Admin Token</label>
+        <input id="authTokenInput" type="password" autocomplete="off" placeholder="粘贴 Admin Token">
+      </div>
+      <div id="authGateError" class="field-error" hidden></div>
+      <div class="auth-actions">
+        <button id="btnAuthSubmit" class="btn primary" type="button">进入后台</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="appShell" class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <div class="sidebar-head">
+        <div class="brand-lockup">
+          <div class="logo-mark" aria-hidden="true">LM</div>
+          <div class="brand-meta">
+            <div class="brand-title">LocalMCP</div>
+            <div id="sidebarVersion" class="brand-ver">本地控制台</div>
+          </div>
+        </div>
+        <button id="btnCloseNav" class="icon-btn mobile-only" type="button" aria-label="关闭菜单">×</button>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <div class="nav-group">
+          <div class="nav-group-label">运行与发布</div>
+          <a class="nav-item" href="#/overview" data-route="overview" data-icon="home">
+            <span class="nav-icon" aria-hidden="true"></span><span>总览</span>
+          </a>
+          <a class="nav-item" href="#/network" data-route="network" data-icon="globe">
+            <span class="nav-icon" aria-hidden="true"></span><span>网络与公网发布</span>
+          </a>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-label">工作区与安全</div>
+          <a class="nav-item" href="#/workspace" data-route="workspace" data-icon="folder">
+            <span class="nav-icon" aria-hidden="true"></span><span>工作区与工具</span>
+          </a>
+          <a class="nav-item" href="#/security" data-route="security" data-icon="shield">
+            <span class="nav-icon" aria-hidden="true"></span><span>安全与防护</span>
+          </a>
+          <a class="nav-item" href="#/oauth" data-route="oauth" data-icon="key">
+            <span class="nav-icon" aria-hidden="true"></span><span>OAuth 与凭证</span>
+          </a>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-label">观测与维护</div>
+          <a class="nav-item" href="#/logs" data-route="logs" data-icon="list">
+            <span class="nav-icon" aria-hidden="true"></span><span>日志与审计</span>
+          </a>
+          <a class="nav-item" href="#/settings" data-route="settings" data-icon="sliders">
+            <span class="nav-icon" aria-hidden="true"></span><span>系统与配置</span>
+          </a>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="runtime-mini">
+          <div class="runtime-mini-row">
+            <span id="miniStatusDot" class="status-dot"></span>
+            <span id="miniStatusText" class="runtime-mini-title">MCP 未启动</span>
+          </div>
+          <div id="miniStatusSub" class="runtime-mini-sub mono">—</div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btnOpenNav" class="icon-btn mobile-only" type="button" aria-label="打开菜单">☰</button>
+          <div class="topbar-titles">
+            <h1 id="pageTitle" class="page-title">总览</h1>
+            <p id="pageSubtitle" class="page-sub">控制面常驻本机，独立管理 MCP 服务与配置</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span id="globalMcpPill" class="pill">未启动</span>
+          <button id="btnGlobalStart" class="btn primary sm" type="button">启动 MCP</button>
+          <button id="btnGlobalRestart" class="btn sm" type="button" hidden>重启</button>
+          <button id="btnGlobalStop" class="btn danger-ghost sm" type="button" hidden>停止</button>
+          <span class="topbar-sep" aria-hidden="true"></span>
+          <button id="btnRefresh" class="btn ghost sm" type="button" title="刷新状态">刷新</button>
+          <button id="btnTheme" class="btn ghost sm" type="button" title="切换主题">深色</button>
+        </div>
+      </header>
+
+      <div class="main-scroll">
+        <div class="content">
+          <div id="pendingBanner" class="banner warn" hidden>
+            <div class="banner-body">
+              <strong id="pendingBannerTitle">配置已保存</strong>
+              <span id="pendingBannerText">部分服务配置需要重启 MCP 后生效。</span>
+            </div>
+            <button id="btnApplyRestart" class="btn primary sm" type="button">立即重启 MCP</button>
+          </div>
+
+          <div id="panelRestartBanner" class="banner info" hidden>
+            <div class="banner-body">
+              <strong>管理面板监听端口已更改</strong>
+              <span>将在下次启动 LocalMCP 时生效。</span>
+            </div>
+          </div>
+
+          <main id="viewRoot" class="view-root" aria-live="polite"></main>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+  <dialog id="confirmDialog" class="modal">
+    <div class="modal-head">
+      <h2 id="confirmTitle">确认操作</h2>
+    </div>
+    <p id="confirmMessage" class="modal-body"></p>
+    <div class="modal-actions">
+      <button id="btnConfirmCancel" class="btn" type="button">取消</button>
+      <button id="btnConfirmOk" class="btn danger" type="button">确认</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

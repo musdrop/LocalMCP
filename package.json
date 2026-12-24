@@ -1,0 +1,51 @@
+{
+  "name": "localmcp",
+  "version": "0.2.1",
+  "description": "Zero-dependency local Workspace MCP server with OAuth 2.0, decoupled Web Admin Panel, and flexible public publishing (FRP / reverse proxy / Cloudflare Tunnel / SSH) for Gemini, ChatGPT, Claude, and other remote MCP clients.",
+  "license": "MIT",
+  "type": "module",
+  "author": "Mussy Hu <129712057+musdrop@users.noreply.github.com>",
+  "homepage": "https://github.com/musdrop/LocalMCP#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/musdrop/LocalMCP.git"
+  },
+  "bugs": {
+    "url": "https://github.com/musdrop/LocalMCP/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "localmcp",
+    "workspace",
+    "oauth2",
+    "cloudflare-tunnel",
+    "frp",
+    "ai-agent",
+    "gemini",
+    "chatgpt",
+    "claude"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "localmcp": "./src/cli.mjs"
+  },
+  "files": [
+    "src",
+    "docs",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "panel": "node src/cli.mjs",
+    "start": "node src/cli.mjs start",
+    "test": "node --test test/tools.test.mjs test/advanced-tools.test.mjs test/tools-p1.test.mjs test/server.test.mjs test/app.test.mjs test/supervisor.test.mjs test/admin.test.mjs test/host.test.mjs test/cli.test.mjs"
+  },
+  "dependencies": {}
+}
+

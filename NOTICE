@@ -1,0 +1,41 @@
+LocalMCP
+========
+
+This project is a standalone extraction and simplification of the
+"Workspace MCP + OAuth 2.0 + Cloudflare tunnel" layer of gemini-bridge
+(https://github.com/startGalway/gemini-bridge, MIT licensed, v0.5.2).
+
+Derived portions:
+  - src/oauth.mjs   adapted from remote-mcp/oauth.mjs
+  - src/tunnel.mjs  adapted from relay/tunnel.mjs
+  - path-sandbox and tool implementations adapted from remote-mcp/tools.mjs
+  - MCP HTTP routing adapted from remote-mcp/server.mjs
+
+Changes made for this standalone project:
+  - no relay / browser extension / web-session automation is required
+  - permission modes (readonly / write / full) replace the task-state coupling
+  - OAuth consent always requires the Owner Token and rejects cross-origin POSTs
+  - wildcard CORS headers were removed from the OAuth/MCP server
+  - run_command is only offered in "full" mode
+
+Additional original components written for this project:
+  - src/host.mjs        decoupled Control Plane (local-only Web Admin Panel) and Data Plane (MCP runtime) host
+  - src/config.mjs      persistent configuration store (config.json), validation, frpc.toml generator, admin-token.txt
+  - src/supervisor.mjs  tunnel supervisor (auto-reconnect, backoff retry, manual reconnect)
+  - src/admin.mjs       local-only admin API and strict-CSP static asset server
+  - src/ui/             multi-view zero-dependency Web Admin Console
+  - src/panel.mjs       legacy single-file embedded management panel
+  - src/runtime.mjs, src/client.mjs, src/search-worker.mjs  CLI session, loopback admin client, search worker
+  - runtime features    hot-switch of permission mode, workspace root, and protection layers
+
+Later additions (design research from comparable projects and mainstream agent
+tool conventions; ideas reimplemented independently, no source code copied):
+  - sensitive-path sandbox, Windows path/ADS normalization, atomic writes, SHA-256 baselines
+  - apply_patch, find_files, get_file_info, unique-by-default edit_file, search filters + worker timeout
+  - tool annotations, minimal MCP 2026-07-28 compatibility (server/discover, resultType, cache hints)
+  - strict UTF-8 editing, raw-byte SHA-256 across read/write/edit/patch, per-line EOL preservation
+  - runtime protection toggles (path sandbox / sensitive filter), CLI status/use/mode/sandbox/
+    sensitive/reconnect/doctor, OAuth revoke-all
+See docs/DECISION.md for the rationale and the projects that were evaluated.
+
+The original MIT license text is retained in LICENSE.
