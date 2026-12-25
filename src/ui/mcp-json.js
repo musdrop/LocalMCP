@@ -224,3 +224,15 @@ export function parseMcpServersJson(rawInput, { existingSlotIds = [], maxSlots =
     errors,
   };
 }
+
+export function buildClientExportJson(serverKey, mcpUrl) {
+  const key = String(serverKey || 'localmcp').trim() || 'localmcp';
+  const url = String(mcpUrl || '').trim();
+  return JSON.stringify({
+    mcpServers: {
+      [key]: {
+        url,
+      },
+    },
+  }, null, 2);
+}

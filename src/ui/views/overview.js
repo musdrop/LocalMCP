@@ -12,6 +12,7 @@ import {
   providerLabel,
   renderDiffBlock,
 } from '../api.js';
+import { buildClientExportJson } from '../mcp-json.js';
 
 let activeAuditListener = null;
 let overviewSlotsExpanded = false;
@@ -129,6 +130,19 @@ export function renderOverviewView(root, ctx) {
         } catch (err) {
           ctx.toast(err.message, 'err');
         }
+      },
+    }),
+    el('button', {
+      id: 'btnExportClientJson',
+      className: 'btn sm',
+      type: 'button',
+      text: '导出客户端 JSON',
+      disabled: !(publicMcpUrl || (mcp && mcp.endpointUrl)),
+      onClick: () => {
+        const targetUrl = publicMcpUrl || (mcp && mcp.endpointUrl) || '';
+        if (!targetUrl) return;
+        const snippet = buildClientExportJson('localmcp', targetUrl);
+        copyText(snippet, ctx.toast, '已复制 mcpServers JSON（可直接粘贴到 Cursor / Claude Desktop 等客户端）');
       },
     })
   );

@@ -1515,4 +1515,139 @@ test('parseMcpServersJson imports Claude/Cursor/VS Code stdio & HTTP entries int
   const bad = parseMcpServersJson('{not-json');
   assert.equal(bad.ok, false);
   assert.equal(bad.slots.length, 0);
+
+  // 4. Client config export snippet
+  const { buildClientExportJson } = await import('../src/ui/mcp-json.js');
+  const exported = JSON.parse(buildClientExportJson('sqlite', 'https://mcp.example.com/r/sqlite/mcp'));
+  assert.deepEqual(exported, {
+    mcpServers: {
+      sqlite: { url: 'https://mcp.example.com/r/sqlite/mcp' },
+    },
+  });
+});
+
+test('Stdio MCP kernel captures recentStderr ring buffer and auto-restarts after unexpected crash', async (t) => {
+  const { createExternalMcpKernel } = await import('../src/kernel.mjs');
+  const dir = makeTempDir('stdio-crash-');
+
+  // Tiny mock stdio MCP server that writes to stderr and supports a "crash" tool
+  const mockServerScript = path.join(dir, 'mock-stdio-mcp.mjs');
+  fs.writeFileSync(mockServerScript, `
+import readline from 'node:readline';
+process.stderr.write('booting mock stdio mcp\\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'MockStdio', version: '1.0' } },
+    }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        tools: [
+          { name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true } },
+          { name: 'crash_now', description: 'Exit abruptly', inputSchema: { type: 'object', properties: {} } },
+        ],
+      },
+    }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    if (msg.params && msg.params.name === 'crash_now') {
+      process.stderr.write('fatal boom before exit\\n');
+      process.exit(2);
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { content: [{ type: 'text', text: 'pong' }] },
+    }) + '\\n');
+  }
+});
+`, 'utf8');
+
+  const kernel = createExternalMcpKernel({
+    kernel: {
+      type: 'stdio',
+      stdio: { command: process.execPath, args: [mockServerScript], cwd: dir, timeoutMs: 10000 },
+      gateway: {},
+    },
+    stateDir: dir,
+  });
+  t.after(async () => {
+    await kernel.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  await kernel.connect();
+  const sum1 = kernel.getUpstreamSummary();
+  assert.equal(sum1.connected, true);
+  assert.ok(sum1.recentStderr.some((l) => l.includes('booting mock stdio mcp')));
+
+  // Trigger abrupt crash -> call rejects, stderr captured, backoff auto-restart brings it back (~1s)
+  await assert.rejects(() => kernel.execute('crash_now', {}));
+  assert.ok(kernel.getUpstreamSummary().recentStderr.some((l) => l.includes('fatal boom before exit')));
+
+  // Wait up to 3s for auto-restart backoff (1s) to reconnect
+  const deadline = Date.now() + 3500;
+  while (Date.now() < deadline) {
+    const s = kernel.getUpstreamSummary();
+    if (s.connected && s.restartCount >= 1) break;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  const sum2 = kernel.getUpstreamSummary();
+  assert.equal(sum2.connected, true);
+  assert.ok(sum2.restartCount >= 1);
+  const pong = await kernel.execute('ping', {});
+  assert.equal(pong.mcpResult.content[0].text, 'pong');
+});
+
+test('CLI localmcp import supports --dry-run, adds slots, and skips/overwrites conflicts', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const dir = makeTempDir('cli-import-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const stateDir = path.join(dir, 'state');
+  const mcpJsonPath = path.join(dir, 'mcp.json');
+  fs.writeFileSync(mcpJsonPath, JSON.stringify({
+    mcpServers: {
+      sqlite: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-sqlite', './a.db'] },
+      docs: { url: 'http://127.0.0.1:19999/mcp', headers: { Authorization: 'Bearer tok-xyz' } },
+    },
+  }), 'utf8');
+
+  const cliPath = path.resolve('src/cli.mjs');
+
+  // 1. --dry-run does not write config
+  const dry = spawnSync(process.execPath, [cliPath, 'import', mcpJsonPath, '--state-dir', stateDir, '--dry-run', '--json'], { encoding: 'utf8' });
+  assert.equal(dry.status, 0, dry.stderr);
+  const dryOut = JSON.parse(dry.stdout);
+  assert.equal(dryOut.dryRun, true);
+  assert.equal(dryOut.added.length, 2);
+  assert.equal(fs.existsSync(path.join(stateDir, 'config.json')), false);
+
+  // 2. Real import writes config.json
+  const run1 = spawnSync(process.execPath, [cliPath, 'import', mcpJsonPath, '--state-dir', stateDir, '--json'], { encoding: 'utf8' });
+  assert.equal(run1.status, 0, run1.stderr);
+  const out1 = JSON.parse(run1.stdout);
+  assert.equal(out1.added.length, 2);
+  assert.equal(out1.totalSlots, 2);
+
+  // 3. Second import without --overwrite skips both
+  const run2 = spawnSync(process.execPath, [cliPath, 'import', mcpJsonPath, '--state-dir', stateDir, '--json'], { encoding: 'utf8' });
+  assert.equal(run2.status, 0, run2.stderr);
+  const out2 = JSON.parse(run2.stdout);
+  assert.equal(out2.added.length, 0);
+  assert.deepEqual(out2.skipped.sort(), ['docs', 'sqlite']);
+
+  // 4. Import with --overwrite updates both
+  const run3 = spawnSync(process.execPath, [cliPath, 'import', mcpJsonPath, '--state-dir', stateDir, '--overwrite', '--json'], { encoding: 'utf8' });
+  assert.equal(run3.status, 0, run3.stderr);
+  const out3 = JSON.parse(run3.stdout);
+  assert.equal(out3.updated.length, 2);
 });

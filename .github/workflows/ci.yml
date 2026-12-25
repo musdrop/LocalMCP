@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [20, 22]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check
+        run: |
+          node --check src/cli.mjs
+          node --check src/host.mjs
+          node --check src/admin.mjs
+          node --check src/kernel.mjs
+          node --check src/config.mjs
+          node --check src/ui/mcp-json.js
+          node --check src/ui/views/slots.js
+          node --check src/ui/views/workspace.js
+          node --check src/ui/views/overview.js
+
+      - name: Run test suite
+        run: npm test

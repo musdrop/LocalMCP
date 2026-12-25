@@ -709,6 +709,9 @@ export async function startLocalMcpHost(options = {}) {
         localMcpUrl: localBase ? `${localBase}/r/${slot.id}/mcp` : null,
         publicMcpUrl: pubBase ? `${pubBase}/r/${slot.id}/mcp` : null,
         tools: activeNames,
+        toolCatalog: catalog,
+        recentStderr: (upstream && Array.isArray(upstream.recentStderr)) ? upstream.recentStderr : [],
+        restartCount: (upstream && Number.isFinite(upstream.restartCount)) ? upstream.restartCount : 0,
       };
     });
   }

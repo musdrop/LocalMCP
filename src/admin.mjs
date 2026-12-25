@@ -31,6 +31,7 @@ const UI_ASSET_MAP = new Map([
   ['/ui/views/overview.js', { file: path.join('views', 'overview.js'), type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/network.js', { file: path.join('views', 'network.js'), type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/workspace.js', { file: path.join('views', 'workspace.js'), type: 'application/javascript; charset=utf-8' }],
+  ['/ui/views/slots.js', { file: path.join('views', 'slots.js'), type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/security.js', { file: path.join('views', 'security.js'), type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/oauth.js', { file: path.join('views', 'oauth.js'), type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/logs.js', { file: path.join('views', 'logs.js'), type: 'application/javascript; charset=utf-8' }],

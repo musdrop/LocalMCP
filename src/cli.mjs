@@ -8,11 +8,12 @@ import { spawn, spawnSync } from 'node:child_process';
 import process from 'node:process';
 
 import { VERSION, defaultStateDir, startLocalMcpHost } from './app.mjs';
-import { PUBLISHING_PROVIDERS, loadConfig } from './config.mjs';
+import { PUBLISHING_PROVIDERS, loadConfig, saveConfig, normalizeConfig } from './config.mjs';
 import { MODES } from './tools.mjs';
 import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
 import { adminApi, requireRuntime } from './client.mjs';
 import { readRuntimeState } from './runtime.mjs';
+import { parseMcpServersJson } from './ui/mcp-json.js';
 import { fileURLToPath } from 'node:url';
 
 const HELP = `
@@ -33,6 +34,8 @@ LocalMCP v${VERSION} — 本地管理后台 + 可配置公网发布（FRP / 隧�
   localmcp sandbox <on|off> [--ttl <分钟>]   临时开关路径沙箱（仅本次运行有效，重启管理后台后自动恢复）
   localmcp sensitive <on|off> [--ttl <分钟>] 临时开关敏感路径过滤（仅本次运行有效，重启管理后台后自动恢复）
   localmcp reconnect                请求运行中实例立即重连托管隧道
+  localmcp import <mcp.json> [--overwrite] [--dry-run] [--json]
+                                    导入 Cursor / Claude / VS Code 的 mcpServers JSON 为并行插槽
   localmcp doctor [--json]          自检 Node、工作区、配置、状态目录与运行实例
   localmcp help                     显示帮助
   localmcp version                  显示版本号
@@ -75,7 +78,7 @@ MCP 与公网覆盖选项（主要用于 start / --start）:
 `;
 
 function parseArgs(argv) {
-  const COMMANDS = new Set(['panel', 'start', 'daemon', 'mcp', 'pause', 'resume', 'kill', 'use', 'mode', 'sandbox', 'sensitive', 'status', 'reconnect', 'doctor', 'help', 'version']);
+  const COMMANDS = new Set(['panel', 'start', 'daemon', 'mcp', 'pause', 'resume', 'kill', 'use', 'mode', 'sandbox', 'sensitive', 'status', 'reconnect', 'import', 'doctor', 'help', 'version']);
   const opts = {
     command: 'panel', // default: panel-only when no explicit start command/flag is provided
     explicitStart: false,
@@ -95,6 +98,8 @@ function parseArgs(argv) {
     noAuth: undefined,
     ttlMinutes: undefined,
     panelOnly: false,
+    overwrite: false,
+    dryRun: false,
     save: false,
     open: false,
     json: false,
@@ -216,6 +221,12 @@ function parseArgs(argv) {
       }
       case '--panel-only':
         opts.panelOnly = true;
+        break;
+      case '--overwrite':
+        opts.overwrite = true;
+        break;
+      case '--dry-run':
+        opts.dryRun = true;
         break;
       case '-h': case '--help':
         opts.help = true;
@@ -707,6 +718,10 @@ async function main() {
         if (opts.positionals.length) throw new Error('用法: localmcp reconnect');
         await cmdReconnect(opts, stateDir);
         return;
+      case 'import':
+        if (opts.positionals.length !== 1) throw new Error('用法: localmcp import <mcp.json> [--overwrite] [--dry-run] [--json]');
+        await cmdImport(opts, stateDir);
+        return;
       case 'doctor':
         await cmdDoctor(opts, stateDir);
         return;
@@ -774,3 +789,87 @@ main().catch((err) => {
   console.error(err && err.stack ? err.stack : err);
   process.exit(1);
 });
+
+async function cmdImport(opts, stateDir) {
+  const targetFile = path.resolve(opts.positionals[0]);
+  if (!fs.existsSync(targetFile)) {
+    throw new Error(`找不到 JSON 文件: ${targetFile}`);
+  }
+  const rawText = fs.readFileSync(targetFile, 'utf8');
+  const { config: currentCfg, configPath } = loadConfig(stateDir, {
+    workspaceDir: process.cwd(),
+    configPath: opts.configPath,
+  });
+  const existingSlots = Array.isArray(currentCfg.slots) ? currentCfg.slots : [];
+  const parsed = parseMcpServersJson(rawText, {
+    existingSlotIds: existingSlots.map((s) => s.id),
+    maxSlots: 16,
+  });
+  if (!parsed.ok) {
+    throw new Error(parsed.errors.join('；') || '未能解析出任何可导入的 MCP 服务');
+  }
+
+  const nextSlots = [...existingSlots];
+  const added = [];
+  const updated = [];
+  const skipped = [];
+
+  for (const item of parsed.slots) {
+    const idx = nextSlots.findIndex((s) => s.id === item.slot.id);
+    if (idx >= 0) {
+      if (!opts.overwrite) {
+        skipped.push(item.slot.id);
+        continue;
+      }
+      nextSlots[idx] = item.slot;
+      updated.push(item.slot);
+    } else {
+      nextSlots.push(item.slot);
+      added.push(item.slot);
+    }
+  }
+
+  const validated = normalizeConfig({ ...currentCfg, slots: nextSlots }, {
+    workspaceDir: currentCfg.workspace.root || process.cwd(),
+    strict: true,
+  });
+
+  let hotReloaded = false;
+  if (!opts.dryRun && (added.length > 0 || updated.length > 0)) {
+    saveConfig(stateDir, validated, { configPath, workspaceDir: validated.workspace.root });
+    const rt = readRuntimeState(stateDir);
+    if (rt && rt.adminBaseUrl && rt.adminToken) {
+      try {
+        await adminApi(rt, 'POST', '/api/config', { slots: validated.slots });
+        hotReloaded = true;
+      } catch (_) {
+        hotReloaded = false;
+      }
+    }
+  }
+
+  const summary = {
+    file: targetFile,
+    configPath,
+    dryRun: opts.dryRun === true,
+    added: added.map((s) => ({ id: s.id, type: s.kernel.type, route: `/r/${s.id}/mcp` })),
+    updated: updated.map((s) => ({ id: s.id, type: s.kernel.type, route: `/r/${s.id}/mcp` })),
+    skipped,
+    warnings: parsed.errors,
+    hotReloaded,
+    totalSlots: validated.slots.length,
+  };
+
+  if (opts.json) {
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+  console.log(opts.dryRun
+    ? `[预览模式] 解析自 ${targetFile}（未写入磁盘）：`
+    : `已导入 mcpServers 到 ${configPath}${hotReloaded ? '（已热推送至运行中实例）' : ''}：`);
+  for (const s of summary.added) console.log(`  + [新增] ${s.route}  (${s.type})`);
+  for (const s of summary.updated) console.log(`  ~ [覆盖] ${s.route}  (${s.type})`);
+  for (const id of summary.skipped) console.log(`  - [跳过] /r/${id}/mcp（已存在，传 --overwrite 可覆盖）`);
+  for (const w of summary.warnings) console.log(`  ! [提示] ${w}`);
+  console.log(`当前共 ${summary.totalSlots} 个并行插槽。`);
+}

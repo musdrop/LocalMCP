@@ -381,6 +381,8 @@ export function createStdioMcpClient(options = {}) {
     ? Math.trunc(Number(options.timeoutMs))
     : DEFAULT_UPSTREAM_TIMEOUT_MS;
   const onNotification = typeof options.onNotification === 'function' ? options.onNotification : null;
+  const onAutoRestart = typeof options.onAutoRestart === 'function' ? options.onAutoRestart : null;
+  const autoRestart = options.autoRestart !== false;
   const log = typeof options.log === 'function' ? options.log : () => {};
 
   let child = null;
@@ -393,6 +395,54 @@ export function createStdioMcpClient(options = {}) {
   let instructions = '';
   let closed = false;
   const pending = new Map();
+  const MAX_STDERR_LINES = 60;
+  const recentStderr = [];
+  let restartCount = 0;
+  let consecutiveCrashes = 0;
+  let lastSpawnedAt = 0;
+  let restartTimer = null;
+
+  function recordStderrLine(line) {
+    const now = new Date();
+    const pad = (n) => (n < 10 ? `0${n}` : String(n));
+    const ts = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    recentStderr.push(`[${ts}] ${line}`);
+    if (recentStderr.length > MAX_STDERR_LINES) {
+      recentStderr.splice(0, recentStderr.length - MAX_STDERR_LINES);
+    }
+  }
+
+  function clearRestartTimer() {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+  }
+
+  function scheduleAutoRestart() {
+    if (!autoRestart || closed || restartTimer) return;
+    if (consecutiveCrashes >= 5) {
+      log(`上游 Stdio MCP 连续异常退出 ${consecutiveCrashes} 次，暂停自动重启（下次调用或手动刷新时再试）`);
+      return;
+    }
+    const delayMs = Math.min(30000, 1000 * (2 ** consecutiveCrashes));
+    consecutiveCrashes += 1;
+    log(`将在 ${Math.round(delayMs / 1000)}s 后自动重启上游 Stdio MCP（第 ${consecutiveCrashes} 次退避重试）`);
+    restartTimer = setTimeout(async () => {
+      restartTimer = null;
+      if (closed) return;
+      restartCount += 1;
+      try {
+        await initialize({ force: true });
+        if (onAutoRestart) {
+          try { await onAutoRestart(); } catch (_) { /* ignore */ }
+        }
+      } catch (err) {
+        log(`自动重启上游 Stdio MCP 失败: ${err && err.message ? err.message : String(err)}`);
+      }
+    }, delayMs);
+    restartTimer.unref();
+  }
 
   function rejectAllPending(err) {
     for (const [id, entry] of pending.entries()) {
@@ -432,6 +482,8 @@ export function createStdioMcpClient(options = {}) {
     if (child && child.exitCode === null && !child.killed) return child;
 
     const spec = resolveSpawnSpec(rawCommand, rawArgs);
+    clearRestartTimer();
+    lastSpawnedAt = Date.now();
     const proc = spawn(spec.command, spec.args, {
       cwd,
       env: { ...process.env, ...customEnv },
@@ -455,6 +507,9 @@ export function createStdioMcpClient(options = {}) {
     proc.stderr.setEncoding('utf8');
     proc.stderr.on('data', (chunk) => {
       const lines = String(chunk).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      for (const l of lines) {
+        recordStderrLine(l);
+      }
       for (const l of lines.slice(0, 4)) {
         log(`[stdio stderr] ${l}`);
       }
@@ -469,6 +524,8 @@ export function createStdioMcpClient(options = {}) {
     });
 
     proc.on('exit', (code, sig) => {
+      const wasInitialized = initialized;
+      const uptimeMs = lastSpawnedAt ? (Date.now() - lastSpawnedAt) : 0;
       if (child === proc) {
         child = null;
         initialized = false;
@@ -476,6 +533,10 @@ export function createStdioMcpClient(options = {}) {
       const msg = `上游 Stdio MCP 进程已退出 (code=${code ?? 'null'}, signal=${sig || 'none'})`;
       if (!closed) log(msg);
       rejectAllPending(makeKernelError('UPSTREAM_EXITED', msg));
+      if (!closed && wasInitialized) {
+        if (uptimeMs >= 15000) consecutiveCrashes = 0;
+        scheduleAutoRestart();
+      }
     });
 
     return proc;
@@ -551,6 +612,7 @@ export function createStdioMcpClient(options = {}) {
       protocolVersion = result.protocolVersion || UPSTREAM_PROTOCOL_VERSION;
       instructions = typeof result.instructions === 'string' ? result.instructions : '';
       initialized = true;
+      consecutiveCrashes = 0;
 
       try {
         sendJson({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
@@ -581,6 +643,7 @@ export function createStdioMcpClient(options = {}) {
   async function close() {
     closed = true;
     initialized = false;
+    clearRestartTimer();
     rejectAllPending(makeKernelError('UPSTREAM_CLOSED', '上游 Stdio MCP 已关闭'));
     const proc = child;
     child = null;
@@ -609,6 +672,8 @@ export function createStdioMcpClient(options = {}) {
     get serverInfo() { return serverInfo; },
     get protocolVersion() { return protocolVersion; },
     get instructions() { return instructions; },
+    get recentStderr() { return recentStderr.slice(); },
+    get restartCount() { return restartCount; },
     initialize,
     listTools: (opts) => request('tools/list', {}, opts),
     callTool: (name, args, opts) => request('tools/call', { name, arguments: (args && typeof args === 'object') ? args : {} }, opts),
@@ -662,7 +727,12 @@ export function createExternalMcpKernel(options = {}) {
   }
 
   const client = kernelType === 'stdio'
-    ? createStdioMcpClient({ ...(kernelConfig.stdio || {}), onNotification: handleUpstreamNotification, log })
+    ? createStdioMcpClient({
+        ...(kernelConfig.stdio || {}),
+        onNotification: handleUpstreamNotification,
+        onAutoRestart: () => refreshTools().catch((err) => log(`自动重启后刷新工具失败: ${err.message}`)),
+        log,
+      })
     : createHttpMcpClient({ ...(kernelConfig.http || {}), onNotification: handleUpstreamNotification, log });
 
   async function refreshTools({ forceInit = false, signal = null } = {}) {
@@ -799,6 +869,8 @@ export function createExternalMcpKernel(options = {}) {
       readOnlyHintTools: Array.from(readOnlyHintTools),
       lastError,
       lastSyncedAt,
+      recentStderr: Array.isArray(client.recentStderr) ? client.recentStderr : [],
+      restartCount: Number.isFinite(client.restartCount) ? client.restartCount : 0,
     };
   }
 
