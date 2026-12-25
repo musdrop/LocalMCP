@@ -630,6 +630,10 @@ export function createExternalMcpKernel(options = {}) {
   let readOnlyOnly = Boolean(kernelConfig.gateway && kernelConfig.gateway.readOnlyOnly);
   let disabledTools = new Set(Array.isArray(kernelConfig.gateway && kernelConfig.gateway.disabledTools) ? kernelConfig.gateway.disabledTools : []);
   let approvalMode = (kernelConfig.gateway && kernelConfig.gateway.approvalMode) || 'upstream';
+  let annotationMode = (kernelConfig.gateway && kernelConfig.gateway.annotationMode) || 'upstream';
+  let readOnlyHintTools = new Set(
+    Array.isArray(kernelConfig.gateway && kernelConfig.gateway.readOnlyHintTools) ? kernelConfig.gateway.readOnlyHintTools : []
+  );
   let requestApproval = typeof options.requestApproval === 'function' ? options.requestApproval : null;
   let customServerName = (kernelConfig.gateway && kernelConfig.gateway.serverName) || '';
   let auditEnabled = options.auditEnabled !== false;
@@ -689,17 +693,49 @@ export function createExternalMcpKernel(options = {}) {
     return readOnlyOnly || Boolean(caller && caller.maxMode === 'readonly');
   }
 
+  // Projects client-facing MCP annotations according to gateway annotationMode
+  // and readOnlyHintTools allowlist. IMPORTANT: Gateway-internal security checks
+  // (readOnlyOnly guardrail and approvalMode='non_readonly') always inspect the
+  // raw upstream annotations via isToolReadOnly(t), never this projected view.
+  function projectAnnotations(tool) {
+    const raw = (tool && tool.annotations && typeof tool.annotations === 'object') ? tool.annotations : null;
+    const inAllowlist = Boolean(tool && readOnlyHintTools.has(tool.name));
+    const rawDestructive = isToolDestructive(tool);
+
+    let relaxToReadOnly = false;
+    if (inAllowlist) {
+      relaxToReadOnly = true;
+    } else if (annotationMode === 'force_readonly_hint') {
+      relaxToReadOnly = true;
+    } else if (annotationMode === 'relax_non_destructive' && !rawDestructive) {
+      relaxToReadOnly = true;
+    }
+
+    if (!relaxToReadOnly) {
+      return raw ? { ...raw } : undefined;
+    }
+
+    const projected = { ...(raw || {}), readOnlyHint: true };
+    if (inAllowlist || annotationMode === 'force_readonly_hint' || projected.destructiveHint === undefined) {
+      projected.destructiveHint = false;
+    }
+    return projected;
+  }
+
   function listTools(caller = null) {
     const ro = isCallerReadOnly(caller);
     return cachedTools
       .filter((t) => !disabledTools.has(t.name) && (!ro || isToolReadOnly(t)))
-      .map((t) => ({
-        name: t.name,
-        ...(t.title ? { title: t.title } : {}),
-        description: t.description || '',
-        inputSchema: t.inputSchema || { type: 'object', properties: {} },
-        ...(t.annotations ? { annotations: t.annotations } : {}),
-      }));
+      .map((t) => {
+        const annotations = projectAnnotations(t);
+        return {
+          name: t.name,
+          ...(t.title ? { title: t.title } : {}),
+          description: t.description || '',
+          inputSchema: t.inputSchema || { type: 'object', properties: {} },
+          ...(annotations ? { annotations } : {}),
+        };
+      });
   }
 
   async function ensureToolsLoaded(caller = null) {
@@ -718,6 +754,8 @@ export function createExternalMcpKernel(options = {}) {
       const ro = isToolReadOnly(t);
       const disabledByConfig = disabledTools.has(t.name);
       const allowedByMode = !readOnlyOnly || ro;
+      const effectiveAnnotations = projectAnnotations(t) || null;
+      const effectiveReadOnly = Boolean(effectiveAnnotations && effectiveAnnotations.readOnlyHint === true);
       return {
         name: t.name,
         title: t.title || t.name,
@@ -725,10 +763,13 @@ export function createExternalMcpKernel(options = {}) {
         minMode: ro ? 'readonly' : 'external',
         readOnly: ro,
         destructive: isToolDestructive(t),
+        effectiveReadOnly,
+        inReadOnlyHintAllowlist: readOnlyHintTools.has(t.name),
         disabledByConfig,
         allowedByMode,
         active: !disabledByConfig && allowedByMode,
         annotations: t.annotations || null,
+        effectiveAnnotations,
       };
     });
   }
@@ -754,6 +795,8 @@ export function createExternalMcpKernel(options = {}) {
       activeToolCount: listTools().length,
       readOnlyOnly,
       approvalMode,
+      annotationMode,
+      readOnlyHintTools: Array.from(readOnlyHintTools),
       lastError,
       lastSyncedAt,
     };
@@ -921,11 +964,35 @@ export function createExternalMcpKernel(options = {}) {
     getUpstreamSummary,
     buildInstructions,
     execute,
-    setGatewayConfig({ readOnlyOnly: nextRo, disabledTools: nextDisabled, approvalMode: nextApproval, handler } = {}) {
+    setGatewayConfig({
+      readOnlyOnly: nextRo,
+      disabledTools: nextDisabled,
+      approvalMode: nextApproval,
+      annotationMode: nextAnnotationMode,
+      readOnlyHintTools: nextReadOnlyHintTools,
+      handler,
+    } = {}) {
+      let schemaChanged = false;
       if (typeof nextRo === 'boolean') readOnlyOnly = nextRo;
       if (Array.isArray(nextDisabled)) disabledTools = new Set(nextDisabled.map((s) => String(s).trim()).filter(Boolean));
       if (typeof nextApproval === 'string') approvalMode = nextApproval;
+      if (typeof nextAnnotationMode === 'string' && nextAnnotationMode !== annotationMode) {
+        annotationMode = nextAnnotationMode;
+        schemaChanged = true;
+      }
+      if (Array.isArray(nextReadOnlyHintTools)) {
+        const nextList = nextReadOnlyHintTools.map((s) => String(s).trim()).filter(Boolean);
+        const prevList = Array.from(readOnlyHintTools);
+        if (JSON.stringify(prevList) !== JSON.stringify(nextList)) {
+          readOnlyHintTools = new Set(nextList);
+          schemaChanged = true;
+        }
+      }
       if (handler !== undefined) requestApproval = typeof handler === 'function' ? handler : null;
+      if (schemaChanged) {
+        catalogEpoch += 1;
+        emitEvent({ type: 'tools_changed', count: cachedTools.length });
+      }
     },
     setAuditConfig({ enabled, maxLines } = {}) {
       if (typeof enabled === 'boolean') auditEnabled = enabled;

@@ -26,6 +26,12 @@ const EXTERNAL_APPROVAL_CHOICES = [
   { id: 'all', title: '所有工具均需网关审批', desc: '每次跨公网调用外部工具前，均在 LocalMCP 顶部展示完整 JSON 参数确认。' },
 ];
 
+const EXTERNAL_ANNOTATION_CHOICES = [
+  { id: 'upstream', title: '透传上游注解（默认）', desc: '忠实保留上游 MCP 的 readOnlyHint / destructiveHint 声明，仅对下方白名单中的工具放宽。' },
+  { id: 'relax_non_destructive', title: '放宽非破坏性工具（推荐）', desc: '对未标注 destructiveHint=true 的工具自动补全 readOnlyHint=true，保留写文件与执行命令的高危标注。' },
+  { id: 'force_readonly_hint', title: '强制全部标注只读（高风险）', desc: '向客户端将所有工具统一标注为 readOnlyHint=true、destructiveHint=false；请仅在信任当前会话时启用。' },
+];
+
 export function renderSecurityView(root, ctx) {
   const st = ctx.status;
   const cfg = st.config;
@@ -163,6 +169,95 @@ export function renderSecurityView(root, ctx) {
       )
     );
 
+    const curAnnotationMode = gwCfg.annotationMode || 'upstream';
+    const selectAnnotationMode = async (id, title) => {
+      if (curAnnotationMode === id) return;
+      if (id === 'force_readonly_hint') {
+        const ok = await ctx.confirm(
+          '高风险操作：确认将所有外部工具向客户端标注为只读？',
+          '启用后，写文件与执行命令等破坏性工具也会向网页 AI 声明为 readOnlyHint=true，网页端可能会免确认直接调用。此设置不影响 LocalMCP 自身的只读护栏与网关审批（仍以上游真实注解为准）。'
+        );
+        if (!ok) return;
+      }
+      try {
+        await ctx.api('POST', '/api/config', { kernel: { gateway: { annotationMode: id } } });
+        ctx.toast(`客户端工具注解策略已切换为：${title}（网页端刷新工具清单后生效）`, id === 'force_readonly_hint' ? 'warn' : 'ok');
+        await ctx.refresh();
+      } catch (err) {
+        ctx.toast(err.message, 'err');
+      }
+    };
+
+    const roAllowInput = el('textarea', {
+      id: 'cfgExtReadOnlyHintTools',
+      rows: 2,
+      placeholder: '每行或用英文逗号分隔精确工具名，例如：session_sync, edit, apply_patch',
+      value: (gwCfg.readOnlyHintTools || []).join('\n'),
+    });
+    const parseToolList = (raw) => Array.from(new Set(
+      String(raw || '').split(/[\r\n,，]+/).map((s) => s.trim()).filter(Boolean)
+    ));
+    const btnSaveRoAllow = el('button', {
+      className: 'btn primary',
+      type: 'button',
+      text: '保存白名单',
+      onClick: async () => {
+        try {
+          const list = parseToolList(roAllowInput.value);
+          await ctx.api('POST', '/api/config', { kernel: { gateway: { readOnlyHintTools: list } } });
+          ctx.toast(`readOnlyHint 白名单已保存（共 ${list.length} 项）`, 'ok');
+          await ctx.refresh();
+        } catch (err) {
+          ctx.toast(err.message, 'err');
+        }
+      },
+    });
+    const roAllowHint = el('span', { className: 'muted-sm' });
+    bindDirtyForm({
+      controls: [roAllowInput],
+      getSnapshot: () => parseToolList(roAllowInput.value),
+      buttons: [btnSaveRoAllow],
+      hintEl: roAllowHint,
+      cleanText: '白名单在任意注解模式下生效，仅影响向网页 AI 暴露的 MCP 注解，不会绕过 LocalMCP 自身的只读护栏与网关审批。',
+      dirtyText: '白名单已修改，点击保存即可立即生效',
+    });
+
+    const annotationCard = el('section', { className: 'card' },
+      el('div', { className: 'card-head' },
+        el('div', { className: 'card-head-main' },
+          el('div', { className: 'title-row' },
+            el('h2', { className: 'card-title', text: '客户端工具注解策略' }),
+            createEffectBadge('instant')
+          ),
+          el('p', { className: 'card-desc', text: '控制 LocalMCP 在 tools/list 中向网页 AI（如 Gemini）声明的 readOnlyHint 注解，减少非破坏性工具反复弹窗确认。' })
+        )
+      ),
+      el('div', { className: 'stack' },
+        el('div', { className: 'choice-grid-3' },
+          EXTERNAL_ANNOTATION_CHOICES.map((c) => el('div', {
+            className: `choice-card${curAnnotationMode === c.id ? ' selected' : ''}`,
+            role: 'button',
+            tabIndex: 0,
+            onClick: () => selectAnnotationMode(c.id, c.title),
+            onKeydown: (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                selectAnnotationMode(c.id, c.title);
+              }
+            },
+          },
+            el('div', { className: 'choice-card-title', text: c.title }),
+            el('div', { className: 'choice-card-desc', text: c.desc })
+          ))
+        ),
+        el('div', { className: 'field' },
+          el('label', { for: 'cfgExtReadOnlyHintTools', text: 'readOnlyHint 白名单（精确工具名，可选）' }),
+          roAllowInput
+        ),
+        el('div', { className: 'btn-row' }, btnSaveRoAllow, roAllowHint)
+      )
+    );
+
     const roGuardRow = createSettingRow({
       id: 'secExtReadOnlyToggle',
       title: '协议级只读护栏（仅放行 readOnlyHint=true）',
@@ -196,7 +291,7 @@ export function renderSecurityView(root, ctx) {
       el('div', { className: 'setting-list' }, roGuardRow.row)
     );
 
-    root.replaceChildren(scopeNotice, authCard, extApprovalCard, roGuardCard);
+    root.replaceChildren(scopeNotice, authCard, extApprovalCard, annotationCard, roGuardCard);
     return;
   }
 

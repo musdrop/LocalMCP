@@ -556,6 +556,9 @@ export function renderWorkspaceView(root, ctx) {
                 : (t.destructive
                   ? el('span', { className: 'pill danger', text: '高危' })
                   : el('span', { className: 'pill warn', text: '操作/写入' }));
+              const clientRelaxPill = (!t.readOnly && t.effectiveReadOnly)
+                ? el('span', { className: 'pill ok', style: 'margin-left:4px;', title: '已由网关注解策略向客户端标注为 readOnlyHint=true', text: '→客户端只读' })
+                : null;
               const statusPill = t.active
                 ? el('span', { className: 'pill ok', text: '可用' })
                 : (t.disabledByConfig
@@ -563,7 +566,7 @@ export function renderWorkspaceView(root, ctx) {
                   : el('span', { className: 'pill', text: '只读护栏拦截' }));
               return el('tr', null,
                 el('td', { className: 'mono cell-nowrap', text: t.name }),
-                el('td', { className: 'cell-nowrap' }, riskPill),
+                el('td', { className: 'cell-nowrap' }, riskPill, clientRelaxPill),
                 el('td', { className: 'cell-nowrap' }, statusPill),
                 el('td', { className: 'muted-sm', text: t.description || '—' }),
                 el('td', { className: 'col-right' }, tgl.wrapper)
@@ -594,7 +597,10 @@ export function renderWorkspaceView(root, ctx) {
             text: 'LocalMCP 网关从上游动态同步 tools/list，支持按工具逐一放行/禁用或开启协议级只读护栏；本地工作区目录、路径沙箱与写前快照不适用于外部内核，已自动隐藏。',
           })
         ),
-        el('div', { className: 'card-head-actions' }, btnRefreshUpstream)
+        el('div', { className: 'card-head-actions' },
+          el('button', { className: 'btn sm', type: 'button', text: '注解策略', onClick: () => ctx.navigate('security') }),
+          btnRefreshUpstream
+        )
       ),
       el('div', { className: 'stack' },
         upstreamStatusBanner,
@@ -1015,6 +1021,17 @@ function buildSlotEditorControls(initial, ctx, { includeId = false, onDirtyChang
     el('option', { value: 'all', text: '全部工具由 LocalMCP 审批' })
   );
   approvalSelect.value = gw.approvalMode || 'upstream';
+  const annotationSelect = el('select', null,
+    el('option', { value: 'upstream', text: '透传上游注解（默认）' }),
+    el('option', { value: 'relax_non_destructive', text: '放宽非破坏性工具（推荐）' }),
+    el('option', { value: 'force_readonly_hint', text: '强制全部标注只读（高风险）' })
+  );
+  annotationSelect.value = gw.annotationMode || 'upstream';
+  const roAllowInput = el('input', {
+    type: 'text',
+    placeholder: '可选，英文逗号分隔工具名，如 edit, session_sync',
+    value: (gw.readOnlyHintTools || []).join(', '),
+  });
 
   const builtinBox = el('div', { className: 'grid-2' },
     el('div', { className: 'field' },
@@ -1131,6 +1148,14 @@ function buildSlotEditorControls(initial, ctx, { includeId = false, onDirtyChang
         roCheck.wrapper,
         el('span', { className: 'muted-sm', text: '仅放行 readOnlyHint=true 的只读工具' })
       )
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '客户端工具注解策略' }),
+      annotationSelect
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: 'readOnlyHint 白名单（逗号分隔）' }),
+      roAllowInput
     )
   );
 
@@ -1196,6 +1221,8 @@ function buildSlotEditorControls(initial, ctx, { includeId = false, onDirtyChang
           approvalMode: approvalSelect.value,
           approvalTimeoutSec: gw.approvalTimeoutSec || 60,
           serverName: gw.serverName || '',
+          annotationMode: annotationSelect.value,
+          readOnlyHintTools: roAllowInput.value.split(/[\r\n,，]+/).map((s) => s.trim()).filter(Boolean),
         },
       },
     };
@@ -1220,6 +1247,8 @@ function buildSlotEditorControls(initial, ctx, { includeId = false, onDirtyChang
       stdioTimeoutInput,
       roCheck,
       approvalSelect,
+      annotationSelect,
+      roAllowInput,
     },
     syncVisible,
     collectSlot,

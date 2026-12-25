@@ -17,6 +17,7 @@ export const FRP_PROXY_TYPES = ['http', 'https', 'tcp'];
 export const APPROVAL_MODES = ['off', 'shell', 'mutations'];
 export const KERNEL_TYPES = ['builtin', 'http', 'stdio'];
 export const EXTERNAL_APPROVAL_MODES = ['upstream', 'non_readonly', 'all'];
+export const EXTERNAL_ANNOTATION_MODES = ['upstream', 'relax_non_destructive', 'force_readonly_hint'];
 export const MAX_SLOTS = 12;
 const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const RESERVED_SLOT_IDS = new Set(['default', 'mcp', 'health', 'oauth', 'api', 'ui', 'panel', 'r', 's']);
@@ -98,6 +99,8 @@ export function createDefaultConfig({ workspaceDir = process.cwd() } = {}) {
         approvalMode: 'upstream',
         approvalTimeoutSec: 60,
         serverName: '',
+        annotationMode: 'upstream',
+        readOnlyHintTools: [],
       },
     },
     slots: [],
@@ -362,6 +365,16 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
     ? rawExtApproval
     : def.kernel.gateway.approvalMode;
 
+  const rawExtAnnotation = typeof kernelGwIn.annotationMode === 'string'
+    ? kernelGwIn.annotationMode.trim().toLowerCase()
+    : def.kernel.gateway.annotationMode;
+  if (!EXTERNAL_ANNOTATION_MODES.includes(rawExtAnnotation) && strict) {
+    throw makeConfigError('INVALID_CONFIG', `kernel.gateway.annotationMode 必须是 ${EXTERNAL_ANNOTATION_MODES.join(' / ')} 之一`);
+  }
+  const extAnnotationMode = EXTERNAL_ANNOTATION_MODES.includes(rawExtAnnotation)
+    ? rawExtAnnotation
+    : def.kernel.gateway.annotationMode;
+
   const kernelHttpUrl = normalizeUpstreamHttpUrl(kernelHttpIn.url, { strict });
   const rawStdioCwd = expandHomeDir(kernelStdioIn.cwd);
   const kernelStdioCwd = rawStdioCwd ? path.resolve(rawStdioCwd) : '';
@@ -405,6 +418,12 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
       }
       const skApproval = EXTERNAL_APPROVAL_MODES.includes(rawSkApproval) ? rawSkApproval : 'upstream';
 
+      const rawSkAnnotation = typeof skGwIn.annotationMode === 'string' ? skGwIn.annotationMode.trim().toLowerCase() : 'upstream';
+      if (!EXTERNAL_ANNOTATION_MODES.includes(rawSkAnnotation) && strict) {
+        throw makeConfigError('INVALID_CONFIG', `slots[${rawId}].kernel.gateway.annotationMode 必须是 ${EXTERNAL_ANNOTATION_MODES.join(' / ')} 之一`);
+      }
+      const skAnnotation = EXTERNAL_ANNOTATION_MODES.includes(rawSkAnnotation) ? rawSkAnnotation : 'upstream';
+
       const rawSkWsRoot = expandHomeDir(skIn.workspaceRoot);
       const skWsRoot = rawSkWsRoot ? path.resolve(rawSkWsRoot) : wsRoot;
       const skHttpUrl = normalizeUpstreamHttpUrl(skHttpIn.url, { strict });
@@ -441,6 +460,8 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
             approvalMode: skApproval,
             approvalTimeoutSec: asIntInRange(skGwIn.approvalTimeoutSec, 60, 15, 300, `slots[${rawId}].kernel.gateway.approvalTimeoutSec`, strict),
             serverName: typeof skGwIn.serverName === 'string' ? skGwIn.serverName.trim().slice(0, 80) : '',
+            annotationMode: skAnnotation,
+            readOnlyHintTools: asStringList(skGwIn.readOnlyHintTools, [], { maxItems: 500 }),
           },
         },
       });
@@ -484,6 +505,8 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
         approvalMode: extApprovalMode,
         approvalTimeoutSec: asIntInRange(kernelGwIn.approvalTimeoutSec, def.kernel.gateway.approvalTimeoutSec, 15, 300, 'kernel.gateway.approvalTimeoutSec', strict),
         serverName: typeof kernelGwIn.serverName === 'string' ? kernelGwIn.serverName.trim().slice(0, 80) : def.kernel.gateway.serverName,
+        annotationMode: extAnnotationMode,
+        readOnlyHintTools: asStringList(kernelGwIn.readOnlyHintTools, def.kernel.gateway.readOnlyHintTools, { maxItems: 500 }),
       },
     },
     slots: normalizedSlots,

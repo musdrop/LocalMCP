@@ -594,6 +594,8 @@ export async function startLocalMcpHost(options = {}) {
             readOnlyOnly: Boolean(slotCfg.kernel.gateway && slotCfg.kernel.gateway.readOnlyOnly),
             disabledTools: (slotCfg.kernel.gateway && slotCfg.kernel.gateway.disabledTools) || [],
             approvalMode: (slotCfg.kernel.gateway && slotCfg.kernel.gateway.approvalMode) || 'upstream',
+            annotationMode: (slotCfg.kernel.gateway && slotCfg.kernel.gateway.annotationMode) || 'upstream',
+            readOnlyHintTools: (slotCfg.kernel.gateway && slotCfg.kernel.gateway.readOnlyHintTools) || [],
             handler: requestToolApproval,
           });
           t.setAuditConfig({ enabled: config.logging.auditEnabled, maxLines: config.logging.maxAuditLines });
@@ -700,6 +702,8 @@ export async function startLocalMcpHost(options = {}) {
         activeToolCount: upstream ? upstream.activeToolCount : activeNames.length,
         readOnlyOnly: Boolean(k.gateway && k.gateway.readOnlyOnly),
         approvalMode: (k.gateway && k.gateway.approvalMode) || 'upstream',
+        annotationMode: (k.gateway && k.gateway.annotationMode) || 'upstream',
+        readOnlyHintTools: (k.gateway && k.gateway.readOnlyHintTools) || [],
         lastError: upstream ? upstream.lastError : null,
         routePath: `/r/${slot.id}/mcp`,
         localMcpUrl: localBase ? `${localBase}/r/${slot.id}/mcp` : null,
@@ -742,6 +746,8 @@ export async function startLocalMcpHost(options = {}) {
           readOnlyOnly: Boolean(config.kernel && config.kernel.gateway && config.kernel.gateway.readOnlyOnly),
           disabledTools: (config.kernel && config.kernel.gateway && config.kernel.gateway.disabledTools) || [],
           approvalMode: (config.kernel && config.kernel.gateway && config.kernel.gateway.approvalMode) || 'upstream',
+          annotationMode: (config.kernel && config.kernel.gateway && config.kernel.gateway.annotationMode) || 'upstream',
+          readOnlyHintTools: (config.kernel && config.kernel.gateway && config.kernel.gateway.readOnlyHintTools) || [],
           handler: requestToolApproval,
         });
         mcpTools.setAuditConfig({
@@ -1354,6 +1360,8 @@ export async function startLocalMcpHost(options = {}) {
           activeToolCount: activeTools.length,
           readOnlyOnly: Boolean(config.kernel && config.kernel.gateway && config.kernel.gateway.readOnlyOnly),
           approvalMode: (config.kernel && config.kernel.gateway && config.kernel.gateway.approvalMode) || 'upstream',
+          annotationMode: (config.kernel && config.kernel.gateway && config.kernel.gateway.annotationMode) || 'upstream',
+          readOnlyHintTools: (config.kernel && config.kernel.gateway && config.kernel.gateway.readOnlyHintTools) || [],
           lastError: null,
           lastSyncedAt: null,
         };

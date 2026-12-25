@@ -95,7 +95,7 @@ export function createSessionMcpHttpServer(options = {}) {
     : () => 1;
 
   const sessions = new Map();
-  const statelessSession = { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '' };
+  const statelessSession = { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '', clientName: '' };
   let server = null;
   let activePort = 0;
 
@@ -128,7 +128,11 @@ export function createSessionMcpHttpServer(options = {}) {
 
     if (method === 'initialize') {
       const sid = reqSessionId || crypto.randomUUID();
-      sessions.set(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '' });
+      const clientName = (params.clientInfo && typeof params.clientInfo.name === 'string' && params.clientInfo.name.trim())
+        ? params.clientInfo.name.trim()
+        : '';
+      if (clientName) statelessSession.clientName = clientName;
+      sessions.set(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '', clientName });
       const reqVersion = typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
         ? params.protocolVersion.trim()
         : PROTOCOL_VERSION;
@@ -182,7 +186,7 @@ export function createSessionMcpHttpServer(options = {}) {
         let sessObj = statelessSession;
         if (reqSessionId) {
           if (!sessions.has(reqSessionId)) {
-            sessions.set(reqSessionId, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '' });
+            sessions.set(reqSessionId, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '', clientName: '' });
           }
           sessObj = sessions.get(reqSessionId);
         }

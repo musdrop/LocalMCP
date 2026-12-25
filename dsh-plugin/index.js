@@ -17,11 +17,28 @@ import path from 'node:path';
 
 import { BRIDGE_VERSION, createSessionMcpHttpServer } from './mcp-server.js';
 import { BRIDGE_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from './rpc-contract.js';
+import {
+  buildSessionHandoff,
+  buildSessionHandoffTool,
+  buildSessionHistoryTool,
+  buildSessionSyncTool,
+  buildStaticInstructions,
+  createHandoffStore,
+  extractSessionHistory,
+  getSandboxSummary,
+  getSessionLatestSeq,
+} from './handoff.js';
 
 export const name = PACKAGE_NAME;
 export const inject = ['agents', 'tools'];
 
 const ALIAS_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u;
+const SYNTHETIC_BRIDGE_TOOLS = new Set([
+  'session_info',
+  'session_handoff',
+  'session_history',
+  'session_sync',
+]);
 
 const READONLY_DSH_TOOLS = new Set([
   'read',
@@ -46,6 +63,8 @@ const READONLY_DSH_TOOLS = new Set([
   'cordis_inspect',
   'rw_machines',
   'session_info',
+  'session_handoff',
+  'session_history',
 ]);
 
 const DESTRUCTIVE_DSH_TOOLS = new Set([
@@ -152,7 +171,9 @@ function inferAnnotations(toolDef) {
   };
 }
 
-function projectDshToolToMcp(toolDef, { sessionHint, ownerAliases, totalExposed }) {
+const STATIC_DSH_SESSION_HINT = 'Optional target DSH session alias, shortId, or sessionId. Call session_info to list exposed sessions; omit to use the default exposed session.';
+
+function projectDshToolToMcp(toolDef, { sessionHint = STATIC_DSH_SESSION_HINT } = {}) {
   const rawParams = (toolDef && toolDef.parameters && typeof toolDef.parameters === 'object')
     ? toolDef.parameters
     : { type: 'object', properties: {} };
@@ -173,10 +194,7 @@ function projectDshToolToMcp(toolDef, { sessionHint, ownerAliases, totalExposed 
     },
   };
 
-  let desc = typeof toolDef.description === 'string' ? toolDef.description : '';
-  if (totalExposed > 1 && ownerAliases && ownerAliases.length > 0 && ownerAliases.length < totalExposed) {
-    desc = `${desc}${desc ? ' ' : ''}[Available in DSH sessions: ${ownerAliases.join(', ')}]`;
-  }
+  const desc = typeof toolDef.description === 'string' ? toolDef.description : '';
 
   return {
     name: toolDef.name,
@@ -186,13 +204,10 @@ function projectDshToolToMcp(toolDef, { sessionHint, ownerAliases, totalExposed 
   };
 }
 
-function buildSessionInfoTool(exposedList, defaultAlias) {
-  const aliasList = exposedList.map((s) => `${s.alias} (#${s.shortId})`).join(', ');
+function buildSessionInfoTool() {
   return {
     name: 'session_info',
-    description: exposedList.length > 1
-      ? `List all ${exposedList.length} connected DeepSeek Harness (DSH) sessions (${aliasList}; default: ${defaultAlias}) with their sessionId, shortId, title, working directory, and last active time. Pass dsh_session="<alias or sessionId>" to any tool to target a specific session concurrently over this single MCP connection.`
-      : 'Inspect the currently connected DeepSeek Harness (DSH) session (sessionId, shortId, alias, title, working directory, last active time, and exposed tool count).',
+    description: 'Inspect connected DeepSeek Harness (DSH) sessions (sessionId, shortId, alias, title, working directory, last active time, and exposed tool count). Pass dsh_session="<alias, shortId, or sessionId>" to any tool to target a specific exposed session concurrently over this single MCP connection.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -270,6 +285,13 @@ export function createBridgeRuntime(ctx, config = {}) {
   let serverError = null;
   const recentCalls = [];
   const MAX_RECENT_CALLS = 40;
+  const handoffStateFile = config.handoffStateFile
+    ? path.resolve(config.handoffStateFile)
+    : (stateFileRec.file ? path.join(path.dirname(stateFileRec.file), 'localmcp-session-handoff.json') : null);
+  const handoffStore = createHandoffStore({
+    stateFile: handoffStateFile,
+    initialSyncMode: config.syncMode || 'auto',
+  });
 
   function bumpEpoch() {
     catalogEpoch += 1;
@@ -415,7 +437,7 @@ export function createBridgeRuntime(ctx, config = {}) {
   function countToolsForAgent(agent) {
     try {
       const defs = ctx.tools.getAll(agent) || [];
-      return defs.filter((d) => d && typeof d.name === 'string' && !excludedSet.has(d.name) && d.name !== 'session_info').length;
+      return defs.filter((d) => d && typeof d.name === 'string' && !excludedSet.has(d.name) && !SYNTHETIC_BRIDGE_TOOLS.has(d.name)).length;
     } catch (_) {
       return 0;
     }
@@ -553,11 +575,9 @@ export function createBridgeRuntime(ctx, config = {}) {
     const exposed = getExposedRecords();
     if (exposed.length === 0) return [];
 
-    const defaultRec = exposed.find((s) => s.isDefault) || exposed[0];
-    const aliasList = exposed.map((s) => s.alias);
-    const sessionHint = exposed.length > 1
-      ? `Optional target DSH session alias, shortId, or sessionId (${aliasList.join(', ')}). Omit to use default (${defaultRec.alias}).`
-      : `Optional target DSH session alias, shortId, or sessionId (currently "${defaultRec.alias}"). Omit to use the default exposed session.`;
+    // Keep dsh_session descriptions static across session pool changes so MCP clients
+    // do not see 50+ tool schema mutations and reset per-tool authorization state.
+    const sessionHint = STATIC_DSH_SESSION_HINT;
 
     const mergedDefs = new Map(); // toolName -> { def, owners: string[] }
     for (const rec of exposed) {
@@ -569,7 +589,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
       for (const def of defs) {
         if (!def || typeof def.name !== 'string') continue;
-        if (excludedSet.has(def.name) || def.name === 'session_info') continue;
+        if (excludedSet.has(def.name) || SYNTHETIC_BRIDGE_TOOLS.has(def.name)) continue;
         const existing = mergedDefs.get(def.name);
         if (existing) {
           existing.owners.push(rec.alias);
@@ -579,13 +599,14 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
     }
 
-    const projected = [buildSessionInfoTool(exposed, defaultRec.alias)];
-    for (const { def, owners } of mergedDefs.values()) {
-      projected.push(projectDshToolToMcp(def, {
-        sessionHint,
-        ownerAliases: owners,
-        totalExposed: exposed.length,
-      }));
+    const projected = [
+      buildSessionInfoTool(),
+      buildSessionHandoffTool(sessionHint),
+      buildSessionHistoryTool(sessionHint),
+      buildSessionSyncTool(sessionHint),
+    ];
+    for (const { def } of mergedDefs.values()) {
+      projected.push(projectDshToolToMcp(def, { sessionHint }));
     }
     return projected;
   }
@@ -606,32 +627,8 @@ export function createBridgeRuntime(ctx, config = {}) {
     requireAuth,
     getCatalogEpoch: () => catalogEpoch,
     getServerInfo: () => ({ name: 'DSH Session MCP', version: BRIDGE_VERSION }),
-    getInstructions: () => {
-      const exposed = getExposedRecords();
-      if (exposed.length === 0) {
-        return 'DSH Session MCP Bridge is running, but no DSH session is currently exposed. Open DeepSeek Harness and click "接入本会话" or run /localmcp bind.';
-      }
-      const defaultRec = exposed.find((s) => s.isDefault) || exposed[0];
-      if (exposed.length === 1) {
-        const loc = defaultRec.remoteHost ? ` (SSH remote: ${defaultRec.remoteHost})` : '';
-        return [
-          `Connected to live DeepSeek Harness session "${defaultRec.alias}" (#${defaultRec.shortId}, id: ${defaultRec.sessionId})`,
-          `Workspace directory: ${defaultRec.cwd || '(unknown)'}${loc}${defaultRec.title ? ` · Title: ${defaultRec.title}` : ''}.`,
-          'Call session_info anytime to inspect connected session details. All tool calls execute inside this DSH session and obey DSH sandbox/approval rules.',
-        ].join('\n');
-      }
-      const lines = [
-        `Connected to DeepSeek Harness multi-session bridge (${exposed.length} exposed sessions over ONE MCP connection; default: "${defaultRec.alias}").`,
-        'Exposed DSH sessions:',
-        ...exposed.map((s) => {
-          const loc = s.remoteHost ? ` [remote:${s.remoteHost}]` : '';
-          const tag = s.isDefault ? ' (default)' : '';
-          return `- ${s.alias} (#${s.shortId})${tag}: ${s.cwd || '(unknown)'}${loc}${s.title ? ` — ${s.title}` : ''}`;
-        }),
-        'Pass optional dsh_session="<alias or sessionId>" to any tool call to target a specific session concurrently without switching MCP connectors. Omit dsh_session to use the default session. Call session_info for fresh session details.',
-      ];
-      return lines.join('\n');
-    },
+    // De-sessionized static collaboration protocol: avoids cross-session leakage & stale handshake snapshots.
+    getInstructions: () => buildStaticInstructions(),
     getHealthMeta: () => {
       const exposed = getExposedRecords();
       const defaultRec = exposed.find((s) => s.isDefault) || exposed[0] || null;
@@ -671,17 +668,22 @@ export function createBridgeRuntime(ctx, config = {}) {
           return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
         }
         const defaultRec = list.find((s) => s.isDefault) || list[0];
-        const formatSessionPayload = (s) => ({
-          alias: s.alias,
-          sessionId: s.sessionId,
-          shortId: s.shortId,
-          title: s.title || null,
-          cwd: s.cwd || null,
-          lastActiveAt: s.lastActiveAt ? new Date(s.lastActiveAt).toISOString() : null,
-          ...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
-          isDefault: s.isDefault,
-          toolCount: s.toolCount,
-        });
+        const formatSessionPayload = (s) => {
+          const sb = getSandboxSummary(getService, s.agent);
+          return {
+            alias: s.alias,
+            sessionId: s.sessionId,
+            shortId: s.shortId,
+            title: s.title || null,
+            cwd: s.cwd || null,
+            lastActiveAt: s.lastActiveAt ? new Date(s.lastActiveAt).toISOString() : null,
+            ...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
+            isDefault: s.isDefault,
+            toolCount: s.toolCount,
+            latest_seq: getSessionLatestSeq(s.agent),
+            sandboxMode: sb ? sb.sandbox_mode : null,
+          };
+        };
         const payload = {
           mode: list.length > 1 ? 'multi-session' : 'single-session',
           defaultSession: defaultRec.alias,
@@ -708,6 +710,159 @@ export function createBridgeRuntime(ctx, config = {}) {
         return {
           content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
         };
+      }
+
+      // 1b. Built-in read-only `session_handoff` (Phase 1)
+      if (toolName === 'session_handoff') {
+        const startedAt = Date.now();
+        const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
+        const { record, list, error } = resolveExposedTarget(rawTarget);
+        if (list.length === 0) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
+          };
+        }
+        if (error || !record) {
+          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
+        }
+        try {
+          const payload = await buildSessionHandoff(getService, record, argsObj, { signal });
+          if (sessionState) {
+            sessionState.lastContextKey = `${record.sessionId}|${record.cwd}|${record.remoteHost || 'local'}|${list.length}`;
+          }
+          recordCall({
+            id: callId,
+            sessionId: record.sessionId,
+            sessionAlias: record.alias,
+            tool: toolName,
+            argsSummary: summarizeArgs(argsObj),
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            status: 'ok',
+            error: null,
+          });
+          return {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          };
+        } catch (err) {
+          const msg = (err && err.message) || String(err);
+          recordCall({
+            id: callId,
+            sessionId: record.sessionId,
+            sessionAlias: record.alias,
+            tool: toolName,
+            argsSummary: summarizeArgs(argsObj),
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            status: 'error',
+            error: msg,
+          });
+          return { isError: true, content: [{ type: 'text', text: msg }] };
+        }
+      }
+
+      // 1c. Built-in read-only `session_history` (Phase 1)
+      if (toolName === 'session_history') {
+        const startedAt = Date.now();
+        const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
+        const { record, list, error } = resolveExposedTarget(rawTarget);
+        if (list.length === 0) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
+          };
+        }
+        if (error || !record) {
+          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
+        }
+        try {
+          const payload = await extractSessionHistory(getService, record, argsObj);
+          recordCall({
+            id: callId,
+            sessionId: record.sessionId,
+            sessionAlias: record.alias,
+            tool: toolName,
+            argsSummary: summarizeArgs(argsObj),
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            status: 'ok',
+            error: null,
+          });
+          return {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          };
+        } catch (err) {
+          const msg = (err && err.message) || String(err);
+          recordCall({
+            id: callId,
+            sessionId: record.sessionId,
+            sessionAlias: record.alias,
+            tool: toolName,
+            argsSummary: summarizeArgs(argsObj),
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            status: 'error',
+            error: msg,
+          });
+          return { isError: true, content: [{ type: 'text', text: msg }] };
+        }
+      }
+
+      // 1d. Built-in write-back `session_sync` (Phase 2)
+      if (toolName === 'session_sync') {
+        const startedAt = Date.now();
+        const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
+        const { record, list, error } = resolveExposedTarget(rawTarget);
+        if (list.length === 0) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
+          };
+        }
+        if (error || !record) {
+          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
+        }
+        try {
+          const payload = handoffStore.recordSync({
+            sessionId: record.sessionId,
+            alias: record.alias,
+            summary: argsObj.summary,
+            decisions: argsObj.decisions,
+            modified_files: argsObj.modified_files,
+            next_steps: argsObj.next_steps,
+            source_client: argsObj.source_client || (sessionState && sessionState.clientName) || 'external-mcp',
+            mode: argsObj.mode,
+          });
+          recordCall({
+            id: callId,
+            sessionId: record.sessionId,
+            sessionAlias: record.alias,
+            tool: toolName,
+            argsSummary: summarizeArgs(argsObj),
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            status: 'ok',
+            error: null,
+          });
+          return {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          };
+        } catch (err) {
+          const msg = (err && err.message) || String(err);
+          recordCall({
+            id: callId,
+            sessionId: record.sessionId,
+            sessionAlias: record.alias,
+            tool: toolName,
+            argsSummary: summarizeArgs(argsObj),
+            startedAt,
+            durationMs: Date.now() - startedAt,
+            status: 'error',
+            error: msg,
+          });
+          return { isError: true, content: [{ type: 'text', text: msg }] };
+        }
       }
 
       // 2. Proxied DSH tool call
@@ -806,6 +961,14 @@ export function createBridgeRuntime(ctx, config = {}) {
         callRecord.durationMs = Date.now() - startedAt;
         callRecord.status = execResult.isError ? 'error' : 'ok';
         callRecord.error = execResult.isError && execResult.error ? execResult.error.message : null;
+        handoffStore.recordToolActivity({
+          sessionId: record.sessionId,
+          alias: record.alias,
+          toolName,
+          cleanArgs,
+          ok: !execResult.isError,
+          error: callRecord.error,
+        });
         return {
           content: mcpContent,
           ...(execResult.isError ? { isError: true } : {}),
@@ -815,6 +978,14 @@ export function createBridgeRuntime(ctx, config = {}) {
         callRecord.durationMs = Date.now() - startedAt;
         callRecord.status = 'error';
         callRecord.error = msg;
+        handoffStore.recordToolActivity({
+          sessionId: record.sessionId,
+          alias: record.alias,
+          toolName,
+          cleanArgs,
+          ok: false,
+          error: msg,
+        });
         return {
           isError: true,
           content: [{ type: 'text', text: msg }],
@@ -871,6 +1042,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       toolCount: getProjectedTools().length,
       sessions: live,
       recentCalls: recentCalls.slice(0, 20),
+      handoff: handoffStore.getSummary(),
       serverError,
     };
   }
@@ -978,9 +1150,46 @@ export function createBridgeRuntime(ctx, config = {}) {
     if (updatedAt > prev) activityAtMap.set(sid, updatedAt);
   }
 
+  function renderHandoffContext(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return '';
+    const entry = exposedMap.get(sid);
+    return handoffStore.renderContextForSession(sid, entry ? entry.alias : '');
+  }
+
+  function handleSessionEvent(sessionOrPayload, maybeEvent) {
+    let session = sessionOrPayload;
+    let event = maybeEvent;
+    if (!event && sessionOrPayload && typeof sessionOrPayload === 'object' && sessionOrPayload.event) {
+      session = sessionOrPayload.session;
+      event = sessionOrPayload.event;
+    }
+    if (!session || !event || event.type !== 'turn/end') return false;
+    const reason = event.data && event.data.reason;
+    if (!reason || reason.kind !== 'completed') return false;
+    const sid = session.id || session.sessionId;
+    if (!sid) return false;
+    return handoffStore.handleSessionTurnCompleted(sid);
+  }
+
+  function setSyncMode(mode) {
+    handoffStore.setSyncMode(mode);
+    return buildBridgeState();
+  }
+
+  function clearHandoff(sessionId) {
+    if (sessionId && String(sessionId).trim()) {
+      handoffStore.clearSession(String(sessionId).trim());
+    } else {
+      handoffStore.clearAll();
+    }
+    return buildBridgeState();
+  }
+
   return {
     mcpServer,
     port,
+    handoffStore,
     get token() { return token; },
     get serverError() { return serverError; },
     set serverError(val) { serverError = val; },
@@ -994,6 +1203,10 @@ export function createBridgeRuntime(ctx, config = {}) {
     clearExposed,
     rotateToken,
     clearRecentCalls: () => { recentCalls.length = 0; return buildBridgeState(); },
+    setSyncMode,
+    clearHandoff,
+    renderHandoffContext,
+    handleSessionEvent,
     handleAgentDisposed,
     recordSessionActivity,
     persistStateFile: (activePort) => {
@@ -1033,6 +1246,7 @@ export function apply(ctx, config = {}) {
   // Observe live agent disposal & tool catalog changes
   ctx.on('agent/disposed', ({ agent }) => runtime.handleAgentDisposed(agent));
   ctx.on('tools/change', () => runtime.bumpEpoch());
+  ctx.on('session/event', (session, event) => runtime.handleSessionEvent(session, event));
   ctx.on('api-session/activity', (sessionId, updatedAt) => runtime.recordSessionActivity(sessionId, updatedAt));
   ctx.on('api-session/added', (summary) => {
     if (summary && summary.sessionId && typeof summary.updatedAt === 'number') {
@@ -1040,12 +1254,28 @@ export function apply(ctx, config = {}) {
     }
   });
 
-  // Slash command: /localmcp [status|bind|add|default|unbind|clear|token|rotate]
+  // Phase 2: Register session-scoped dynamic context for Web -> DSH handoff write-back
+  ctx.inject(['systemPrompt'], (scope) => {
+    scope.effect(() => {
+      const sp = scope.get('systemPrompt');
+      if (!sp || typeof sp.context !== 'function') return () => {};
+      return sp.context({
+        name: 'localmcp-external-handoff',
+        order: 900,
+        text: (assembleCtx) => {
+          const sid = assembleCtx && assembleCtx.session && assembleCtx.session.id;
+          return runtime.renderHandoffContext(sid);
+        },
+      });
+    }, 'localmcp-bridge: handoff-context');
+  });
+
+  // Slash command: /localmcp [status|bind|add|default|unbind|clear|token|rotate|sync]
   ctx.inject(['commands'], (scope) => {
     scope.effect(() => scope.commands.register({
       name: 'localmcp',
-      description: '管理 LocalMCP 会话桥接共享池（status / bind / add / default / unbind / clear / token / rotate）',
-      input: { hint: '[status|bind|add|default|unbind|clear|token|rotate]' },
+      description: '管理 LocalMCP 会话桥接共享池与上下文交接（status / bind / add / default / unbind / clear / token / rotate / sync）',
+      input: { hint: '[status|bind|add|default|unbind|clear|token|rotate|sync]' },
       handler: ({ agent, rawInput }) => {
         const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean);
         const sub = (parts[0] || 'status').toLowerCase();
@@ -1100,6 +1330,29 @@ export function apply(ctx, config = {}) {
             text: `已重新生成 Bearer Token（请同步更新 LocalMCP 中的上游 Token，或在 LocalMCP 后台点击「自动读取本机 DSH 桥接凭据」）：\n${res.token}`,
           };
         }
+        if (sub === 'sync') {
+          const action = extra.toLowerCase();
+          if (action === 'auto' || action === 'manual' || action === 'off') {
+            runtime.setSyncMode(action);
+            return { kind: 'success', text: `已将外部交接上下文同步模式切换为：${action}` };
+          }
+          if (action === 'clear') {
+            runtime.clearHandoff(agent && agent.id);
+            return { kind: 'success', text: '已清空当前会话待注入的外部 MCP 交接缓冲。' };
+          }
+          if (action === 'preview') {
+            const text = runtime.renderHandoffContext(agent && agent.id);
+            return {
+              kind: 'success',
+              text: text || `当前会话暂无待注入的外部交接内容（同步模式：${runtime.handoffStore.syncMode}）。`,
+            };
+          }
+          const sum = runtime.handoffStore.getSummary();
+          return {
+            kind: 'success',
+            text: `外部交接同步模式：${sum.syncMode}（待注入交接单：${sum.pendingSyncs}，待注入活动记录：${sum.pendingActivities}）。\n用法：/localmcp sync [auto|manual|off|preview|clear]`,
+          };
+        }
 
         const st = runtime.buildBridgeState();
         const sessionLines = st.exposedSessions.length > 0
@@ -1113,6 +1366,7 @@ export function apply(ctx, config = {}) {
             `Bearer Token：${st.tokenPreview}（输入 /localmcp token 查看完整令牌）`,
             `已接入共享会话（${st.exposedCount}）：`,
             ...sessionLines,
+            `上下文回写同步模式：${st.handoff.syncMode}（待注入：${st.handoff.pendingSyncs} 交接单 / ${st.handoff.pendingActivities} 活动）`,
             `对外暴露工具总数：${st.toolCount}`,
           ].join('\n'),
         };
@@ -1138,6 +1392,8 @@ export function apply(ctx, config = {}) {
     unbind() { return runtime.clearExposed(); }
     rotateToken() { return runtime.rotateToken(); }
     clearRecentCalls() { return runtime.clearRecentCalls(); }
+    setSyncMode(request) { return runtime.setSyncMode(request && request.mode); }
+    clearHandoff(request) { return runtime.clearHandoff(request && request.sessionId); }
   }
   const remoteService = new LocalMcpBridgeRemoteService();
   remoteService.typertRemote = Object.freeze({

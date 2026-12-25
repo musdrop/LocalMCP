@@ -46,4 +46,6 @@ export const BRIDGE_REMOTE_INVOCATIONS = [
   makeUnary('unbind', false),
   makeUnary('rotateToken', false),
   makeUnary('clearRecentCalls', false),
+  makeUnary('setSyncMode', true),
+  makeUnary('clearHandoff', true),
 ];

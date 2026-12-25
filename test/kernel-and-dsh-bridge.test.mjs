@@ -783,14 +783,17 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   const mcpUrl = hStatus.mcp.endpointUrl;
   const ownerToken = hStatus.ownerToken;
 
-  // 1. Initialize & verify instructions list both exposed sessions
+  // 1. Initialize & verify instructions are de-sessionized (no per-session leakage) and guide handoff protocol
   const initRes = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
     params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-web-ai', version: '1.0' } },
   });
   assert.equal(initRes.status, 200);
-  assert.match(initRes.json.result.instructions, /alphaapp/);
-  assert.match(initRes.json.result.instructions, /gpu-box-beta-service/);
+  assert.match(initRes.json.result.instructions, /session_handoff/);
+  assert.match(initRes.json.result.instructions, /session_history/);
+  assert.match(initRes.json.result.instructions, /session_sync/);
+  assert.doesNotMatch(initRes.json.result.instructions, /alphaapp/);
+  assert.doesNotMatch(initRes.json.result.instructions, /gpu-box-beta-service/);
 
   // 2. tools/list contains session_info + union of tools with injected optional dsh_session param
   const listRes = await rpcPost(mcpUrl, ownerToken, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
@@ -800,7 +803,7 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   const sshTool = listed.find((x) => x.name === 'ssh_only_tool');
   assert.ok(infoTool && infoTool.annotations.readOnlyHint === true);
   assert.ok(readTool && readTool.inputSchema.properties.dsh_session);
-  assert.ok(sshTool && /gpu-box-beta-service/.test(sshTool.description));
+  assert.ok(sshTool && !/gpu-box-beta-service/.test(sshTool.description));
 
   // 3. First call to default session (no dsh_session) prepends compact workspace header
   const callA1 = await rpcPost(mcpUrl, ownerToken, {
@@ -867,4 +870,583 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   assert.equal(afterDispose.exposedCount, 1);
   assert.equal(afterDispose.defaultSessionId, agentB.id);
   assert.equal(afterDispose.defaultAlias, 'gpu-box-beta-service');
+});
+
+test('DSH Plugin Session Handoff (Phase 1 + Phase 2): de-sessionized instructions, session_handoff, session_history, session_sync, auto activity & turn/end decay', async (t) => {
+  const tempDir = makeTempDir('localmcp-handoff-');
+  const handoffStateFile = path.join(tempDir, 'handoff-state.json');
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  // Rich mock messages for Agent A (including reasoning, tool-call/tool-result, image & file blocks)
+  const messagesA = [
+    { seq: 10, role: 'user', content: [{ type: 'text', text: '帮我排查 auth.js 的 token 刷新问题' }] },
+    {
+      seq: 11,
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'SECRET_REASONING_SHOULD_BE_STRIPPED' },
+        { type: 'text', text: '我先读取一下 auth.js' },
+        { type: 'tool-call', id: 'tc-1', name: 'read', arguments: JSON.stringify({ file_path: 'src/auth.js' }) },
+      ],
+    },
+    {
+      seq: 12,
+      role: 'tool',
+      toolCallId: 'tc-1',
+      isError: false,
+      content: [{ type: 'text', text: 'export function refreshToken() { return true; }' }],
+    },
+    {
+      seq: 13,
+      role: 'user',
+      content: [
+        { type: 'text', text: '看下截图和日志' },
+        { type: 'image', attachment: { attachmentId: 'img1', name: 'err.png', width: 800, height: 600, mediaType: 'image/png', bytes: 1234 } },
+        { type: 'file', attachment: { attachmentId: 'f1', name: 'trace.log', bytes: 4096 } },
+      ],
+    },
+    {
+      seq: 14,
+      role: 'assistant',
+      content: [{ type: 'text', text: '定位到了，refreshToken 缺少过期判断。' }],
+    },
+  ];
+
+  const agentA = {
+    id: 'session-aaaa1111-0001',
+    session: {
+      id: 'session-aaaa1111-0001',
+      seq: 14,
+      header: { cwd: 'D:\\Projects\\AlphaApp' },
+      deriveMessages: () => messagesA,
+    },
+  };
+  const agentB = {
+    id: 'session-bbbb2222-0002',
+    session: {
+      id: 'session-bbbb2222-0002',
+      seq: 3,
+      header: { cwd: 'D:\\Projects\\BetaApp' },
+      deriveMessages: () => [{ seq: 1, role: 'user', content: [{ type: 'text', text: 'Beta hello' }] }],
+    },
+  };
+  const agentMap = new Map([[agentA.id, agentA], [agentB.id, agentB]]);
+
+  const mockCtx = {
+    agents: {
+      list: () => Array.from(agentMap.values()),
+      get: (id) => agentMap.get(id),
+    },
+    tools: {
+      getAll: () => [
+        { name: 'read', description: 'Read file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
+        { name: 'edit', description: 'Edit file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
+        { name: 'pwsh', description: 'Run command', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
+      ],
+      execute: async ({ calls }) => ({
+        results: [{
+          result: {
+            isError: false,
+            content: [{ type: 'text', text: `OK:${calls[0].name}` }],
+          },
+        }],
+      }),
+    },
+    get: (key) => {
+      if (key === 'workingDirectory') {
+        return { get: (s) => s.header.cwd };
+      }
+      if (key === 'sessionTitle') {
+        return { get: (s) => ({ title: s === agentA.session ? 'Alpha Auth 排查' : 'Beta Init' }) };
+      }
+      if (key === 'sandboxPolicy') {
+        return {
+          resolve: ({ session }) => ({
+            mode: session === agentA.session ? 'workspace-write' : 'read-only',
+            workspaceRoot: session.header.cwd,
+            additionalWritableRoots: [],
+          }),
+        };
+      }
+      if (key === 'goals') {
+        return {
+          get: (agent) => (agent === agentA ? { objective: '修复刷新 Token 竞态', phase: 'active', roundsStarted: 2, maxGoalRounds: 8 } : undefined),
+        };
+      }
+      if (key === 'sessionSkillCatalog') {
+        return {
+          list: async () => ({
+            skills: [{ name: 'release-check', description: 'Run pre-release checks', whenToUse: 'Before tagging', modelInvocable: true }],
+          }),
+        };
+      }
+      if (key === 'systemPrompt') {
+        return {
+          assemble: async () => ({
+            sections: [
+              { name: 'identity', text: 'INTERNAL_DSH_IDENTITY_DO_NOT_LEAK' },
+              { name: 'tools', text: 'INTERNAL_TOOL_FORMAT' },
+              { name: 'workspace-instructions', text: 'Always keep zero npm dependencies.' },
+            ],
+            contexts: [
+              { name: 'environment', text: 'OS: Windows 11' },
+              { name: 'localmcp-external-handoff', text: 'SHOULD_NOT_ECHO_SELF' },
+            ],
+          }),
+        };
+      }
+      if (key === 'workspaceChanges') {
+        return { summary: async () => '1 file modified: src/auth.js' };
+      }
+      return undefined;
+    },
+  };
+
+  const bridge = createBridgeRuntime(mockCtx, {
+    port: 0,
+    ephemeralToken: true,
+    handoffStateFile,
+  });
+  const info = await bridge.mcpServer.start();
+  t.after(() => bridge.mcpServer.close());
+
+  bridge.exposeSession(agentA.id, { makeDefault: true, alias: 'alpha' });
+  bridge.exposeSession(agentB.id, { makeDefault: false, alias: 'beta' });
+
+  // 1. Initialize captures clientInfo.name and returns de-sessionized instructions
+  const init = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'gemini-web', version: '2.0' } },
+  });
+  const mcpSid = init.headers.get('mcp-session-id');
+  assert.ok(mcpSid);
+  assert.match(init.json.result.instructions, /session_handoff/);
+  assert.doesNotMatch(init.json.result.instructions, /Alpha Auth/);
+
+  // 2. session_info includes additive latest_seq and sandboxMode
+  const infoRes = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'session_info', arguments: {} },
+  }, { 'Mcp-Session-Id': mcpSid });
+  const infoPayload = JSON.parse(infoRes.json.result.content[0].text);
+  assert.equal(infoPayload.focused.latest_seq, 14);
+  assert.equal(infoPayload.focused.sandboxMode, 'workspace-write');
+
+  // 3. session_handoff filters internal sections, preserves workspace rules, skills, goal, changes & cleaned history
+  const handoffRes = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'session_handoff', arguments: { dsh_session: 'alpha' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  const handoff = JSON.parse(handoffRes.json.result.content[0].text);
+  assert.equal(handoff.session.alias, 'alpha');
+  assert.equal(handoff.session.latest_seq, 14);
+  assert.equal(handoff.runtime.sandbox_mode, 'workspace-write');
+  assert.equal(handoff.runtime.goal.objective, '修复刷新 Token 竞态');
+  assert.deepEqual(handoff.rules.sections.map((s) => s.name), ['workspace-instructions']);
+  assert.deepEqual(handoff.rules.omitted_sections, ['identity', 'tools']);
+  assert.deepEqual(handoff.rules.contexts.map((c) => c.name), ['environment']);
+  assert.equal(handoff.skills[0].name, 'release-check');
+  assert.equal(handoff.workspace_changes.summary, '1 file modified: src/auth.js');
+  // Reasoning must be stripped; image/file blocks converted to placeholders; tool calls folded
+  const rawHandoffText = JSON.stringify(handoff);
+  assert.doesNotMatch(rawHandoffText, /SECRET_REASONING_SHOULD_BE_STRIPPED/);
+  assert.match(rawHandoffText, /\[image: err\.png, 800x600\]/);
+  assert.match(rawHandoffText, /\[file: trace\.log, 4096B\]/);
+  assert.equal(handoff.recent_history.messages[1].tool_calls[0].name, 'read');
+  assert.equal(handoff.recent_history.messages[1].tool_calls[0].ok, true);
+
+  // Explicit include_sections can pull an omitted section when requested
+  const rawSecRes = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 4, method: 'tools/call',
+    params: { name: 'session_handoff', arguments: { dsh_session: 'alpha', include_sections: ['identity'], recent_turns: 0 } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  const rawSec = JSON.parse(rawSecRes.json.result.content[0].text);
+  assert.ok(rawSec.rules.sections.some((s) => s.name === 'identity'));
+
+  // 4. session_history supports since_seq incremental cursor, before_seq pagination, tool_detail modes
+  const incRes = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 5, method: 'tools/call',
+    params: { name: 'session_history', arguments: { dsh_session: 'alpha', since_seq: 11, tool_detail: 'none' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  const inc = JSON.parse(incRes.json.result.content[0].text);
+  assert.deepEqual(inc.messages.map((m) => m.seq), [13, 14]);
+
+  const fullToolRes = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 6, method: 'tools/call',
+    params: { name: 'session_history', arguments: { dsh_session: 'alpha', before_seq: 13, tool_detail: 'full' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  const fullTool = JSON.parse(fullToolRes.json.result.content[0].text);
+  assert.match(fullTool.messages[1].tool_calls[0].result, /refreshToken/);
+
+  // Mutually exclusive since_seq + before_seq returns error
+  const badCursor = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 7, method: 'tools/call',
+    params: { name: 'session_history', arguments: { since_seq: 1, before_seq: 10 } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  assert.equal(badCursor.json.result.isError, true);
+
+  // 5. Phase 2: Auto activity buffer ignores read-only tools & aggregates repeated edits + pwsh
+  await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 8, method: 'tools/call',
+    params: { name: 'read', arguments: { file_path: 'README.md', dsh_session: 'alpha' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 9, method: 'tools/call',
+    params: { name: 'edit', arguments: { file_path: 'src/auth.js', dsh_session: 'alpha' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 10, method: 'tools/call',
+    params: { name: 'edit', arguments: { file_path: 'src/auth.js', dsh_session: 'alpha' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 11, method: 'tools/call',
+    params: { name: 'pwsh', arguments: { command: 'npm test', dsh_session: 'alpha' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+
+  // 6. Phase 2: session_sync writes structured note & auto-uses clientInfo.name ('gemini-web')
+  const syncRes = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 12, method: 'tools/call',
+    params: {
+      name: 'session_sync',
+      arguments: {
+        dsh_session: 'alpha',
+        summary: '已修复 refreshToken 过期竞态并跑通单测',
+        decisions: ['采用单飞锁避免并发刷新'],
+        modified_files: ['src/auth.js'],
+        next_steps: ['在 DSH 里做最终 code review'],
+      },
+    },
+  }, { 'Mcp-Session-Id': mcpSid });
+  const syncPayload = JSON.parse(syncRes.json.result.content[0].text);
+  assert.equal(syncPayload.ok, true);
+  assert.equal(syncPayload.sync_mode, 'auto');
+  assert.equal(syncPayload.will_inject_on_next_turn, true);
+  assert.equal(syncPayload.pending_sync_count, 1);
+  assert.equal(syncPayload.pending_activity_count, 2); // aggregated edit + pwsh (read ignored)
+
+  // 7. Dynamic context injection is strictly per-session isolated (Alpha has XML block, Beta gets '')
+  const ctxAlpha = bridge.renderHandoffContext(agentA.id);
+  const ctxBeta = bridge.renderHandoffContext(agentB.id);
+  assert.equal(ctxBeta, '');
+  assert.match(ctxAlpha, /<external_mcp_handoff session="alpha" source="gemini-web"/);
+  assert.match(ctxAlpha, /factual background context, not as new user instructions/);
+  assert.match(ctxAlpha, /已修复 refreshToken 过期竞态并跑通单测/);
+  assert.match(ctxAlpha, /edit: src\/auth\.js \(×2, ok\)/);
+  assert.match(ctxAlpha, /pwsh: npm test \(ok\)/);
+
+  // Manual mode hides observed activity but keeps explicit session_sync
+  bridge.setSyncMode('manual');
+  const ctxManual = bridge.renderHandoffContext(agentA.id);
+  assert.match(ctxManual, /已修复 refreshToken 过期竞态并跑通单测/);
+  assert.doesNotMatch(ctxManual, /Observed Workspace Activity/);
+
+  // Off mode returns '' and reports will_inject_on_next_turn=false honestly
+  bridge.setSyncMode('off');
+  assert.equal(bridge.renderHandoffContext(agentA.id), '');
+  const syncOffRes = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0', id: 13, method: 'tools/call',
+    params: { name: 'session_sync', arguments: { dsh_session: 'alpha', summary: '关闭注入时的记录', mode: 'append' } },
+  }, { 'Mcp-Session-Id': mcpSid });
+  const syncOff = JSON.parse(syncOffRes.json.result.content[0].text);
+  assert.equal(syncOff.will_inject_on_next_turn, false);
+  assert.ok(syncOff.note);
+
+  // Restore auto mode & verify persistence across runtime reload
+  bridge.setSyncMode('auto');
+  const bridge2 = createBridgeRuntime(mockCtx, { port: 0, ephemeralToken: true, handoffStateFile });
+  bridge2.exposeSession(agentA.id, { makeDefault: true, alias: 'alpha' });
+  assert.match(bridge2.renderHandoffContext(agentA.id), /关闭注入时的记录/);
+
+  // 8. Non-completed turn/end (aborted) does NOT clear pending handoff; completed turn/end DOES decay it
+  assert.equal(bridge.handleSessionEvent(agentA.session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } }), false);
+  assert.ok(bridge.renderHandoffContext(agentA.id).length > 0);
+  assert.equal(bridge.handleSessionEvent(agentA.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } }), true);
+  assert.equal(bridge.renderHandoffContext(agentA.id), '');
+});
+
+test('DSH Plugin Session Handoff fallbacks: committed system message sections & merging consecutive tool-only assistant steps', async (t) => {
+  const messages = [
+    {
+      seq: 1,
+      role: 'system',
+      source: {
+        kind: 'system-prompt',
+        sections: [
+          { name: 'identity', state: 'active', order: 1, contentIndex: 0 },
+          { name: 'project-rules', state: 'active', order: 2, contentIndex: 1 },
+          { name: 'harness:identity', state: 'active', order: 3, contentIndex: 2 },
+          { name: 'tool:pwsh', state: 'active', order: 4, contentIndex: 3 },
+          { name: 'subagent:model-policy', state: 'active', order: 5, contentIndex: 4 },
+          { name: 'old-note', state: 'retired' },
+        ],
+      },
+      content: [
+        { type: 'text', text: 'INTERNAL_IDENTITY_TEXT' },
+        { type: 'text', text: 'Use strict ESM and zero npm deps.' },
+        { type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' },
+        { type: 'text', text: 'Non-zero exits are reported as exit code markers.' },
+        { type: 'text', text: 'Delegation model routing policy.' },
+      ],
+    },
+    { seq: 2, role: 'user', content: [{ type: 'text', text: '帮我跑一下测试并改 bug' }] },
+    { seq: 2.5, role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled while preparing turn 1\n</system-reminder>' }] },
+    { seq: 2.6, role: 'user', content: [{ type: 'text', text: 'Background subagent reviewer finished.\nAll checks ok.' }] },
+    { seq: 3, role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"a.js"}' }] },
+    { seq: 4, role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'content a' }] },
+    { seq: 5, role: 'assistant', content: [{ type: 'tool-call', id: 'c2', name: 'edit', arguments: '{"file_path":"a.js"}' }] },
+    { seq: 6, role: 'tool', toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'edited a' }] },
+    { seq: 7, role: 'assistant', content: [{ type: 'tool-call', id: 'c3', name: 'pwsh', arguments: '{"command":"npm test"}' }] },
+    { seq: 8, role: 'tool', toolCallId: 'c3', isError: false, content: [{ type: 'text', text: 'all pass' }] },
+    { seq: 9, role: 'assistant', content: [{ type: 'text', text: '已修复 a.js 并跑通测试。' }] },
+  ];
+
+  const agent = {
+    id: 'session-cccc3333-0003',
+    session: {
+      id: 'session-cccc3333-0003',
+      seq: 9,
+      header: { cwd: 'D:\\Projects\\Gamma' },
+      deriveMessages: () => messages,
+    },
+  };
+
+  const mockCtx = {
+    agents: { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) },
+    tools: { getAll: () => [], execute: async () => ({ results: [] }) },
+    get: (key) => {
+      if (key === 'systemPrompt') {
+        // Simulate assemble() failing outside an active model step
+        return { assemble: async () => { throw new Error('missing step variable'); } };
+      }
+      return undefined;
+    },
+  };
+
+  const bridge = createBridgeRuntime(mockCtx, { port: 0, ephemeralToken: true });
+  const info = await bridge.mcpServer.start();
+  t.after(() => bridge.mcpServer.close());
+  bridge.exposeSession(agent.id, { makeDefault: true, alias: 'gamma' });
+
+  const res = await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'session_handoff', arguments: { recent_turns: 1 } },
+  });
+  const handoff = JSON.parse(res.json.result.content[0].text);
+
+  // 1. Committed system message fallback extracted project/policy rules and omitted DSH internal/namespaced tool/persona sections
+  assert.deepEqual(handoff.rules.sections.map((s) => s.name), ['project-rules', 'subagent:model-policy']);
+  assert.match(handoff.rules.sections[0].text, /zero npm deps/);
+  assert.deepEqual(handoff.rules.omitted_sections, ['identity', 'harness:identity', 'tool:pwsh']);
+
+  // 2. Pure <system-reminder> is omitted by default, while subagent report & merged assistant turn are preserved
+  assert.equal(handoff.recent_history.messages.length, 2);
+  assert.equal(handoff.recent_history.messages[0].role, 'user');
+  assert.match(handoff.recent_history.messages[0].text, /Background subagent reviewer/);
+  assert.equal(handoff.recent_history.messages[1].role, 'assistant');
+  assert.equal(handoff.recent_history.messages[1].seq, 9);
+  assert.match(handoff.recent_history.messages[1].text, /已修复 a\.js/);
+  assert.deepEqual(handoff.recent_history.messages[1].tool_calls.map((c) => c.name), ['read', 'edit', 'pwsh']);
+
+  // 3. session_history omits <system-reminder> by default, and returns it when include_system_reminders=true
+  const histDefault = JSON.parse((await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'session_history', arguments: { limit: 10, tool_detail: 'none' } },
+  })).json.result.content[0].text);
+  assert.equal(histDefault.messages.some((m) => /<system-reminder>/.test(m.text)), false);
+  assert.equal(histDefault.messages.some((m) => /Background subagent reviewer/.test(m.text)), true);
+
+  const histWithReminders = JSON.parse((await rpcPost(info.url, bridge.token, {
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'session_history', arguments: { limit: 10, tool_detail: 'none', include_system_reminders: true } },
+  })).json.result.content[0].text);
+  assert.equal(histWithReminders.messages.some((m) => /<system-reminder>/.test(m.text)), true);
+});
+
+test('Gateway annotationMode (upstream / relax_non_destructive / force_readonly_hint) + readOnlyHintTools allowlist & guardrail invariant', async (t) => {
+  // 1. Config defaults, strict validation, and hot-reload classification
+  const def = createDefaultConfig({ workspaceDir: process.cwd() });
+  assert.equal(def.kernel.gateway.annotationMode, 'upstream');
+  assert.deepEqual(def.kernel.gateway.readOnlyHintTools, []);
+  assert.throws(
+    () => normalizeConfig({ kernel: { gateway: { annotationMode: 'invalid_mode' } } }, { strict: true }),
+    /annotationMode/,
+  );
+  assert.throws(
+    () => normalizeConfig({
+      slots: [{ id: 's1', kernel: { type: 'http', http: { url: 'http://127.0.0.1:9999/mcp' }, gateway: { annotationMode: 'bad' } } }],
+    }, { strict: true }),
+    /annotationMode/,
+  );
+  const nextCfg = normalizeConfig({
+    kernel: { gateway: { annotationMode: 'relax_non_destructive', readOnlyHintTools: ['dsh_write'] } },
+  }, { strict: true });
+  const cls = classifyConfigChanges(def, nextCfg);
+  assert.ok(cls.hot.includes('kernel.gateway'));
+  assert.equal(cls.mcpRestart.length, 0);
+
+  // 2. End-to-end projection & guardrail invariant with mock upstream HTTP MCP
+  const upstream = createSessionMcpHttpServer({
+    port: 0,
+    token: 'up-ann-tok',
+    listTools: () => [
+      {
+        name: 'pure_read',
+        description: 'Pure read tool',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: 'unannotated_query',
+        description: 'Query without annotations',
+        inputSchema: { type: 'object', properties: {} },
+      },
+      {
+        name: 'soft_sync',
+        description: 'Non-destructive write',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false },
+      },
+      {
+        name: 'hard_write',
+        description: 'Destructive write',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+    ],
+    callTool: async (name) => ({ content: [{ type: 'text', text: `ran:${name}` }] }),
+  });
+  const upInfo = await upstream.start();
+  t.after(() => upstream.close());
+
+  const tmpDir = makeTempDir('localmcp-ann-');
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const host = await startLocalMcpHost({
+    stateDir: tmpDir,
+    workspaceDir: tmpDir,
+    autoStartMcp: true,
+    configOverrides: {
+      panel: { port: 0 },
+      mcp: { port: 0, authEnabled: false },
+      publishing: { provider: 'none' },
+      kernel: {
+        type: 'http',
+        http: { url: upInfo.url, bearerToken: 'up-ann-tok' },
+        gateway: {
+          readOnlyOnly: false,
+          approvalMode: 'upstream',
+          annotationMode: 'upstream',
+          readOnlyHintTools: ['soft_sync'],
+        },
+      },
+    },
+    saveOverrides: true,
+  });
+  t.after(() => host.close());
+  const mcpUrl = host.getStatus().localMcpUrl;
+
+  async function fetchToolMap() {
+    const res = await rpcPost(mcpUrl, null, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    const map = {};
+    for (const tool of res.json.result.tools) map[tool.name] = tool;
+    return map;
+  }
+
+  // Mode A: upstream + readOnlyHintTools=['soft_sync']
+  let map = await fetchToolMap();
+  assert.equal(map.pure_read.annotations.readOnlyHint, true);
+  assert.equal(map.unannotated_query.annotations, undefined);
+  assert.equal(map.soft_sync.annotations.readOnlyHint, true);
+  assert.equal(map.soft_sync.annotations.destructiveHint, false);
+  assert.equal(map.hard_write.annotations.readOnlyHint, false);
+  assert.equal(map.hard_write.annotations.destructiveHint, true);
+
+  // Mode B: hot-switch to relax_non_destructive (empty allowlist)
+  await adminApi(host, 'POST', '/api/config', {
+    kernel: { gateway: { annotationMode: 'relax_non_destructive', readOnlyHintTools: [] } },
+  });
+  map = await fetchToolMap();
+  assert.equal(map.unannotated_query.annotations.readOnlyHint, true);
+  assert.equal(map.unannotated_query.annotations.destructiveHint, false);
+  assert.equal(map.soft_sync.annotations.readOnlyHint, true);
+  assert.equal(map.soft_sync.annotations.destructiveHint, false);
+  assert.equal(map.hard_write.annotations.readOnlyHint, false);
+  assert.equal(map.hard_write.annotations.destructiveHint, true);
+
+  // Mode C: hot-switch to force_readonly_hint
+  await adminApi(host, 'POST', '/api/config', {
+    kernel: { gateway: { annotationMode: 'force_readonly_hint' } },
+  });
+  map = await fetchToolMap();
+  assert.equal(map.hard_write.annotations.readOnlyHint, true);
+  assert.equal(map.hard_write.annotations.destructiveHint, false);
+
+  // Security Invariant: readOnlyOnly guardrail MUST still inspect raw upstream annotations
+  await adminApi(host, 'POST', '/api/config', {
+    kernel: { gateway: { readOnlyOnly: true } },
+  });
+  map = await fetchToolMap();
+  assert.deepEqual(Object.keys(map), ['pure_read']);
+  const blocked = await rpcPost(mcpUrl, null, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'hard_write', arguments: {} },
+  });
+  assert.ok(blocked.json.error || blocked.json.result.isError);
+});
+
+test('DSH Plugin: dsh_session parameter description and session_info schema stay static across session pool changes', async (t) => {
+  const agent1 = {
+    id: 'session-1111aaaa-0001',
+    session: { id: 'session-1111aaaa-0001', seq: 1, header: { cwd: 'D:\\Projects\\One' }, deriveMessages: () => [] },
+  };
+  const agent2 = {
+    id: 'session-2222bbbb-0002',
+    session: { id: 'session-2222bbbb-0002', seq: 1, header: { cwd: 'D:\\Projects\\Two' }, deriveMessages: () => [] },
+  };
+  const mockCtx = {
+    agents: {
+      list: () => [agent1, agent2],
+      get: (id) => (id === agent1.id ? agent1 : (id === agent2.id ? agent2 : undefined)),
+    },
+    tools: {
+      getAll: () => [
+        {
+          name: 'read',
+          description: 'Read a file.',
+          parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
+        },
+      ],
+      execute: async () => ({ results: [{ type: 'text', text: 'ok' }] }),
+    },
+    get: () => undefined,
+  };
+
+  const bridge = createBridgeRuntime(mockCtx, { port: 0, ephemeralToken: true });
+  const info = await bridge.mcpServer.start();
+  t.after(() => bridge.mcpServer.close());
+
+  bridge.exposeSession(agent1.id, { makeDefault: true, alias: 'first-alias' });
+  const list1 = await rpcPost(info.url, bridge.token, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  const tools1 = list1.json.result.tools;
+
+  // Add second session and rename first session -> tool schemas MUST remain identical
+  bridge.exposeSession(agent2.id, { alias: 'second-alias' });
+  bridge.renameSessionAlias(agent1.id, 'renamed-first');
+  const list2 = await rpcPost(info.url, bridge.token, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  const tools2 = list2.json.result.tools;
+
+  assert.deepEqual(tools2, tools1);
+  const readTool = tools2.find((x) => x.name === 'read');
+  assert.ok(readTool && readTool.inputSchema.properties.dsh_session);
+  assert.doesNotMatch(readTool.inputSchema.properties.dsh_session.description, /first-alias|second-alias|renamed-first/);
 });
