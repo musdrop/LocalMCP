@@ -17,8 +17,8 @@ DeepSeek Harness (DSH) 插件包：通过**单一**本机回环 **Streamable HTT
    - 点击 **「测试连接并拉取工具」** 确认无误后点击 **「保存并重启 MCP」**。
 3. 在 **LocalMCP → 安全与防护** 中保持 **「委派上游内核审批」**（避免与 DSH 原生审批弹窗重复）。
 4. 外部 AI 仅需连接这**一个** MCP：
-   - 调用 `session_workspace_info` 可查看全部已共享 DSH 会话的别名、真实工作区目录与 SSH 远程主机；
-   - 多会话并行时，在任意工具参数中附带 `dsh_session="<别名>"` 即可精准定向，省略则发往默认会话。
+   - 调用 `session_info` 可查看全部已共享 DSH 会话的别名、短 ID（`#shortId`）、完整 `sessionId`、工作区目录与最近活跃时间；
+   - 多会话并行时，在任意工具参数中附带 `dsh_session="<别名或短ID>"` 即可精准定向，省略则发往默认会话；面板中点击会话别名即可行内改名。
 
 ## 配置项（`cordis.patch.yml`）
 

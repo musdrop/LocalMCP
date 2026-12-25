@@ -1,14 +1,14 @@
-// DeepSeek Harness Host plugin: LocalMCP Session Bridge (v0.2 — Plan B).
+// DeepSeek Harness Host plugin: LocalMCP Session Bridge (v0.2.1 — Plan B).
 // Single loopback Streamable HTTP MCP endpoint (/mcp) hosting an explicit multi-session
 // shared pool:
 //   - No fragile "auto-follow" mode; users explicitly add/remove any live DSH sessions.
-//   - Real workspace directory, SSH remote host, and session title via official DSH services.
-//   - Built-in read-only `session_workspace_info` tool listing all exposed sessions.
+//   - Real session metadata (short sessionId, cwd, optional execution host, title, lastActiveAt)
+//     read purely from DSH core services with zero dependency on optional plugins.
+//   - Built-in read-only `session_info` tool listing all exposed sessions.
 //   - Transparent optional `dsh_session` routing parameter injected on every proxied tool
 //     (and stripped before executing the underlying DSH tool) so Web AI can work across
 //     multiple DSH sessions concurrently over ONE MCP connection without switching connectors.
-//   - Minimal workspace context header prepended on first call or session/directory change.
-//   - Lightweight auto-discovery of a locally running LocalMCP gateway for quick public URL access.
+//   - Minimal session context header prepended on first call or session/directory change.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -21,7 +21,7 @@ import { BRIDGE_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from './
 export const name = PACKAGE_NAME;
 export const inject = ['agents', 'tools'];
 
-const ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const ALIAS_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u;
 
 const READONLY_DSH_TOOLS = new Set([
   'read',
@@ -45,7 +45,7 @@ const READONLY_DSH_TOOLS = new Set([
   'web_fetch',
   'cordis_inspect',
   'rw_machines',
-  'session_workspace_info',
+  'session_info',
 ]);
 
 const DESTRUCTIVE_DSH_TOOLS = new Set([
@@ -121,6 +121,14 @@ function basenameAny(p) {
   return parts.length ? parts[parts.length - 1] : s;
 }
 
+function formatShortSessionId(sessionId) {
+  const raw = String(sessionId || '').trim();
+  if (!raw) return '';
+  const stripped = raw.replace(/^session[-_]/i, '');
+  const core = stripped || raw;
+  return core.slice(0, 8).toLowerCase();
+}
+
 function slugifyAlias(raw, fallback) {
   const cleaned = String(raw || '')
     .trim()
@@ -178,19 +186,19 @@ function projectDshToolToMcp(toolDef, { sessionHint, ownerAliases, totalExposed 
   };
 }
 
-function buildWorkspaceInfoTool(exposedList, defaultAlias) {
-  const aliasList = exposedList.map((s) => s.alias).join(', ');
+function buildSessionInfoTool(exposedList, defaultAlias) {
+  const aliasList = exposedList.map((s) => `${s.alias} (#${s.shortId})`).join(', ');
   return {
-    name: 'session_workspace_info',
+    name: 'session_info',
     description: exposedList.length > 1
-      ? `Inspect live DeepSeek Harness (DSH) workspace directories, execution hosts (local or SSH remote), titles, and all ${exposedList.length} exposed sessions (${aliasList}; default: ${defaultAlias}). Pass dsh_session="<alias>" to any tool to work across sessions concurrently over this single MCP connection.`
-      : 'Inspect the live DeepSeek Harness (DSH) workspace directory, execution host (local or SSH remote), title, and exposed session status. Call this when confirming the exact working directory.',
+      ? `List all ${exposedList.length} connected DeepSeek Harness (DSH) sessions (${aliasList}; default: ${defaultAlias}) with their sessionId, shortId, title, working directory, and last active time. Pass dsh_session="<alias or sessionId>" to any tool to target a specific session concurrently over this single MCP connection.`
+      : 'Inspect the currently connected DeepSeek Harness (DSH) session (sessionId, shortId, alias, title, working directory, last active time, and exposed tool count).',
     inputSchema: {
       type: 'object',
       properties: {
         dsh_session: {
           type: 'string',
-          description: 'Optional DSH session alias or ID to focus on. Omit to inspect the default session alongside all exposed sessions.',
+          description: 'Optional DSH session alias, shortId, or full sessionId to focus on. Omit to inspect the default session alongside all exposed sessions.',
         },
       },
       additionalProperties: false,
@@ -248,7 +256,6 @@ export function createBridgeRuntime(ctx, config = {}) {
     : 19876;
   const requireAuth = config.requireAuth !== false;
   const excludedSet = new Set(Array.isArray(config.excludedTools) ? config.excludedTools : ['plugin_manager']);
-  const disableLocalMcpDiscovery = config.disableLocalMcpDiscovery === true;
   const stateFileRec = config.ephemeralToken
     ? { file: null, token: String(config.token || crypto.randomBytes(24).toString('hex')) }
     : loadOrCreateBridgeState(config.stateFile, port);
@@ -256,25 +263,13 @@ export function createBridgeRuntime(ctx, config = {}) {
   let token = config.token ? String(config.token) : stateFileRec.token;
   // Ordered map of explicitly exposed DSH sessions: sessionId -> { sessionId, alias, addedAt }
   const exposedMap = new Map();
+  // Live per-session latest activity timestamps fed by DSH core session events
+  const activityAtMap = new Map();
   let defaultSessionId = null;
   let catalogEpoch = 1;
   let serverError = null;
   const recentCalls = [];
   const MAX_RECENT_CALLS = 40;
-
-  // Cached LocalMCP gateway discovery (refreshed asynchronously, never stalls UI)
-  let localMcpCache = {
-    detected: false,
-    alive: false,
-    panelUrl: '',
-    mcpRunning: false,
-    publicMcpUrl: '',
-    localMcpUrl: '',
-    linkedToBridge: false,
-    slotCount: 0,
-    checkedAt: 0,
-  };
-  let localMcpProbeInFlight = false;
 
   function bumpEpoch() {
     catalogEpoch += 1;
@@ -324,10 +319,12 @@ export function createBridgeRuntime(ctx, config = {}) {
 
   function describeAgent(agent) {
     const id = String(agent.id);
+    const shortId = formatShortSessionId(id);
     let cwd = '';
     let localCwd = '';
     let remoteHost = null;
     let title = '';
+    let lastActiveAt = null;
 
     try {
       const wdSvc = getService('workingDirectory');
@@ -372,15 +369,45 @@ export function createBridgeRuntime(ctx, config = {}) {
       } catch (_) { /* ignore */ }
     }
 
+    // Last active time from DSH core sessionQuery.getListMetadata -> live event cache -> session header
+    try {
+      const querySvc = getService('sessionQuery');
+      if (querySvc && typeof querySvc.getListMetadata === 'function' && agent.session) {
+        const meta = querySvc.getListMetadata(agent.session);
+        if (meta && typeof meta.lastPromptAt === 'number' && Number.isFinite(meta.lastPromptAt) && meta.lastPromptAt > 0) {
+          lastActiveAt = meta.lastPromptAt;
+        }
+      }
+    } catch (_) { /* optional */ }
+
+    const trackedActivity = activityAtMap.get(id);
+    if (typeof trackedActivity === 'number' && Number.isFinite(trackedActivity) && trackedActivity > (lastActiveAt || 0)) {
+      lastActiveAt = trackedActivity;
+    }
+
+    if (!lastActiveAt) {
+      try {
+        const header = agent.session && agent.session.header;
+        const cand = header && (header.updatedAt ?? header.createdAt ?? header.timestamp ?? header.time);
+        if (typeof cand === 'number' && Number.isFinite(cand) && cand > 0) {
+          lastActiveAt = cand;
+        } else if (typeof cand === 'string' && cand) {
+          const parsed = Date.parse(cand);
+          if (Number.isFinite(parsed) && parsed > 0) lastActiveAt = parsed;
+        }
+      } catch (_) { /* ignore */ }
+    }
+
     const dirName = basenameAny(cwd);
     return {
       sessionId: id,
+      shortId,
       cwd,
       localCwd,
       dirName,
       remoteHost,
-      location: remoteHost ? 'remote' : 'local',
       title,
+      lastActiveAt,
       isRoot: isRootAgent(agent),
     };
   }
@@ -388,7 +415,7 @@ export function createBridgeRuntime(ctx, config = {}) {
   function countToolsForAgent(agent) {
     try {
       const defs = ctx.tools.getAll(agent) || [];
-      return defs.filter((d) => d && typeof d.name === 'string' && !excludedSet.has(d.name) && d.name !== 'session_workspace_info').length;
+      return defs.filter((d) => d && typeof d.name === 'string' && !excludedSet.has(d.name) && d.name !== 'session_info').length;
     } catch (_) {
       return 0;
     }
@@ -400,7 +427,10 @@ export function createBridgeRuntime(ctx, config = {}) {
       if (sid !== excludeSessionId) taken.add(entry.alias.toLowerCase());
     }
     const shortFallback = `s-${info.sessionId.slice(0, 6).toLowerCase().replace(/[^a-z0-9]/g, '') || 'dsh'}`;
-    let base = preferredAlias ? slugifyAlias(preferredAlias, '') : '';
+    const rawPref = String(preferredAlias || '').trim();
+    let base = rawPref && ALIAS_RE.test(rawPref)
+      ? rawPref
+      : (rawPref ? slugifyAlias(rawPref, '') : '');
     if (!base) {
       const dirSlug = slugifyAlias(info.dirName, '');
       if (info.remoteHost) {
@@ -410,10 +440,10 @@ export function createBridgeRuntime(ctx, config = {}) {
         base = dirSlug || shortFallback;
       }
     }
-    if (!taken.has(base)) return base;
+    if (!taken.has(base.toLowerCase())) return base;
     for (let i = 2; i <= 99; i += 1) {
       const cand = `${base.slice(0, 26)}-${i}`;
-      if (!taken.has(cand)) return cand;
+      if (!taken.has(cand.toLowerCase())) return cand;
     }
     return `${shortFallback}-${Date.now().toString(36).slice(-4)}`;
   }
@@ -471,11 +501,25 @@ export function createBridgeRuntime(ctx, config = {}) {
     const byAlias = list.find((s) => s.alias.toLowerCase() === lower);
     if (byAlias) return { record: byAlias, list, error: null };
 
-    // 2. Exact sessionId match
+    // 2. Exact shortId match (accepts "#34b04c7d" or "34b04c7d")
+    const cleanShort = lower.replace(/^#/, '');
+    if (cleanShort.length >= 4) {
+      const byShort = list.filter((s) => s.shortId === cleanShort || s.shortId.startsWith(cleanShort));
+      if (byShort.length === 1) return { record: byShort[0], list, error: null };
+      if (byShort.length > 1) {
+        return {
+          record: null,
+          list,
+          error: `Ambiguous dsh_session shortId "${raw}". Matches: ${byShort.map((s) => `${s.alias} (#${s.shortId}, ${s.sessionId})`).join(', ')}`,
+        };
+      }
+    }
+
+    // 3. Exact sessionId match
     const byId = list.find((s) => s.sessionId === raw || s.sessionId.toLowerCase() === lower);
     if (byId) return { record: byId, list, error: null };
 
-    // 3. Unique sessionId prefix match (>= 4 chars)
+    // 4. Unique sessionId prefix match (>= 4 chars)
     if (lower.length >= 4) {
       const prefixMatches = list.filter((s) => s.sessionId.toLowerCase().startsWith(lower));
       if (prefixMatches.length === 1) return { record: prefixMatches[0], list, error: null };
@@ -488,7 +532,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
     }
 
-    // 4. Exact directory / dirName match (only if unique)
+    // 5. Exact directory / dirName match (only if unique)
     const dirMatches = list.filter((s) =>
       (s.cwd && s.cwd.toLowerCase() === lower)
       || (s.dirName && s.dirName.toLowerCase() === lower)
@@ -496,7 +540,7 @@ export function createBridgeRuntime(ctx, config = {}) {
     if (dirMatches.length === 1) return { record: dirMatches[0], list, error: null };
 
     const summary = list
-      .map((s) => `- ${s.alias}${s.isDefault ? ' (default)' : ''}: ${s.cwd || '(no cwd)'}${s.remoteHost ? ` [remote:${s.remoteHost}]` : ''} [id: ${s.sessionId}]`)
+      .map((s) => `- ${s.alias} (#${s.shortId})${s.isDefault ? ' (default)' : ''}: ${s.cwd || '(no cwd)'}${s.remoteHost ? ` [remote:${s.remoteHost}]` : ''} [id: ${s.sessionId}]`)
       .join('\n');
     return {
       record: null,
@@ -512,8 +556,8 @@ export function createBridgeRuntime(ctx, config = {}) {
     const defaultRec = exposed.find((s) => s.isDefault) || exposed[0];
     const aliasList = exposed.map((s) => s.alias);
     const sessionHint = exposed.length > 1
-      ? `Optional target DSH session alias or ID (${aliasList.join(', ')}). Omit to use default (${defaultRec.alias}).`
-      : `Optional target DSH session alias or ID (currently "${defaultRec.alias}"). Omit to use the default exposed session.`;
+      ? `Optional target DSH session alias, shortId, or sessionId (${aliasList.join(', ')}). Omit to use default (${defaultRec.alias}).`
+      : `Optional target DSH session alias, shortId, or sessionId (currently "${defaultRec.alias}"). Omit to use the default exposed session.`;
 
     const mergedDefs = new Map(); // toolName -> { def, owners: string[] }
     for (const rec of exposed) {
@@ -525,7 +569,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
       for (const def of defs) {
         if (!def || typeof def.name !== 'string') continue;
-        if (excludedSet.has(def.name) || def.name === 'session_workspace_info') continue;
+        if (excludedSet.has(def.name) || def.name === 'session_info') continue;
         const existing = mergedDefs.get(def.name);
         if (existing) {
           existing.owners.push(rec.alias);
@@ -535,7 +579,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
     }
 
-    const projected = [buildWorkspaceInfoTool(exposed, defaultRec.alias)];
+    const projected = [buildSessionInfoTool(exposed, defaultRec.alias)];
     for (const { def, owners } of mergedDefs.values()) {
       projected.push(projectDshToolToMcp(def, {
         sessionHint,
@@ -546,109 +590,14 @@ export function createBridgeRuntime(ctx, config = {}) {
     return projected;
   }
 
-  function buildWorkspaceNoticeLine(rec, exposedList) {
+  function buildSessionNoticeLine(rec, exposedList) {
     const loc = rec.remoteHost ? ` (remote:${rec.remoteHost})` : '';
     const cwdPart = rec.cwd || '(unknown cwd)';
     if (exposedList.length > 1) {
-      const aliases = exposedList.map((s) => s.alias).join(', ');
-      return `[DSH Session: ${rec.alias} | cwd: ${cwdPart}${loc} | ${exposedList.length} exposed: ${aliases}; pass dsh_session to target another]`;
+      const aliases = exposedList.map((s) => `${s.alias} (#${s.shortId})`).join(', ');
+      return `[DSH Session: ${rec.alias} (#${rec.shortId}) | cwd: ${cwdPart}${loc} | ${exposedList.length} exposed: ${aliases}; pass dsh_session to target another]`;
     }
-    return `[DSH Workspace: ${rec.alias} | cwd: ${cwdPart}${loc}]`;
-  }
-
-  function refreshLocalMcpCacheAsync() {
-    if (disableLocalMcpDiscovery || localMcpProbeInFlight) return;
-    if (Date.now() - localMcpCache.checkedAt < 4000) return;
-    localMcpProbeInFlight = true;
-
-    const stateDir = process.env.LOCALMCP_HOME
-      ? path.resolve(process.env.LOCALMCP_HOME)
-      : path.join(os.homedir(), '.localmcp');
-    const rtFile = path.join(stateDir, 'runtime.json');
-
-    Promise.resolve()
-      .then(async () => {
-        let rt = null;
-        try {
-          if (fs.existsSync(rtFile)) {
-            const parsed = JSON.parse(fs.readFileSync(rtFile, 'utf8'));
-            if (parsed && typeof parsed === 'object' && Number.isInteger(parsed.port) && parsed.adminToken) {
-              rt = parsed;
-            }
-          }
-        } catch (_) { rt = null; }
-
-        if (!rt) {
-          localMcpCache = {
-            detected: false,
-            alive: false,
-            panelUrl: '',
-            mcpRunning: false,
-            publicMcpUrl: '',
-            localMcpUrl: '',
-            linkedToBridge: false,
-            slotCount: 0,
-            checkedAt: Date.now(),
-          };
-          return;
-        }
-
-        const panelUrl = rt.adminBaseUrl || `http://127.0.0.1:${rt.port}`;
-        const activeBridgePort = mcpServer.port || port;
-        let next = {
-          detected: true,
-          alive: false,
-          panelUrl,
-          mcpRunning: Boolean(rt.mcpRunning),
-          publicMcpUrl: rt.publicMcpUrl || '',
-          localMcpUrl: rt.mcpBaseUrl ? `${rt.mcpBaseUrl.replace(/\/+$/, '')}/mcp` : '',
-          linkedToBridge: false,
-          slotCount: Number(rt.slotCount) || 0,
-          checkedAt: Date.now(),
-        };
-
-        try {
-          const res = await fetch(`${panelUrl}/api/status`, {
-            headers: { 'x-localmcp-admin': rt.adminToken },
-            signal: AbortSignal.timeout(700),
-          });
-          if (res.ok) {
-            const payload = await res.json().catch(() => null);
-            const data = payload && payload.ok ? payload.data : null;
-            if (data) {
-              const bridgeRe = new RegExp(`127\\.0\\.0\\.1:${activeBridgePort}(?:/|$)`, 'i');
-              const mainUrl = data.config && data.config.kernel && data.config.kernel.type === 'http'
-                ? String((data.config.kernel.http && data.config.kernel.http.url) || '')
-                : '';
-              const slotLinked = Array.isArray(data.slots) && data.slots.some(
-                (s) => s.enabled !== false && s.kernelType === 'http' && bridgeRe.test(String(s.endpoint || '')),
-              );
-              const pubUrl = (data.tunnel && data.tunnel.publicMcpUrl)
-                || (data.config && data.config.publishing && data.config.publishing.publicBaseUrl
-                  ? `${data.config.publishing.publicBaseUrl.replace(/\/+$/, '')}/mcp`
-                  : '');
-              next = {
-                detected: true,
-                alive: true,
-                panelUrl: data.panelBaseUrl || panelUrl,
-                mcpRunning: Boolean(data.mcp && data.mcp.running),
-                publicMcpUrl: pubUrl,
-                localMcpUrl: (data.mcp && data.mcp.endpointUrl) || next.localMcpUrl,
-                linkedToBridge: bridgeRe.test(mainUrl) || slotLinked,
-                slotCount: Array.isArray(data.slots) ? data.slots.length : 0,
-                checkedAt: Date.now(),
-              };
-            }
-          }
-        } catch (_) {
-          // LocalMCP runtime.json exists but panel is offline/stale
-          next.alive = false;
-        }
-        localMcpCache = next;
-      })
-      .finally(() => {
-        localMcpProbeInFlight = false;
-      });
+    return `[DSH Session: ${rec.alias} (#${rec.shortId}) | cwd: ${cwdPart}${loc}]`;
   }
 
   const mcpServer = createSessionMcpHttpServer({
@@ -666,9 +615,9 @@ export function createBridgeRuntime(ctx, config = {}) {
       if (exposed.length === 1) {
         const loc = defaultRec.remoteHost ? ` (SSH remote: ${defaultRec.remoteHost})` : '';
         return [
-          `Connected to live DeepSeek Harness session "${defaultRec.alias}" (${defaultRec.sessionId})`,
+          `Connected to live DeepSeek Harness session "${defaultRec.alias}" (#${defaultRec.shortId}, id: ${defaultRec.sessionId})`,
           `Workspace directory: ${defaultRec.cwd || '(unknown)'}${loc}${defaultRec.title ? ` · Title: ${defaultRec.title}` : ''}.`,
-          'Call session_workspace_info anytime to confirm the live working directory. All tool calls execute inside this DSH session and obey DSH sandbox/approval rules.',
+          'Call session_info anytime to inspect connected session details. All tool calls execute inside this DSH session and obey DSH sandbox/approval rules.',
         ].join('\n');
       }
       const lines = [
@@ -677,9 +626,9 @@ export function createBridgeRuntime(ctx, config = {}) {
         ...exposed.map((s) => {
           const loc = s.remoteHost ? ` [remote:${s.remoteHost}]` : '';
           const tag = s.isDefault ? ' (default)' : '';
-          return `- ${s.alias}${tag}: ${s.cwd || '(unknown)'}${loc}${s.title ? ` — ${s.title}` : ''}`;
+          return `- ${s.alias} (#${s.shortId})${tag}: ${s.cwd || '(unknown)'}${loc}${s.title ? ` — ${s.title}` : ''}`;
         }),
-        'Pass optional dsh_session="<alias>" to any tool call to target a specific session concurrently without switching MCP connectors. Omit dsh_session to use the default session. Call session_workspace_info for fresh session details.',
+        'Pass optional dsh_session="<alias or sessionId>" to any tool call to target a specific session concurrently without switching MCP connectors. Omit dsh_session to use the default session. Call session_info for fresh session details.',
       ];
       return lines.join('\n');
     },
@@ -694,8 +643,9 @@ export function createBridgeRuntime(ctx, config = {}) {
         exposedSessions: exposed.map((s) => ({
           alias: s.alias,
           sessionId: s.sessionId,
+          shortId: s.shortId,
           dirName: s.dirName,
-          location: s.location,
+          ...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
           isDefault: s.isDefault,
         })),
         toolCount: getProjectedTools().length,
@@ -706,8 +656,8 @@ export function createBridgeRuntime(ctx, config = {}) {
       const argsObj = (toolArgs && typeof toolArgs === 'object' && !Array.isArray(toolArgs)) ? toolArgs : {};
       const rawTarget = typeof argsObj.dsh_session === 'string' ? argsObj.dsh_session.trim() : '';
 
-      // 1. Built-in read-only `session_workspace_info`
-      if (toolName === 'session_workspace_info') {
+      // 1. Built-in read-only `session_info`
+      if (toolName === 'session_info') {
         const startedAt = Date.now();
         const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
         const { record, list, error } = resolveExposedTarget(rawTarget);
@@ -721,31 +671,24 @@ export function createBridgeRuntime(ctx, config = {}) {
           return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
         }
         const defaultRec = list.find((s) => s.isDefault) || list[0];
+        const formatSessionPayload = (s) => ({
+          alias: s.alias,
+          sessionId: s.sessionId,
+          shortId: s.shortId,
+          title: s.title || null,
+          cwd: s.cwd || null,
+          lastActiveAt: s.lastActiveAt ? new Date(s.lastActiveAt).toISOString() : null,
+          ...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
+          isDefault: s.isDefault,
+          toolCount: s.toolCount,
+        });
         const payload = {
           mode: list.length > 1 ? 'multi-session' : 'single-session',
           defaultSession: defaultRec.alias,
-          focused: {
-            alias: record.alias,
-            sessionId: record.sessionId,
-            title: record.title || null,
-            cwd: record.cwd || null,
-            location: record.location,
-            remoteHost: record.remoteHost,
-            isDefault: record.isDefault,
-            toolCount: record.toolCount,
-          },
-          exposedSessions: list.map((s) => ({
-            alias: s.alias,
-            sessionId: s.sessionId,
-            title: s.title || null,
-            cwd: s.cwd || null,
-            location: s.location,
-            remoteHost: s.remoteHost,
-            isDefault: s.isDefault,
-            toolCount: s.toolCount,
-          })),
+          focused: formatSessionPayload(record),
+          exposedSessions: list.map(formatSessionPayload),
           routingHint: list.length > 1
-            ? 'Pass dsh_session="<alias>" on any tool call to target a specific exposed DSH session concurrently. Omit dsh_session to use the default session.'
+            ? 'Pass dsh_session="<alias, shortId, or sessionId>" on any tool call to target a specific exposed DSH session concurrently. Omit dsh_session to use the default session.'
             : 'Single session exposed. You can call tools directly without passing dsh_session.',
         };
         if (sessionState) {
@@ -856,7 +799,7 @@ export function createBridgeRuntime(ctx, config = {}) {
         // Prepend compact workspace header on first call or whenever session/cwd/host/pool changes
         const ctxKey = `${record.sessionId}|${record.cwd}|${record.remoteHost || 'local'}|${list.length}`;
         if (sessionState && sessionState.lastContextKey !== ctxKey) {
-          mcpContent.unshift({ type: 'text', text: buildWorkspaceNoticeLine(record, list) });
+          mcpContent.unshift({ type: 'text', text: buildSessionNoticeLine(record, list) });
           sessionState.lastContextKey = ctxKey;
         }
 
@@ -881,7 +824,6 @@ export function createBridgeRuntime(ctx, config = {}) {
   });
 
   function buildBridgeState() {
-    refreshLocalMcpCacheAsync();
     const exposed = getExposedRecords();
     const exposedIds = new Set(exposed.map((s) => s.sessionId));
     const defaultRec = exposed.find((s) => s.isDefault) || exposed[0] || null;
@@ -889,10 +831,11 @@ export function createBridgeRuntime(ctx, config = {}) {
       .map((a) => describeAgent(a))
       .map((info) => ({
         id: info.sessionId,
+        shortId: info.shortId,
         cwd: info.cwd,
         dirName: info.dirName,
         title: info.title,
-        location: info.location,
+        lastActiveAt: info.lastActiveAt,
         remoteHost: info.remoteHost,
         isRoot: info.isRoot,
         exposed: exposedIds.has(info.sessionId),
@@ -911,11 +854,12 @@ export function createBridgeRuntime(ctx, config = {}) {
       exposedCount: exposed.length,
       exposedSessions: exposed.map((s) => ({
         sessionId: s.sessionId,
+        shortId: s.shortId,
         alias: s.alias,
         title: s.title,
         cwd: s.cwd,
         dirName: s.dirName,
-        location: s.location,
+        lastActiveAt: s.lastActiveAt,
         remoteHost: s.remoteHost,
         isDefault: s.isDefault,
         toolCount: s.toolCount,
@@ -927,16 +871,6 @@ export function createBridgeRuntime(ctx, config = {}) {
       toolCount: getProjectedTools().length,
       sessions: live,
       recentCalls: recentCalls.slice(0, 20),
-      localmcp: {
-        detected: localMcpCache.detected,
-        alive: localMcpCache.alive,
-        panelUrl: localMcpCache.panelUrl,
-        mcpRunning: localMcpCache.mcpRunning,
-        publicMcpUrl: localMcpCache.publicMcpUrl,
-        localMcpUrl: localMcpCache.localMcpUrl,
-        linkedToBridge: localMcpCache.linkedToBridge,
-        slotCount: localMcpCache.slotCount,
-      },
       serverError,
     };
   }
@@ -991,13 +925,14 @@ export function createBridgeRuntime(ctx, config = {}) {
 
   function renameSessionAlias(sessionId, rawAlias) {
     const sid = String(sessionId || '').trim();
-    const cleaned = String(rawAlias || '').trim().toLowerCase();
+    const cleaned = String(rawAlias || '').trim();
     if (!sid || !exposedMap.has(sid)) throw new Error('该会话未接入共享池');
     if (!cleaned || !ALIAS_RE.test(cleaned)) {
-      throw new Error('别名仅支持字母、数字、下划线和短横线（1-32 字符）');
+      throw new Error('别名支持中英文、数字、下划线和短横线（1-32 字符，不能含空格）');
     }
+    const lower = cleaned.toLowerCase();
     for (const [otherId, entry] of exposedMap.entries()) {
-      if (otherId !== sid && entry.alias.toLowerCase() === cleaned) {
+      if (otherId !== sid && entry.alias.toLowerCase() === lower) {
         throw new Error(`别名 "${cleaned}" 已被其他已共享会话占用`);
       }
     }
@@ -1027,12 +962,20 @@ export function createBridgeRuntime(ctx, config = {}) {
   function handleAgentDisposed(agent) {
     if (!agent) return;
     const id = String(agent.id);
+    activityAtMap.delete(id);
     if (exposedMap.delete(id)) {
       if (defaultSessionId === id) {
         defaultSessionId = exposedMap.keys().next().value || null;
       }
       bumpEpoch();
     }
+  }
+
+  function recordSessionActivity(sessionId, updatedAt) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= 0) return;
+    const prev = activityAtMap.get(sid) || 0;
+    if (updatedAt > prev) activityAtMap.set(sid, updatedAt);
   }
 
   return {
@@ -1052,6 +995,7 @@ export function createBridgeRuntime(ctx, config = {}) {
     rotateToken,
     clearRecentCalls: () => { recentCalls.length = 0; return buildBridgeState(); },
     handleAgentDisposed,
+    recordSessionActivity,
     persistStateFile: (activePort) => {
       if (stateFileRec.file) saveBridgeState(stateFileRec.file, { token, port: activePort || port });
     },
@@ -1089,6 +1033,12 @@ export function apply(ctx, config = {}) {
   // Observe live agent disposal & tool catalog changes
   ctx.on('agent/disposed', ({ agent }) => runtime.handleAgentDisposed(agent));
   ctx.on('tools/change', () => runtime.bumpEpoch());
+  ctx.on('api-session/activity', (sessionId, updatedAt) => runtime.recordSessionActivity(sessionId, updatedAt));
+  ctx.on('api-session/added', (summary) => {
+    if (summary && summary.sessionId && typeof summary.updatedAt === 'number') {
+      runtime.recordSessionActivity(summary.sessionId, summary.updatedAt);
+    }
+  });
 
   // Slash command: /localmcp [status|bind|add|default|unbind|clear|token|rotate]
   ctx.inject(['commands'], (scope) => {
@@ -1153,14 +1103,13 @@ export function apply(ctx, config = {}) {
 
         const st = runtime.buildBridgeState();
         const sessionLines = st.exposedSessions.length > 0
-          ? st.exposedSessions.map((s) => `  - ${s.alias}${s.isDefault ? '（默认）' : ''} · ${s.cwd || '(无目录)'}${s.remoteHost ? ` [远程:${s.remoteHost}]` : ''} · ${s.toolCount} 工具`)
+          ? st.exposedSessions.map((s) => `  - ${s.alias} (#${s.shortId})${s.isDefault ? '（默认）' : ''} · ${s.cwd || '(无目录)'}${s.remoteHost ? ` [远程:${s.remoteHost}]` : ''} · ${s.toolCount} 工具`)
           : ['  （暂无已接入会话，运行 /localmcp bind 接入当前会话）'];
         return {
           kind: 'success',
           text: [
             `LocalMCP 会话桥接（单 MCP 多会话池）：${st.listening ? '运行中' : `未监听（${st.serverError || '启动中'}）`}`,
             `MCP 地址：${st.url}`,
-            ...(st.localmcp && st.localmcp.publicMcpUrl ? [`LocalMCP 公网地址：${st.localmcp.publicMcpUrl}`] : []),
             `Bearer Token：${st.tokenPreview}（输入 /localmcp token 查看完整令牌）`,
             `已接入共享会话（${st.exposedCount}）：`,
             ...sessionLines,

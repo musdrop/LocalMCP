@@ -1,4 +1,4 @@
-// DeepSeek Harness Client UI plugin: LocalMCP Session Bridge dock widget (v0.2 — Plan B).
+// DeepSeek Harness Client UI plugin: LocalMCP Session Bridge dock widget (v0.2.1 — Plan B).
 // Zero-build ESM browser module using React from DSH's browser module table and official --dsw-alias-* theme tokens.
 
 window.__ModuleLoader__.load({
@@ -76,6 +76,25 @@ window.__ModuleLoader__.load({
       ta.select();
       document.execCommand('copy');
       ta.remove();
+    }
+
+    function pad2(n) {
+      return n < 10 ? `0${n}` : String(n);
+    }
+
+    function formatLastActive(ts) {
+      if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
+      const now = Date.now();
+      const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
+      if (diffSec < 60) return '刚刚活跃';
+      if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+      const d = new Date(ts);
+      const cur = new Date(now);
+      const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+      if (d.getFullYear() === cur.getFullYear() && d.getMonth() === cur.getMonth() && d.getDate() === cur.getDate()) {
+        return hhmm;
+      }
+      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hhmm}`;
     }
 
     function renderChevronIcon(expanded) {
@@ -374,6 +393,43 @@ window.__ModuleLoader__.load({
   background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
   color: var(--dsw-alias-label-primary, inherit);
 }
+.lmcp-alias-btn {
+  border: 1px solid transparent;
+  cursor: pointer;
+  line-height: 18px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+@media (hover: hover) {
+  .lmcp-alias-btn:hover:not(:disabled) {
+    border-color: var(--dsw-alias-border-l2, rgba(128,128,128,0.35));
+    background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.15));
+  }
+}
+.lmcp-alias-input {
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  height: 22px;
+  width: 156px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--dsw-alias-link, #2563eb);
+  background: var(--dsw-alias-bg-layer-1, #fff);
+  color: var(--dsw-alias-label-primary, inherit);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-link, #2563eb) 22%, transparent);
+}
+.lmcp-alias-err {
+  font-size: 11px;
+  color: var(--dsw-alias-state-error-primary, #dc2626);
+  line-height: 1.4;
+  margin-top: 2px;
+}
+.lmcp-sid-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-secondary, #888);
+  white-space: nowrap;
+}
 .lmcp-badge {
   font-size: 10.5px;
   line-height: 16px;
@@ -391,6 +447,14 @@ window.__ModuleLoader__.load({
   background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 14%, transparent);
   color: var(--dsw-alias-state-success-primary, #16a34a);
 }
+.lmcp-sess-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #888);
+}
 .lmcp-sess-path {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
@@ -398,6 +462,12 @@ window.__ModuleLoader__.load({
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.lmcp-sess-tail {
+  flex: none;
+  white-space: nowrap;
 }
 .lmcp-quick-add {
   display: flex;
@@ -407,6 +477,9 @@ window.__ModuleLoader__.load({
   padding-top: 2px;
 }
 .lmcp-add-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   border: 1px dashed var(--dsw-alias-border-l2, rgba(128,128,128,0.3));
   background: transparent;
   color: var(--dsw-alias-label-secondary, #777);
@@ -415,11 +488,20 @@ window.__ModuleLoader__.load({
   font-size: 11px;
   line-height: 18px;
   cursor: pointer;
-  max-width: 190px;
+  max-width: 210px;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.lmcp-chip-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  min-width: 0;
+}
+.lmcp-chip-sid {
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  opacity: 0.78;
 }
 @media (hover: hover) {
   .lmcp-add-chip:hover:not(:disabled) {
@@ -470,6 +552,12 @@ window.__ModuleLoader__.load({
   font-size: 11.5px;
   color: var(--dsw-alias-link, #2563eb);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+.lmcp-notice.err {
+  color: var(--dsw-alias-state-error-primary, #dc2626);
 }
 .lmcp-tip {
   font-size: 11.5px;
@@ -535,7 +623,12 @@ window.__ModuleLoader__.load({
           const [state, setState] = useState(null);
           const [busy, setBusy] = useState(false);
           const [notice, setNotice] = useState('');
+          const [noticeIsErr, setNoticeIsErr] = useState(false);
           const [confirmAction, setConfirmAction] = useState(null); // 'clear' | 'rotate' | null
+          const [editingSessionId, setEditingSessionId] = useState(null);
+          const [editingAlias, setEditingAlias] = useState('');
+          const [editingError, setEditingError] = useState('');
+          const composingRef = useRef(false);
           const noticeTimerRef = useRef(null);
           const confirmTimerRef = useRef(null);
 
@@ -544,14 +637,24 @@ window.__ModuleLoader__.load({
             if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
           }, []);
 
-          const showNotice = useCallback((msg) => {
+          const showNotice = useCallback((msg, isErr = false) => {
             setNotice(msg);
+            setNoticeIsErr(Boolean(isErr));
             if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
             noticeTimerRef.current = setTimeout(() => {
               setNotice('');
+              setNoticeIsErr(false);
               noticeTimerRef.current = null;
             }, 3000);
           }, []);
+
+          useEffect(() => {
+            if (!expanded) {
+              setEditingSessionId(null);
+              setEditingAlias('');
+              setEditingError('');
+            }
+          }, [expanded]);
 
           const armOrRunConfirm = useCallback((kind, onConfirmed) => {
             if (confirmAction === kind) {
@@ -601,7 +704,7 @@ window.__ModuleLoader__.load({
               else await refresh();
               if (okMsg) showNotice(okMsg);
             } catch (err) {
-              showNotice((err && err.message) || '操作失败');
+              showNotice((err && err.message) || '操作失败', true);
             } finally {
               setBusy(false);
             }
@@ -617,6 +720,47 @@ window.__ModuleLoader__.load({
           const otherUnexposed = (state && Array.isArray(state.sessions))
             ? state.sessions.filter((s) => s.isRoot && !s.exposed && s.id !== currentSessionId)
             : [];
+          const unexposedLabelCounts = new Map();
+          for (const s of otherUnexposed) {
+            const base = s.dirName || s.title || s.shortId || s.id.slice(0, 8);
+            unexposedLabelCounts.set(base, (unexposedLabelCounts.get(base) || 0) + 1);
+          }
+
+          const startRename = (s) => {
+            setEditingSessionId(s.sessionId);
+            setEditingAlias(s.alias || '');
+            setEditingError('');
+          };
+          const cancelRename = () => {
+            setEditingSessionId(null);
+            setEditingAlias('');
+            setEditingError('');
+          };
+          const commitRename = async (s) => {
+            const nextAlias = editingAlias.trim();
+            if (!nextAlias || nextAlias === s.alias) {
+              cancelRename();
+              return;
+            }
+            const face = readFace(ctx);
+            if (!face) {
+              setEditingError('桥接服务尚未就绪');
+              return;
+            }
+            setBusy(true);
+            setEditingError('');
+            try {
+              const res = unwrapRemote(await face.renameSessionAlias({ sessionId: s.sessionId, alias: nextAlias }));
+              if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) setState(res);
+              else await refresh();
+              cancelRename();
+              showNotice(`已重命名为 ${nextAlias}`);
+            } catch (err) {
+              setEditingError((err && err.message) || '重命名失败');
+            } finally {
+              setBusy(false);
+            }
+          };
 
           let dotCls = 'lmcp-dot';
           let statusLabel = '桥接未就绪';
@@ -626,10 +770,11 @@ window.__ModuleLoader__.load({
               statusLabel = `监听失败 :${state.port}`;
             } else if (isExposedHere) {
               dotCls = 'lmcp-dot ok';
+              const sidPart = myExposed.shortId ? ` #${myExposed.shortId}` : '';
               if (exposedCount === 1) {
-                statusLabel = `已接入 · ${myExposed.alias} · ${state.toolCount} 工具`;
+                statusLabel = `已接入 · ${myExposed.alias}${sidPart} · ${state.toolCount} 工具`;
               } else {
-                statusLabel = `已接入${isDefaultHere ? '（默认）' : ''} · ${myExposed.alias} · 共 ${exposedCount} 会话`;
+                statusLabel = `已接入${isDefaultHere ? '（默认）' : ''} · ${myExposed.alias}${sidPart} · 共 ${exposedCount} 会话`;
               }
             } else if (exposedCount > 0) {
               dotCls = 'lmcp-dot accent';
@@ -639,8 +784,6 @@ window.__ModuleLoader__.load({
               statusLabel = `未接入会话 · :${state.port}`;
             }
           }
-
-          const lmcp = (state && state.localmcp) || {};
 
           return h('section', { className: 'lmcp-dock-wrap', 'aria-label': 'LocalMCP 会话桥接' },
             h('div', { className: 'lmcp-dock-card' },
@@ -653,7 +796,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: dotCls }),
                   h('span', { className: 'lmcp-title' }, 'LocalMCP'),
                   h('span', { className: 'lmcp-meta' }, statusLabel),
-                  notice ? h('span', { className: 'lmcp-notice' }, `· ${notice}`) : null
+                  notice ? h('span', { className: `lmcp-notice${noticeIsErr ? ' err' : ''}`, role: 'status', 'aria-live': 'polite', title: notice }, `· ${notice}`) : null
                 ),
                 h('div', {
                   className: 'lmcp-dock-right',
@@ -721,28 +864,76 @@ window.__ModuleLoader__.load({
                       ),
                       exposedCount > 0
                         ? h('div', { className: 'lmcp-sess-list' },
-                            exposedSessions.map((s) => {
-                              const isHere = s.sessionId === currentSessionId;
-                              return h('div', {
-                                key: s.sessionId,
-                                className: `lmcp-sess-item${isHere ? ' is-current' : ''}`,
-                              },
-                                h('div', { className: 'lmcp-sess-main' },
-                                  h('span', { className: 'lmcp-dot ok' }),
-                                  h('div', { className: 'lmcp-sess-text' },
-                                    h('div', { className: 'lmcp-sess-top' },
-                                      h('span', { className: 'lmcp-alias-chip' }, s.alias),
-                                      s.isDefault ? h('span', { className: 'lmcp-badge accent' }, '默认') : null,
-                                      isHere ? h('span', { className: 'lmcp-badge ok' }, '当前对话') : null,
-                                      s.remoteHost ? h('span', { className: 'lmcp-badge' }, `远程:${s.remoteHost}`) : null,
-                                      s.title ? h('span', { className: 'lmcp-meta', title: s.title }, s.title) : null
-                                    ),
-                                    h('div', {
-                                      className: 'lmcp-sess-path',
-                                      title: s.cwd || s.sessionId,
-                                    }, `${s.cwd || '(未知目录)'} · ${s.toolCount} 工具`)
+                          exposedSessions.map((s) => {
+                            const isHere = s.sessionId === currentSessionId;
+                            const isEditing = editingSessionId === s.sessionId;
+                            const activeLabel = formatLastActive(s.lastActiveAt);
+                            const tailMeta = [activeLabel || null, `${s.toolCount} 工具`].filter(Boolean).join(' · ');
+                            return h('div', {
+                              key: s.sessionId,
+                              className: `lmcp-sess-item${isHere ? ' is-current' : ''}`,
+                            },
+                              h('div', { className: 'lmcp-sess-main' },
+                                h('span', { className: 'lmcp-dot ok' }),
+                                h('div', { className: 'lmcp-sess-text' },
+                                  h('div', { className: 'lmcp-sess-top' },
+                                    isEditing
+                                      ? h('input', {
+                                          className: 'lmcp-alias-input',
+                                          type: 'text',
+                                          value: editingAlias,
+                                          autoFocus: true,
+                                          maxLength: 32,
+                                          placeholder: '输入别名，回车保存',
+                                          'aria-label': '编辑会话别名',
+                                          onChange: (e) => {
+                                            setEditingAlias(e.target.value);
+                                            if (editingError) setEditingError('');
+                                          },
+                                          onCompositionStart: () => { composingRef.current = true; },
+                                          onCompositionEnd: () => { composingRef.current = false; },
+                                          onKeyDown: (e) => {
+                                            if (composingRef.current || (e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229) {
+                                              return;
+                                            }
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              commitRename(s);
+                                            } else if (e.key === 'Escape') {
+                                              e.preventDefault();
+                                              cancelRename();
+                                            }
+                                          },
+                                          onBlur: () => cancelRename(),
+                                        })
+                                      : h('button', {
+                                          className: 'lmcp-alias-chip lmcp-alias-btn',
+                                          type: 'button',
+                                          disabled: busy,
+                                          title: '点击修改别名（回车保存）',
+                                          'aria-label': `修改别名 ${s.alias}`,
+                                          onClick: () => startRename(s),
+                                        }, s.alias),
+                                    s.shortId
+                                      ? h('span', { className: 'lmcp-sid-tag', title: `Session ID: ${s.sessionId}` }, `#${s.shortId}`)
+                                      : null,
+                                    s.isDefault ? h('span', { className: 'lmcp-badge accent' }, '默认') : null,
+                                    isHere ? h('span', { className: 'lmcp-badge ok' }, '当前对话') : null,
+                                    s.remoteHost ? h('span', { className: 'lmcp-badge' }, `远程:${s.remoteHost}`) : null,
+                                    s.title ? h('span', { className: 'lmcp-meta', title: s.title }, s.title) : null
+                                  ),
+                                  isEditing && editingError
+                                    ? h('div', { className: 'lmcp-alias-err', role: 'alert' }, editingError)
+                                    : null,
+                                  h('div', {
+                                    className: 'lmcp-sess-sub',
+                                    title: `${s.cwd || ''}${s.cwd ? ' · ' : ''}${s.sessionId}`,
+                                  },
+                                    h('span', { className: 'lmcp-sess-path' }, s.cwd || '(未知目录)'),
+                                    h('span', { className: 'lmcp-sess-tail' }, `· ${tailMeta}`)
                                   )
-                                ),
+                                )
+                              ),
                                 h('div', { className: 'lmcp-dock-right' },
                                   !s.isDefault
                                     ? h('button', {
@@ -766,32 +957,39 @@ window.__ModuleLoader__.load({
                       otherUnexposed.length > 0
                         ? h('div', { className: 'lmcp-quick-add' },
                             h('span', { className: 'lmcp-meta' }, '快速接入其他会话：'),
-                            otherUnexposed.slice(0, 6).map((s) => {
-                              const label = s.dirName || s.title || s.id.slice(0, 8);
-                              return h('button', {
-                                key: s.id,
-                                className: 'lmcp-add-chip',
-                                type: 'button',
-                                disabled: busy,
-                                title: `${s.title ? `${s.title} · ` : ''}${s.cwd || s.id}`,
-                                onClick: () => runAction((f) => f.exposeSession({ sessionId: s.id, makeDefault: false }), `已接入 ${label}`),
-                              }, `+ ${label}`);
-                            }),
-                            otherUnexposed.length > 6
-                              ? h('span', { className: 'lmcp-meta' }, `+${otherUnexposed.length - 6} 更多`)
-                              : null
-                          )
-                        : null,
-                      exposedCount > 1
-                        ? h('div', { className: 'lmcp-tip' }, '外部 AI 共用同一个 MCP 连接，调用任意工具时传入 dsh_session="<别名>" 即可定向操作对应会话，省略则发往「默认」会话。')
-                        : null
-                    ),
+                          otherUnexposed.slice(0, 6).map((s) => {
+                            const base = s.dirName || s.title || s.shortId || s.id.slice(0, 8);
+                            const dup = (unexposedLabelCounts.get(base) || 0) > 1;
+                            const sidShort = s.shortId || s.id.slice(0, 8);
+                            const activeText = formatLastActive(s.lastActiveAt);
+                            const tipParts = [s.title || null, `#${sidShort}`, activeText || null, s.cwd || null].filter(Boolean);
+                            return h('button', {
+                              key: s.id,
+                              className: 'lmcp-add-chip',
+                              type: 'button',
+                              disabled: busy,
+                              title: tipParts.join(' · '),
+                              onClick: () => runAction((f) => f.exposeSession({ sessionId: s.id, makeDefault: false }), `已接入 ${base}`),
+                            },
+                              h('span', { className: 'lmcp-chip-name' }, `+ ${base}`),
+                              dup ? h('span', { className: 'lmcp-chip-sid' }, `#${sidShort.slice(0, 4)}`) : null
+                            );
+                          }),
+                          otherUnexposed.length > 6
+                            ? h('span', { className: 'lmcp-meta' }, `+${otherUnexposed.length - 6} 更多`)
+                            : null
+                        )
+                      : null,
+                    exposedCount > 1
+                      ? h('div', { className: 'lmcp-tip' }, '外部 AI 共用同一个 MCP 连接，可通过 session_info 查看会话，调用任意工具时传入 dsh_session="<别名或短ID>" 定向操作对应会话（点击上方别名可改名）。')
+                      : null
+                  ),
 
-                    // Section 2: Connection Info & LocalMCP Gateway Auto-Discovery
-                    h('div', { className: 'lmcp-section' },
-                      h('div', { className: 'lmcp-row' },
-                        h('span', { className: 'lmcp-mono', title: state.url }, `MCP 地址: ${state.url}`),
-                        h('div', { className: 'lmcp-dock-right' },
+                  // Section 2: Connection Info
+                  h('div', { className: 'lmcp-section' },
+                    h('div', { className: 'lmcp-row' },
+                      h('span', { className: 'lmcp-mono', title: state.url }, `MCP 地址: ${state.url}`),
+                      h('div', { className: 'lmcp-dock-right' },
                           h('button', {
                             className: 'lmcp-btn',
                             type: 'button',
@@ -816,40 +1014,15 @@ window.__ModuleLoader__.load({
                               } catch (_) { showNotice('复制 Token 失败'); }
                             },
                           }, '复制 Token'),
-                          h('button', {
-                            className: `lmcp-btn ${confirmAction === 'rotate' ? 'danger-confirm' : 'ghost'}`,
-                            type: 'button',
-                            disabled: busy,
-                            onClick: () => armOrRunConfirm('rotate', () => runAction((f) => f.rotateToken(), '已轮换 Token，请在 LocalMCP 重新自动读取')),
-                          }, confirmAction === 'rotate' ? '确认轮换？' : '轮换')
-                        )
-                      ),
-                      lmcp.detected
-                        ? h('div', { className: 'lmcp-row' },
-                            h('div', { className: 'lmcp-dock-left' },
-                              h('span', { className: `lmcp-badge${lmcp.alive && lmcp.mcpRunning ? ' ok' : ''}` },
-                                !lmcp.alive ? 'LocalMCP 离线' : (lmcp.mcpRunning ? (lmcp.linkedToBridge ? 'LocalMCP 已联动' : 'LocalMCP 运行中') : 'LocalMCP 待启动')
-                              ),
-                              h('span', {
-                                className: 'lmcp-mono',
-                                title: lmcp.publicMcpUrl || lmcp.panelUrl,
-                              }, lmcp.publicMcpUrl ? `公网: ${lmcp.publicMcpUrl}` : `后台: ${lmcp.panelUrl}`)
-                            ),
-                            lmcp.publicMcpUrl
-                              ? h('button', {
-                                  className: 'lmcp-btn',
-                                  type: 'button',
-                                  onClick: async () => {
-                                    try {
-                                      await copyToClipboard(lmcp.publicMcpUrl);
-                                      showNotice('已复制公网 MCP 地址');
-                                    } catch (_) { showNotice('复制失败'); }
-                                  },
-                                }, '复制公网地址')
-                              : null
-                          )
-                        : null
-                    ),
+                        h('button', {
+                          className: `lmcp-btn ${confirmAction === 'rotate' ? 'danger-confirm' : 'ghost'}`,
+                          type: 'button',
+                          disabled: busy,
+                          onClick: () => armOrRunConfirm('rotate', () => runAction((f) => f.rotateToken(), '已轮换 Token，请在 LocalMCP 重新自动读取')),
+                        }, confirmAction === 'rotate' ? '确认轮换？' : '轮换')
+                      )
+                    )
+                  ),
 
                     // Section 3: Recent Calls
                     h('div', { className: 'lmcp-section' },

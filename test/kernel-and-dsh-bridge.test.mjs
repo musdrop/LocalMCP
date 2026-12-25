@@ -647,7 +647,7 @@ test('LocalMCP multi-slot routing (/r/<slot>/mcp), RFC 9728 path-scoped OAuth, h
   assert.equal(disabledCheck.status, 404);
 });
 
-test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, session_workspace_info, dsh_session routing & notices', async (t) => {
+test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, session_info, shortId, lastActiveAt, dsh_session routing & notices', async (t) => {
   const stateDir = makeTempDir('localmcp-planb-state-');
   const wsDummy = makeTempDir('localmcp-planb-ws-');
   t.after(() => {
@@ -656,8 +656,10 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   });
 
   // Mock DSH host services with 2 live root sessions (local + SSH remote)
-  const agentA = { id: 'sess-alpha-1111', session: { header: { cwd: 'D:\\Projects\\AlphaApp' } } };
-  const agentB = { id: 'sess-beta-2222', session: { header: { cwd: 'D:\\LocalShadow' } } };
+  const tsA = Date.UTC(2026, 11, 25, 12, 10, 0);
+  const tsB = Date.UTC(2026, 11, 25, 12, 18, 0);
+  const agentA = { id: 'session-a1b2c3d4-1111', session: { header: { cwd: 'D:\\Projects\\AlphaApp' } } };
+  const agentB = { id: 'session-e5f6a7b8-2222', session: { header: { cwd: 'D:\\LocalShadow' } } };
   const agentMap = new Map([[agentA.id, agentA], [agentB.id, agentB]]);
   const executed = [];
 
@@ -720,6 +722,11 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
       if (key === 'subagents') {
         return { rootOf: (agent) => agent };
       }
+      if (key === 'sessionQuery') {
+        return {
+          getListMetadata: (session) => ({ blank: false, lastPromptAt: session === agentA.session ? tsA : tsB }),
+        };
+      }
       return undefined;
     },
   };
@@ -727,27 +734,31 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   const bridge = createBridgeRuntime(mockCtx, {
     port: 0,
     ephemeralToken: true,
-    disableLocalMcpDiscovery: true,
   });
   const bridgeInfo = await bridge.mcpServer.start();
   t.after(() => bridge.mcpServer.close());
 
-  // Initially 0 exposed sessions -> tools/list is empty
-  assert.equal(bridge.buildBridgeState().exposedCount, 0);
+  // Initially 0 exposed sessions -> tools/list is empty, and no LocalMCP linkage object
+  const initBridgeState = bridge.buildBridgeState();
+  assert.equal(initBridgeState.exposedCount, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(initBridgeState, 'localmcp'), false);
 
   // Expose both sessions into the single shared pool
   const st1 = bridge.exposeSession(agentA.id, { makeDefault: true });
   assert.equal(st1.exposedCount, 1);
   assert.equal(st1.defaultAlias, 'alphaapp');
+  assert.equal(st1.exposedSessions[0].shortId, 'a1b2c3d4');
+  assert.equal(st1.exposedSessions[0].lastActiveAt, tsA);
 
   const st2 = bridge.exposeSession(agentB.id, { makeDefault: false });
   assert.equal(st2.exposedCount, 2);
   assert.equal(st2.defaultAlias, 'alphaapp');
   const remoteEntry = st2.exposedSessions.find((s) => s.sessionId === agentB.id);
   assert.equal(remoteEntry.alias, 'gpu-box-beta-service');
+  assert.equal(remoteEntry.shortId, 'e5f6a7b8');
   assert.equal(remoteEntry.cwd, '/srv/beta-service');
-  assert.equal(remoteEntry.location, 'remote');
   assert.equal(remoteEntry.remoteHost, 'gpu-box');
+  assert.equal(remoteEntry.lastActiveAt, tsB);
 
   // Proxy this single DSH bridge through LocalMCP External HTTP Kernel
   const host = await startLocalMcpHost({
@@ -781,10 +792,10 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   assert.match(initRes.json.result.instructions, /alphaapp/);
   assert.match(initRes.json.result.instructions, /gpu-box-beta-service/);
 
-  // 2. tools/list contains session_workspace_info + union of tools with injected optional dsh_session param
+  // 2. tools/list contains session_info + union of tools with injected optional dsh_session param
   const listRes = await rpcPost(mcpUrl, ownerToken, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const listed = listRes.json.result.tools;
-  const infoTool = listed.find((x) => x.name === 'session_workspace_info');
+  const infoTool = listed.find((x) => x.name === 'session_info');
   const readTool = listed.find((x) => x.name === 'read');
   const sshTool = listed.find((x) => x.name === 'ssh_only_tool');
   assert.ok(infoTool && infoTool.annotations.readOnlyHint === true);
@@ -797,8 +808,8 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
     params: { name: 'read', arguments: { file_path: 'README.md' } },
   });
   assert.equal(callA1.json.result.content.length, 2);
-  assert.match(callA1.json.result.content[0].text, /\[DSH Session: alphaapp \| cwd: D:\\Projects\\AlphaApp/);
-  assert.match(callA1.json.result.content[1].text, /EXEC\(sess-alpha-1111\):read/);
+  assert.match(callA1.json.result.content[0].text, /\[DSH Session: alphaapp \(#a1b2c3d4\) \| cwd: D:\\Projects\\AlphaApp/);
+  assert.match(callA1.json.result.content[1].text, /EXEC\(session-a1b2c3d4-1111\):read/);
 
   // 4. Second consecutive call to SAME session does NOT repeat the workspace notice
   const callA2 = await rpcPost(mcpUrl, ownerToken, {
@@ -806,16 +817,16 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
     params: { name: 'read', arguments: { file_path: 'package.json' } },
   });
   assert.equal(callA2.json.result.content.length, 1);
-  assert.match(callA2.json.result.content[0].text, /EXEC\(sess-alpha-1111\):read/);
+  assert.match(callA2.json.result.content[0].text, /EXEC\(session-a1b2c3d4-1111\):read/);
 
-  // 5. Call targeting remote session via dsh_session="gpu-box-beta-service" switches context and prepends remote notice
+  // 5. Call targeting remote session via #shortId switches context and prepends remote notice
   const callB1 = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 5, method: 'tools/call',
-    params: { name: 'read', arguments: { file_path: 'train.py', dsh_session: 'gpu-box-beta-service' } },
+    params: { name: 'read', arguments: { file_path: 'train.py', dsh_session: '#e5f6a7b8' } },
   });
   assert.equal(callB1.json.result.content.length, 2);
-  assert.match(callB1.json.result.content[0].text, /gpu-box-beta-service \| cwd: \/srv\/beta-service \(remote:gpu-box\)/);
-  assert.match(callB1.json.result.content[1].text, /EXEC\(sess-beta-2222\):read/);
+  assert.match(callB1.json.result.content[0].text, /gpu-box-beta-service \(#e5f6a7b8\) \| cwd: \/srv\/beta-service \(remote:gpu-box\)/);
+  assert.match(callB1.json.result.content[1].text, /EXEC\(session-e5f6a7b8-2222\):read/);
 
   // 6. Calling ssh_only_tool without dsh_session (lands on alphaapp) returns helpful error naming gpu-box-beta-service
   const wrongSess = await rpcPost(mcpUrl, ownerToken, {
@@ -825,16 +836,29 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   assert.equal(wrongSess.json.result.isError, true);
   assert.match(wrongSess.json.result.content[0].text, /dsh_session="gpu-box-beta-service"/);
 
-  // 7. session_workspace_info returns full structured metadata for all exposed sessions
+  // 7. session_info returns structured session metadata; local sessions omit remoteHost
   const wsInfoRes = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 7, method: 'tools/call',
-    params: { name: 'session_workspace_info', arguments: {} },
+    params: { name: 'session_info', arguments: {} },
   });
   const wsInfo = JSON.parse(wsInfoRes.json.result.content[0].text);
   assert.equal(wsInfo.mode, 'multi-session');
   assert.equal(wsInfo.defaultSession, 'alphaapp');
   assert.equal(wsInfo.exposedSessions.length, 2);
+  assert.equal(wsInfo.exposedSessions[0].shortId, 'a1b2c3d4');
+  assert.equal(wsInfo.exposedSessions[0].lastActiveAt, new Date(tsA).toISOString());
+  assert.equal(Object.prototype.hasOwnProperty.call(wsInfo.exposedSessions[0], 'remoteHost'), false);
   assert.equal(wsInfo.exposedSessions[1].remoteHost, 'gpu-box');
+  assert.equal(wsInfo.exposedSessions[1].shortId, 'e5f6a7b8');
+
+  // 7b. Unicode / Chinese alias rename works and routes cleanly
+  const renamed = bridge.renameSessionAlias(agentA.id, '前端重构');
+  assert.equal(renamed.defaultAlias, '前端重构');
+  const callCn = await rpcPost(mcpUrl, ownerToken, {
+    jsonrpc: '2.0', id: 8, method: 'tools/call',
+    params: { name: 'read', arguments: { file_path: 'cn.txt', dsh_session: '前端重构' } },
+  });
+  assert.match(callCn.json.result.content[callCn.json.result.content.length - 1].text, /EXEC\(session-a1b2c3d4-1111\):read/);
 
   // 8. Disposing default agent auto-promotes remaining exposed session to default
   agentMap.delete(agentA.id);

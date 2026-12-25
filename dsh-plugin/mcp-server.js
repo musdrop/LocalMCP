@@ -4,7 +4,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-export const BRIDGE_VERSION = '0.2.0';
+export const BRIDGE_VERSION = '0.2.1';
 const PROTOCOL_VERSION = '2025-06-18';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 

@@ -1,6 +1,6 @@
 {
   "name": "localmcp-dsh-session-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Expose one or more DeepSeek Harness sessions' real tool environments through a single loopback Streamable HTTP MCP endpoint with multi-session routing for LocalMCP Gateway and Web AI.",
   "license": "MIT",
   "type": "module",
