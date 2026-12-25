@@ -1,8 +1,8 @@
 // Network & Public Publishing view:
 //   1. Public Publishing Mode (LocalMCP config; requires MCP restart)
 //   2. One-click Public Reachability & Isolation Probe
-//   3. FRP / Caddy / Nginx Reference Generator (standalone helper tool, NOT system config)
-//   4. Local Listening Ports & Connection Limits (dedicated save footer)
+//   3. MCP Service Listening Port & Connection Limits (MCP-only; requires MCP restart)
+//   4. FRP / Caddy / Nginx Reference Generator (standalone helper tool, NOT system config)
 
 import { el, copyText, downloadTextFile, createSettingRow, createEffectBadge, bindDirtyForm } from '../api.js';
 
@@ -130,7 +130,13 @@ export function renderNetworkView(root, ctx) {
   );
 
   const pubHint = el('span', { className: 'muted-sm' });
-  const btnSavePubOnly = el('button', { id: 'btnSaveNetwork', className: 'btn', type: 'button', text: '仅保存', onClick: () => savePublishing(false) });
+  const btnSavePubOnly = el('button', {
+    id: 'btnSaveNetwork',
+    className: 'btn',
+    type: 'button',
+    text: mcpRunning ? '仅保存（稍后重启）' : '仅保存',
+    onClick: () => savePublishing(false),
+  });
   const btnSavePubRestart = el('button', {
     id: 'btnSaveAndRestart',
     className: 'btn primary',
@@ -214,14 +220,13 @@ export function renderNetworkView(root, ctx) {
           },
         },
       });
-      ctx.toast('公网发布配置已保存', 'ok');
       if (andRestart) {
+        ctx.toast(mcpRunning ? '公网发布配置已保存，正在重启 MCP…' : '公网发布配置已保存，正在启动 MCP…', 'ok');
         await ctx.controlMcp(mcpRunning ? 'restart' : 'start');
       } else {
+        const needsRestart = mcpRunning && res.pendingMcpRestart && res.pendingMcpRestart.length > 0;
+        ctx.toast(needsRestart ? '公网发布配置已保存，点击顶部「立即重启 MCP」后生效' : '公网发布配置已保存', needsRestart ? 'warn' : 'ok');
         await ctx.refresh();
-        if (res.pendingMcpRestart && res.pendingMcpRestart.length) {
-          ctx.toast('配置已保存，点击顶部「立即重启 MCP」即可生效。', 'warn');
-        }
       }
     } catch (err) {
       ctx.toast(err.message, 'err');
@@ -304,46 +309,41 @@ export function renderNetworkView(root, ctx) {
   );
 
   // =========================================================================
-  // Card 3: Local Listening Ports & Limits (Independent Save Footer)
+  // Card 3: MCP Listening Port & Connection Limits (MCP-only, pure MCP lifecycle)
   // =========================================================================
   const mcpHostInput = el('input', { id: 'cfgMcpHost', type: 'text', className: 'mono', value: cfg.mcp.host });
   const mcpPortInput = el('input', { id: 'cfgMcpPort', type: 'number', min: 0, max: 65535, value: cfg.mcp.port });
-  const panelHostSelect = el('select', { id: 'cfgPanelHost' },
-    ['127.0.0.1', 'localhost', '::1'].map((h) => el('option', { value: h, text: h, selected: cfg.panel.host === h ? 'selected' : null }))
-  );
-  const panelPortInput = el('input', { id: 'cfgPanelPort', type: 'number', min: 0, max: 65535, value: cfg.panel.port });
   const maxBodyMbInput = el('input', { id: 'cfgMaxBodyMb', type: 'number', min: 1, max: 64, value: Math.max(1, Math.round(cfg.mcp.maxBodyBytes / (1024 * 1024))) });
   const maxSessionsInput = el('input', { id: 'cfgMaxSessions', type: 'number', min: 10, max: 5000, value: cfg.mcp.maxSessions });
 
   const portsHint = el('span', { className: 'muted-sm' });
-  const btnSavePortsOnly = el('button', { className: 'btn', type: 'button', text: '保存端口设置', onClick: () => savePorts(false) });
+  const btnSavePortsOnly = el('button', {
+    className: mcpRunning ? 'btn' : 'btn primary',
+    type: 'button',
+    text: mcpRunning ? '仅保存（稍后重启）' : '保存设置',
+    onClick: () => savePorts(false),
+  });
   const btnSavePortsRestart = mcpRunning
     ? el('button', { className: 'btn primary', type: 'button', text: '保存并重启 MCP', onClick: () => savePorts(true) })
     : null;
 
   bindDirtyForm({
-    controls: [mcpHostInput, mcpPortInput, panelHostSelect, panelPortInput, maxBodyMbInput, maxSessionsInput],
+    controls: [mcpHostInput, mcpPortInput, maxBodyMbInput, maxSessionsInput],
     getSnapshot: () => ({
       mcpHost: mcpHostInput.value.trim(),
       mcpPort: Number(mcpPortInput.value),
-      panelHost: panelHostSelect.value,
-      panelPort: Number(panelPortInput.value),
       maxBodyMb: Number(maxBodyMbInput.value),
       maxSessions: Number(maxSessionsInput.value),
     }),
     buttons: [btnSavePortsOnly, btnSavePortsRestart],
     hintEl: portsHint,
-    cleanText: '修改 MCP 端口需重启 MCP 生效；修改后台端口需重启 LocalMCP 程序生效。',
-    dirtyText: '有未保存的端口或连接限制更改',
+    cleanText: mcpRunning ? '修改后需重启 MCP 服务生效；管理后台端口请前往「系统与配置」修改。' : '保存后将在下次启动 MCP 时生效。',
+    dirtyText: mcpRunning ? '有未保存更改，需重启 MCP 生效' : '有未保存更改',
   });
 
   async function savePorts(andRestartMcp) {
     try {
       const res = await ctx.api('POST', '/api/config', {
-        panel: {
-          host: panelHostSelect.value,
-          port: Number(panelPortInput.value),
-        },
         mcp: {
           host: mcpHostInput.value.trim(),
           port: Number(mcpPortInput.value),
@@ -351,14 +351,13 @@ export function renderNetworkView(root, ctx) {
           maxSessions: Number(maxSessionsInput.value) || 500,
         },
       });
-      ctx.toast('端口与连接参数已保存', 'ok');
       if (andRestartMcp && mcpRunning) {
+        ctx.toast('MCP 监听设置已保存，正在重启 MCP…', 'ok');
         await ctx.controlMcp('restart');
       } else {
+        const needsRestart = mcpRunning && res.pendingMcpRestart && res.pendingMcpRestart.length > 0;
+        ctx.toast(needsRestart ? 'MCP 监听设置已保存，点击顶部「立即重启 MCP」后生效' : 'MCP 监听设置已保存', needsRestart ? 'warn' : 'ok');
         await ctx.refresh();
-        if (res.pendingPanelRestart && res.pendingPanelRestart.length) {
-          ctx.toast('后台端口已保存，请关闭并重启 LocalMCP 程序后生效。', 'warn');
-        }
       }
     } catch (err) {
       ctx.toast(err.message, 'err');
@@ -369,10 +368,10 @@ export function renderNetworkView(root, ctx) {
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
         el('div', { className: 'title-row' },
-          el('h2', { className: 'card-title', text: '本地监听端口与连接上限' }),
-          createEffectBadge('restart-mcp', 'MCP 需重启服务 · 后台需重启程序')
+          el('h2', { className: 'card-title', text: 'MCP 服务监听与连接上限' }),
+          createEffectBadge('restart-mcp')
         ),
-        el('p', { className: 'card-desc', text: '管理后台与 MCP 服务分端口独立运行；外部穿透工具只需转发 MCP 端口。后台偏好开关已统一收口到「系统与配置」。' })
+        el('p', { className: 'card-desc', text: '配置 MCP 服务的本地监听端口与请求上限；外部穿透工具只需转发此端口。' })
       )
     ),
     el('div', { className: 'grid-2' },
@@ -384,17 +383,7 @@ export function renderNetworkView(root, ctx) {
       el('div', { className: 'field' },
         el('label', { for: 'cfgMcpPort', text: 'MCP 监听端口' }),
         mcpPortInput,
-        el('div', { className: 'hint', text: '默认 8766；填 0 表示自动分配随机端口。修改后需重启 MCP。' })
-      ),
-      el('div', { className: 'field' },
-        el('label', { for: 'cfgPanelHost', text: '管理后台监听地址（仅限本机）' }),
-        panelHostSelect,
-        el('div', { className: 'hint', text: '安全限制：后台仅允许本机地址，不可公网暴露。修改后需重启程序。' })
-      ),
-      el('div', { className: 'field' },
-        el('label', { for: 'cfgPanelPort', text: '管理后台端口' }),
-        panelPortInput,
-        el('div', { className: 'hint', text: '默认 18765，不能与 MCP 端口冲突。修改后需重启程序。' })
+        el('div', { className: 'hint', text: '默认 8766；填 0 表示自动分配随机端口。' })
       ),
       el('div', { className: 'field' },
         el('label', { for: 'cfgMaxBodyMb', text: '最大请求体（MB）' }),

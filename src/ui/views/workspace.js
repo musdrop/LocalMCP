@@ -95,7 +95,7 @@ export function renderWorkspaceView(root, ctx) {
                 wsInput.value = chosen;
                 try {
                   await ctx.api('POST', '/api/workspace', { workspace: chosen });
-                  ctx.toast('工作区已热切换', 'ok');
+                  ctx.toast('工作区已切换并立即生效', 'ok');
                   await ctx.refresh();
                 } catch (err) {
                   ctx.toast(err.message, 'err');
@@ -112,7 +112,7 @@ export function renderWorkspaceView(root, ctx) {
               if (!target) { ctx.toast('请输入目录路径', 'warn'); return; }
               try {
                 await ctx.api('POST', '/api/workspace', { workspace: target });
-                ctx.toast('工作区已热切换', 'ok');
+                ctx.toast('工作区已切换并立即生效', 'ok');
                 await ctx.refresh();
               } catch (err) {
                 ctx.toast(err.message, 'err');

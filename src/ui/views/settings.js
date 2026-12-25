@@ -1,8 +1,9 @@
 // System & Configuration view:
 //   1. Console Preferences (instant toggles moved out of Network view)
-//   2. Audit Logging Settings (instant toggle + inline cap save)
-//   3. Environment Diagnostics (Doctor)
-//   4. Raw config.json Import / Export / Editor (dirty-tracked save)
+//   2. Admin Panel Listening Port (requires restarting admin console)
+//   3. Audit Logging Settings (instant toggle + inline cap save)
+//   4. Environment Diagnostics (Doctor)
+//   5. Raw config.json Import / Export / Editor (dirty-tracked save)
 
 import { el, downloadTextFile, createSettingRow, createEffectBadge, bindDirtyForm } from '../api.js';
 
@@ -55,6 +56,60 @@ export function renderSettingsView(root, ctx) {
       )
     ),
     el('div', { className: 'setting-list' }, persistRow.row, autoOpenRow.row)
+  );
+
+  // ---- Card 1.5: Admin Panel Port (Restart Management Console only) ----
+  const panelPortInput = el('input', {
+    id: 'cfgPanelPort',
+    type: 'number',
+    min: 0,
+    max: 65535,
+    value: cfg.panel.port,
+  });
+  const btnSavePanelPort = el('button', {
+    className: 'btn primary',
+    type: 'button',
+    text: '保存端口',
+    onClick: async () => {
+      try {
+        await ctx.api('POST', '/api/config', { panel: { port: Number(panelPortInput.value) } });
+        ctx.toast('管理后台端口已保存，请重启管理后台后生效', 'warn');
+        await ctx.refresh();
+      } catch (err) {
+        ctx.toast(err.message, 'err');
+      }
+    },
+  });
+  const panelPortHint = el('span', { className: 'muted-sm' });
+  bindDirtyForm({
+    controls: [panelPortInput],
+    getSnapshot: () => Number(panelPortInput.value),
+    buttons: [btnSavePanelPort],
+    hintEl: panelPortHint,
+    cleanText: '固定监听本机 127.0.0.1（仅本机可访问），默认 18765，不可与 MCP 端口相同。',
+    dirtyText: '端口已修改，保存后需重启管理后台生效',
+  });
+
+  const panelPortCard = el('section', { className: 'card' },
+    el('div', { className: 'card-head' },
+      el('div', { className: 'card-head-main' },
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: '管理后台监听端口' }),
+          createEffectBadge('restart-panel')
+        ),
+        el('p', { className: 'card-desc', text: '更改后需重启管理后台才会使用新端口，不影响 MCP 服务配置。' })
+      )
+    ),
+    el('div', { className: 'stack' },
+      el('div', { className: 'inline-save-row' },
+        el('div', { className: 'field' },
+          el('label', { for: 'cfgPanelPort', text: '监听端口（固定绑定本机 127.0.0.1）' }),
+          panelPortInput
+        ),
+        btnSavePanelPort
+      ),
+      panelPortHint
+    )
   );
 
   // ---- Card 2: Audit Logging Preferences (Instant toggle + inline cap save) ----
@@ -271,6 +326,6 @@ export function renderSettingsView(root, ctx) {
     el('div', { className: 'card-foot' }, rawHint, btnSaveRaw)
   );
 
-  root.replaceChildren(consolePrefsCard, logCard, diagCard, configCard);
+  root.replaceChildren(consolePrefsCard, panelPortCard, logCard, diagCard, configCard);
   runDiag();
 }

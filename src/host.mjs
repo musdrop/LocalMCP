@@ -1167,13 +1167,14 @@ export async function startLocalMcpHost(options = {}) {
 
   // Start Control Plane HTTP server (always loopback-only)
   const panelHost = config.panel.host || '127.0.0.1';
+  const panelUrlHost = panelHost.includes(':') ? `[${panelHost}]` : panelHost;
   const configuredPanelPort = config.panel.port;
 
   panelServer = http.createServer(async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
     let urlObj;
     try {
-      urlObj = new URL(req.url || '/', `http://${panelHost}:${panelPort || 80}`);
+      urlObj = new URL(req.url || '/', `http://${panelUrlHost}:${panelPort || 80}`);
     } catch (_) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: { code: 'BAD_URL', message: 'Invalid request URL' } }));
@@ -1193,7 +1194,7 @@ export async function startLocalMcpHost(options = {}) {
       panelServer.removeListener('error', onErr);
       const addr = panelServer.address();
       panelPort = (addr && typeof addr === 'object') ? addr.port : configuredPanelPort;
-      panelBaseUrl = `http://${panelHost}:${panelPort}`;
+      panelBaseUrl = `http://${panelUrlHost}:${panelPort}`;
       appliedPanelConfig = JSON.parse(JSON.stringify(config));
       resolve();
     });

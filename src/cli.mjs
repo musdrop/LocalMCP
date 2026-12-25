@@ -30,8 +30,8 @@ LocalMCP Workspace v${VERSION} — 本地管理后台 + 可配置公网发布（
   localmcp use [目录]               热切换运行中实例的工作区（同步保存到 config.json）
   localmcp mode <readonly|write|full> [--ttl <分钟>]
                                     热切换权限模式（可附 --ttl 到期自动回退只读）
-  localmcp sandbox <on|off> [--ttl <分钟>]   临时开关路径沙箱（仅本次运行有效，重启程序自动恢复）
-  localmcp sensitive <on|off> [--ttl <分钟>] 临时开关敏感路径过滤（仅本次运行有效，重启程序自动恢复）
+  localmcp sandbox <on|off> [--ttl <分钟>]   临时开关路径沙箱（仅本次运行有效，重启管理后台后自动恢复）
+  localmcp sensitive <on|off> [--ttl <分钟>] 临时开关敏感路径过滤（仅本次运行有效，重启管理后台后自动恢复）
   localmcp reconnect                请求运行中实例立即重连托管隧道
   localmcp doctor [--json]          自检 Node、工作区、配置、状态目录与运行实例
   localmcp help                     显示帮助
@@ -563,9 +563,9 @@ async function cmdProtection(opts, stateDir, feature) {
   const res = await adminApi(runtime, 'POST', '/api/protection', body);
   const d = res.data;
   if (feature === 'sandbox') {
-    console.log(`路径沙箱已${d.sandboxEnabled ? '开启' : '关闭（仅本次运行有效，重启 LocalMCP 程序后自动恢复）'}。${d.sandboxEnabled ? '' : ' 文件工具现在可以访问任意本机路径（仍受敏感过滤约束，除非也已关闭）。'}`);
+    console.log(`路径沙箱已${d.sandboxEnabled ? '开启' : '关闭（仅本次运行有效，重启管理后台后自动恢复）'}。${d.sandboxEnabled ? '' : ' 文件工具现在可以访问任意本机路径（仍受敏感过滤约束，除非也已关闭）。'}`);
   } else {
-    console.log(`敏感路径过滤已${d.sensitiveFilter ? '开启' : '关闭（仅本次运行有效，重启 LocalMCP 程序后自动恢复）'}。${d.sensitiveFilter ? '' : ' 警告：网页 AI 现在可以读取 .env、私钥以及 LocalMCP 状态目录中的 Owner Token/OAuth 数据/管理令牌。'}`);
+    console.log(`敏感路径过滤已${d.sensitiveFilter ? '开启' : '关闭（仅本次运行有效，重启管理后台后自动恢复）'}。${d.sensitiveFilter ? '' : ' 警告：网页 AI 现在可以读取 .env、私钥以及 LocalMCP 状态目录中的 Owner Token/OAuth 数据/管理令牌。'}`);
   }
 }
 

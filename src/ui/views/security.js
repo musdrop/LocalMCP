@@ -21,7 +21,7 @@ export function renderSecurityView(root, ctx) {
 
   // ---- Card 1: Temporary Runtime Guards (Process-lifetime only) ----
   const ttlSelect = el('select', { id: 'secDisableTtl', className: 'client-mode-select', title: '临时关闭保护时的自动恢复时间' },
-    el('option', { value: '0', text: '关闭后：重启程序自动恢复' }),
+    el('option', { value: '0', text: '关闭后：重启管理后台自动恢复' }),
     el('option', { value: '15', text: '关闭后：15 分钟自动恢复' }),
     el('option', { value: '30', text: '关闭后：30 分钟自动恢复' }),
     el('option', { value: '60', text: '关闭后：60 分钟自动恢复' })
@@ -30,18 +30,18 @@ export function renderSecurityView(root, ctx) {
   const sandboxRow = createSettingRow({
     id: 'secSandboxToggle',
     title: '工作区路径沙箱',
-    desc: '限制文件读取、搜索与写入只能在当前工作区内操作。拨动立即生效；关闭状态不会写入配置文件，重启 LocalMCP 程序后自动恢复开启。',
+    desc: '限制文件读取、搜索与写入只能在当前工作区内操作。拨动立即生效；关闭状态不会写入配置文件，重启管理后台后自动恢复开启。',
     checked: st.sandboxEnabled,
     onChange: async () => {
       let ttlMinutes;
       if (!sandboxRow.input.checked) {
-        const ok = await ctx.confirm('确认临时关闭路径沙箱？', '关闭后文件工具将可访问工作区之外的任意本机路径。此关闭仅在当前 LocalMCP 运行期间有效，重启程序后自动恢复开启。');
+        const ok = await ctx.confirm('确认临时关闭路径沙箱？', '关闭后文件工具将可访问工作区之外的任意本机路径。此关闭仅在当前运行期间有效，重启管理后台后自动恢复开启。');
         if (!ok) { sandboxRow.input.checked = true; return; }
         ttlMinutes = Number(ttlSelect.value) || undefined;
       }
       try {
         await ctx.api('POST', '/api/protection', { sandbox: sandboxRow.input.checked, ...(ttlMinutes ? { ttlMinutes } : {}) });
-        ctx.toast(sandboxRow.input.checked ? '路径沙箱已开启' : '路径沙箱已临时关闭（重启程序后自动恢复）', sandboxRow.input.checked ? 'ok' : 'warn');
+        ctx.toast(sandboxRow.input.checked ? '路径沙箱已开启' : '路径沙箱已临时关闭（重启管理后台后自动恢复）', sandboxRow.input.checked ? 'ok' : 'warn');
         await ctx.refresh();
       } catch (err) {
         ctx.toast(err.message, 'err');
@@ -53,18 +53,18 @@ export function renderSecurityView(root, ctx) {
   const sensitiveRow = createSettingRow({
     id: 'secSensitiveToggle',
     title: '敏感路径与凭证过滤',
-    desc: '自动屏蔽 .env*、.git、.ssh、.aws、*.pem/*.key 与 LocalMCP 状态目录。拨动立即生效；关闭状态不会写入配置文件，重启 LocalMCP 程序后自动恢复开启。',
+    desc: '自动屏蔽 .env*、.git、.ssh、.aws、*.pem/*.key 与 LocalMCP 状态目录。拨动立即生效；关闭状态不会写入配置文件，重启管理后台后自动恢复开启。',
     checked: st.sensitiveFilter,
     onChange: async () => {
       let ttlMinutes;
       if (!sensitiveRow.input.checked) {
-        const ok = await ctx.confirm('高危操作：确认临时关闭敏感路径过滤？', '关闭后 .env、私钥以及状态目录中的令牌均可被网页 AI 读取。此关闭仅在当前 LocalMCP 运行期间有效，重启程序后自动恢复开启。');
+        const ok = await ctx.confirm('高危操作：确认临时关闭敏感路径过滤？', '关闭后 .env、私钥以及状态目录中的令牌均可被网页 AI 读取。此关闭仅在当前运行期间有效，重启管理后台后自动恢复开启。');
         if (!ok) { sensitiveRow.input.checked = true; return; }
         ttlMinutes = Number(ttlSelect.value) || undefined;
       }
       try {
         await ctx.api('POST', '/api/protection', { sensitiveFilter: sensitiveRow.input.checked, ...(ttlMinutes ? { ttlMinutes } : {}) });
-        ctx.toast(sensitiveRow.input.checked ? '敏感路径过滤已开启' : '敏感路径过滤已临时关闭（重启程序后自动恢复）', sensitiveRow.input.checked ? 'ok' : 'warn');
+        ctx.toast(sensitiveRow.input.checked ? '敏感路径过滤已开启' : '敏感路径过滤已临时关闭（重启管理后台后自动恢复）', sensitiveRow.input.checked ? 'ok' : 'warn');
         await ctx.refresh();
       } catch (err) {
         ctx.toast(err.message, 'err');
@@ -84,7 +84,7 @@ export function renderSecurityView(root, ctx) {
           className: 'card-desc',
           text: st.elevationExpiresAt && st.elevationExpiresAt > Date.now()
             ? `开关拨动后立即生效；当前临时放权剩余 ${formatRemaining(st.elevationExpiresAt)} 将自动恢复开启。`
-            : '开关拨动后立即生效，但关闭状态绝不保存到配置文件——只要关闭或重启 LocalMCP 程序就会自动恢复为开启。',
+            : '开关拨动后立即生效，但关闭状态绝不保存到配置文件——只要重启管理后台就会自动恢复为开启。',
         })
       ),
       el('div', { className: 'card-head-actions' }, ttlSelect)

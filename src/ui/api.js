@@ -157,9 +157,9 @@ export function createSettingRow({ id, title, desc, badge = null, checked = fals
 
 const EFFECT_BADGE_MAP = {
   instant: { cls: 'pill ok', text: '立即生效' },
-  runtime: { cls: 'pill warn', text: '仅本次运行有效 · 重启程序后恢复' },
+  runtime: { cls: 'pill warn', text: '仅本次运行有效 · 重启管理后台后恢复' },
   'restart-mcp': { cls: 'pill info', text: '修改后需重启 MCP' },
-  'restart-app': { cls: 'pill', text: '重启程序后生效' },
+  'restart-panel': { cls: 'pill', text: '修改后需重启管理后台' },
   helper: { cls: 'pill', text: '参考工具 · 非系统配置' },
 };
 

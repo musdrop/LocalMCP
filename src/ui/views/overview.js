@@ -206,8 +206,8 @@ export function renderOverviewView(root, ctx) {
   // Risk banner (only shown when a protection is lowered or workspace is broad)
   const risks = [];
   if (st.mode === 'full') risks.push('完整模式已开启（允许执行本机命令）');
-  if (!st.sandboxEnabled) risks.push('路径沙箱已临时关闭（重启 LocalMCP 程序后自动恢复）');
-  if (!st.sensitiveFilter) risks.push('敏感路径过滤已临时关闭（重启 LocalMCP 程序后自动恢复）');
+  if (!st.sandboxEnabled) risks.push('路径沙箱已临时关闭（重启管理后台后自动恢复）');
+  if (!st.sensitiveFilter) risks.push('敏感路径过滤已临时关闭（重启管理后台后自动恢复）');
   if (cfg.mcp && cfg.mcp.authEnabled === false) risks.push('MCP 认证已关闭');
   if (st.workspaceWarning) risks.push(st.workspaceWarning);
   if (st.elevationExpiresAt && st.elevationExpiresAt > Date.now()) {
@@ -262,7 +262,7 @@ export function renderOverviewView(root, ctx) {
       if (!next || next === st.workspaceRoot) return;
       try {
         await ctx.api('POST', '/api/workspace', { workspace: next });
-        ctx.toast('已热切换工作区', 'ok');
+        ctx.toast('工作区已切换并立即生效', 'ok');
         await ctx.refresh();
       } catch (err) {
         ctx.toast(err.message, 'err');
@@ -276,7 +276,7 @@ export function renderOverviewView(root, ctx) {
 
   const metrics = el('section', { className: 'grid-4' },
     el('div', { className: 'stat-card' },
-      el('div', { className: 'stat-label', text: '端口（MCP / 面板）' }),
+      el('div', { className: 'stat-label', text: '端口（MCP / 管理后台）' }),
       el('div', { className: 'stat-value mono', text: `${running ? mcp.port : (cfg.mcp ? cfg.mcp.port : 8766)} / ${st.panelPort}` }),
       el('div', { className: 'stat-sub', text: running ? `已连接客户端 ${mcp.activeSessions || 0}${paused ? ' · 已暂停' : ''}` : 'MCP 未启动' })
     ),
