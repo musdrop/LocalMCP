@@ -38,38 +38,6 @@ export function renderOverviewView(root, ctx) {
       : el('span', { className: 'pill', text: '已停止' }));
 
   const actions = el('div', { className: 'card-head-actions' },
-    !running
-      ? el('button', {
-          id: 'btnOverviewStart',
-          className: 'btn primary sm',
-          type: 'button',
-          text: '启动 MCP',
-          onClick: () => ctx.controlMcp('start'),
-        })
-      : [
-          el('button', {
-            id: 'btnOverviewPause',
-            className: 'btn sm',
-            type: 'button',
-            text: paused ? '恢复响应' : '暂停',
-            title: '暂停对外响应但不关闭托管隧道（保留随机公网 URL）',
-            onClick: () => ctx.pauseOrResumeMcp(),
-          }),
-          el('button', {
-            id: 'btnOverviewRestart',
-            className: 'btn sm',
-            type: 'button',
-            text: '重启',
-            onClick: () => ctx.controlMcp('restart'),
-          }),
-          el('button', {
-            id: 'btnOverviewStop',
-            className: 'btn danger-ghost sm',
-            type: 'button',
-            text: '停止',
-            onClick: () => ctx.controlMcp('stop'),
-          }),
-        ],
     tunnel.managed && running
       ? el('button', {
           id: 'btnReconnect',
@@ -134,12 +102,6 @@ export function renderOverviewView(root, ctx) {
                 ctx.toast(err.message, 'err');
               }
             },
-          }),
-          el('button', {
-            className: 'btn sm',
-            type: 'button',
-            text: '配置固定域名',
-            onClick: () => ctx.navigate('network'),
           })
         ))
     : null;
@@ -147,15 +109,15 @@ export function renderOverviewView(root, ctx) {
   const connectorBar = el('div', { className: 'connector-bar' },
     el('div', { className: 'btn-row' },
       el('span', { className: 'muted-sm', text: '网页 AI 连接器直达：' }),
-      el('a', { className: 'btn sm', href: 'https://gemini.google.com/customize/connectors', target: '_blank', rel: 'noopener noreferrer', text: 'Gemini ↗' }),
-      el('a', { className: 'btn sm', href: 'https://claude.ai/settings/connectors', target: '_blank', rel: 'noopener noreferrer', text: 'Claude ↗' }),
-      el('a', { className: 'btn sm', href: 'https://chatgpt.com/#settings/Connectors', target: '_blank', rel: 'noopener noreferrer', text: 'ChatGPT ↗' })
+      el('a', { className: 'btn sm', href: 'https://gemini.google.com/customize/connectors', target: '_blank', rel: 'noopener noreferrer', text: 'Gemini' }),
+      el('a', { className: 'btn sm', href: 'https://claude.ai/settings/connectors', target: '_blank', rel: 'noopener noreferrer', text: 'Claude' }),
+      el('a', { className: 'btn sm', href: 'https://chatgpt.com/#settings/Connectors', target: '_blank', rel: 'noopener noreferrer', text: 'ChatGPT' })
     ),
     el('button', {
       id: 'btnCopyStarterPrompt',
       className: 'btn sm',
       type: 'button',
-      text: '📋 复制 AI 开场提示词',
+      text: '复制 AI 开场提示词',
       onClick: async () => {
         try {
           const data = await ctx.api('GET', '/api/starter-prompt');
@@ -442,7 +404,7 @@ export function renderOverviewView(root, ctx) {
                     ? el('button', {
                         className: 'btn danger-ghost sm',
                         type: 'button',
-                        text: '⏪ 一键回滚此修改',
+                        text: '回滚此次修改',
                         onClick: (e) => {
                           e.stopPropagation();
                           ctx.restoreSnapshot(item.snapshotId);

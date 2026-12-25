@@ -394,7 +394,7 @@ export function renderNetworkView(root, ctx) {
       el('span', { className: 'muted-sm', text: '端口与公网配置变更将在启动或重启 MCP 后生效。' }),
       el('div', { className: 'btn-row' },
         el('button', { id: 'btnSaveNetwork', className: 'btn', type: 'button', text: '仅保存配置', onClick: () => saveNetwork(false) }),
-        el('button', { id: 'btnSaveAndRestart', className: 'btn primary', type: 'button', text: '保存并重启 MCP', onClick: () => saveNetwork(true) })
+        el('button', { id: 'btnSaveAndRestart', className: 'btn primary', type: 'button', text: ctx.status.mcp && ctx.status.mcp.running ? '保存并重启 MCP' : '保存并启动 MCP', onClick: () => saveNetwork(true) })
       )
     )
   );

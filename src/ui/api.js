@@ -308,7 +308,7 @@ export function openLocalFolderPicker(ctx, { initialPath = '', onSelect } = {}) 
           className: 'btn sm',
           type: 'button',
           disabled: !data.parent,
-          text: '↑ 上级目录',
+          text: '上级目录',
           onClick: () => data.parent && loadDir(data.parent),
         }),
         data.home
@@ -343,7 +343,10 @@ export function openLocalFolderPicker(ctx, { initialPath = '', onSelect } = {}) 
               className: 'dir-item',
               onClick: () => loadDir(entry.path),
             },
-              el('span', { className: 'dir-item-name', text: `📁 ${entry.name}` }),
+              el('span', { className: 'dir-item-main' },
+                el('span', { className: 'nav-icon', 'aria-hidden': 'true' }, createIcon('folder')),
+                el('span', { className: 'dir-item-name', text: entry.name })
+              ),
               entry.isGitRepo ? el('span', { className: 'pill ok', text: 'Git' }) : null
             ))
           : el('div', { className: 'empty-state', text: '此目录下没有子文件夹，可直接点击下方「设为当前工作区」。' })

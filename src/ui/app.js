@@ -291,7 +291,7 @@ function renderLiveBanners() {
     actBar.replaceChildren();
   } else {
     actBar.replaceChildren(
-      el('span', { className: 'muted-sm', text: `⚡ 正在执行 (${active.length})：` }),
+      el('span', { className: 'muted-sm', text: `正在执行 (${active.length})：` }),
       ...active.map((c) => el('span', { className: 'activity-chip' },
         el('span', { className: 'pulse-dot' }),
         el('span', { className: 'mono', text: `${c.tool}` }),
@@ -454,7 +454,7 @@ async function triggerKillSwitch() {
   try {
     const res = await apiRequest('POST', '/api/mcp/kill-switch', {});
     if (res && res.status) state.status = res.status;
-    toast(`🚨 已熔断：中止 ${res.aborted || 0} 个任务并切回只读模式`, 'warn');
+    toast(`已熔断：中止 ${res.aborted || 0} 个任务并切回只读模式`, 'warn');
     syncGlobalChrome();
     renderCurrentView();
   } catch (err) {

@@ -536,8 +536,8 @@ function renderApprovalPage({
       <div class="row"><span class="label">${isZh ? '安全校验' : 'Security'}</span><span class="val">${escapeHtml(pkceLabel)}</span></div>
     </div>
     <div class="panel-tip" id="panelTip">${isZh
-      ? '💡 快捷方式：你也可以直接在本机 LocalMCP 管理后台顶部横幅点击「一键批准」，本页将自动跳转，无需复制粘贴令牌。'
-      : '💡 Tip: You can also click "One-Click Approve" in your local LocalMCP Admin Panel — this page will redirect automatically without pasting the token.'}</div>
+      ? '快捷方式：你也可以直接在本机 LocalMCP 管理后台顶部横幅点击「一键批准」，本页将自动跳转，无需复制粘贴令牌。'
+      : 'Tip: You can also click "One-Click Approve" in your local LocalMCP Admin Panel — this page will redirect automatically without pasting the token.'}</div>
     <form method="POST" action="/oauth/authorize">
       <input type="hidden" name="nonce" value="${escapeHtml(nonce)}">
       <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">

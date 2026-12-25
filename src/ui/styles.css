@@ -1029,6 +1029,7 @@ table.data-table tbody tr:hover td { background: var(--bg); }
 }
 .dir-item:last-child { border-bottom: 0; }
 .dir-item:hover { background: var(--surface-hover); }
+.dir-item-main { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .dir-item-name { font-family: var(--mono); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .client-mode-select {
   height: 28px;

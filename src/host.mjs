@@ -1053,7 +1053,7 @@ export async function startLocalMcpHost(options = {}) {
         if (mcpServer) mcpServer.setPaused(true);
         clearElevationTimer();
         updateConfig({ workspace: { mode: 'readonly', sandbox: true, sensitiveFilter: true } }, { persist: true });
-        pushLog('security', 'warn', `🚨 已触发紧急熔断：暂停 MCP、中止 ${aborted} 个在途任务、拒绝 ${denied} 个待审批请求并降级至只读安全模式`);
+        pushLog('security', 'warn', `已触发紧急熔断：暂停 MCP、中止 ${aborted} 个在途任务、拒绝 ${denied} 个待审批请求并降级至只读安全模式`);
         const st = buildFullStatus();
         broadcastEvent('status', st);
         return { aborted, denied, status: st };

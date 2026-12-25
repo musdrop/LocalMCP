@@ -58,7 +58,7 @@ export function renderLogsView(root, ctx) {
         el('td', null,
           el('div', { className: 'mono break-all', text: item.argsSummary || '—' }),
           item.errorMessage ? el('div', { className: 'field-error', text: `${item.errorCode || 'ERROR'}: ${item.errorMessage}` }) : null,
-          hasDetail ? el('div', { className: 'muted-sm', text: isOpen ? '▾ 点击收起详情' : `▸ 点击查看${item.diffPreview ? ' Diff' : ''}${item.outputId ? ' 命令输出' : ''}${item.snapshotId ? ' / 回滚' : ''}` }) : null
+          hasDetail ? el('div', { className: 'muted-sm', text: isOpen ? '点击收起详情' : `点击查看${item.diffPreview ? ' Diff' : ''}${item.outputId ? ' 命令输出' : ''}${item.snapshotId ? ' / 回滚' : ''}` }) : null
         ),
         el('td', { className: 'cell-nowrap', text: `${item.durationMs ?? 0}ms` }),
         el('td', { className: 'col-right cell-nowrap' },
@@ -91,7 +91,7 @@ export function renderLogsView(root, ctx) {
                     ? el('button', {
                         className: 'btn danger-ghost sm',
                         type: 'button',
-                        text: '⏪ 一键回滚此次修改',
+                        text: '回滚此次修改',
                         onClick: (e) => {
                           e.stopPropagation();
                           ctx.restoreSnapshot(item.snapshotId);
@@ -180,7 +180,7 @@ export function renderLogsView(root, ctx) {
                 el('button', {
                   className: 'btn danger-ghost sm',
                   type: 'button',
-                  text: '⏪ 回滚此快照',
+                  text: '回滚此快照',
                   onClick: async () => {
                     const done = await ctx.restoreSnapshot(snap.id);
                     if (done) loadSnapshotsView();
