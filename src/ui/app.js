@@ -1,6 +1,6 @@
 // LocalMCP Admin Dashboard main application shell, router, icons, theme, and MCP lifecycle controls.
 
-import { apiRequest, readStoredToken, saveStoredToken, el, createIcon, copyText, renderDiffBlock, formatRemaining, openLocalFolderPicker } from './api.js';
+import { apiRequest, readStoredToken, saveStoredToken, el, createIcon, copyText, renderDiffBlock, formatRemaining, openLocalFolderPicker, pendingFieldLabel } from './api.js';
 import { renderOverviewView } from './views/overview.js';
 import { renderNetworkView } from './views/network.js';
 import { renderWorkspaceView } from './views/workspace.js';
@@ -11,18 +11,19 @@ import { renderSettingsView } from './views/settings.js';
 
 const ROUTES = {
   overview: { title: '总览', subtitle: 'MCP 运行状态、接入地址与关键指标', render: renderOverviewView },
-  network: { title: '网络与公网发布', subtitle: '本地监听端口、外部 FRP / 反向代理与连通性检测', render: renderNetworkView },
-  workspace: { title: '工作区与工具', subtitle: '目录热切换、权限模式与单工具细粒度控制', render: renderWorkspaceView },
-  security: { title: '安全与防护', subtitle: '路径沙箱、敏感过滤、认证策略与命令保护', render: renderSecurityView },
+  network: { title: '网络与公网发布', subtitle: '公网发布方式、穿透连通性自检与本地监听端口', render: renderNetworkView },
+  workspace: { title: '工作区与工具', subtitle: '工作区目录、权限模式与单工具开关（均立即生效）', render: renderWorkspaceView },
+  security: { title: '安全与防护', subtitle: '临时运行防护、本地人工审批、写前快照与敏感路径过滤', render: renderSecurityView },
   oauth: { title: 'OAuth 与凭证', subtitle: '已授权客户端管理、Owner Token 与管理令牌', render: renderOAuthView },
-  logs: { title: '日志与审计', subtitle: '工具调用审计检索与服务运行日志', render: renderLogsView },
-  settings: { title: '系统与配置', subtitle: '环境自检与本地 config.json 导入导出', render: renderSettingsView },
+  logs: { title: '日志、审计与快照', subtitle: '工具调用审计、代码 Diff 与写前快照一键回滚', render: renderLogsView },
+  settings: { title: '系统与配置', subtitle: '环境自检、管理后台偏好、审计日志与配置文件管理', render: renderSettingsView },
 };
 
 const $ = (id) => document.getElementById(id);
 
 const state = {
   route: 'overview',
+  routeParams: {},
   status: null,
   busy: false,
   pollTimer: null,
@@ -157,7 +158,7 @@ function syncGlobalChrome() {
   const pendingBanner = $('pendingBanner');
   if (running && pendingMcp.length > 0) {
     $('pendingBannerTitle').textContent = `有 ${pendingMcp.length} 项配置更改尚未生效`;
-    $('pendingBannerText').textContent = `字段：${pendingMcp.join(', ')}`;
+    $('pendingBannerText').textContent = `等待重启 MCP 生效：${pendingMcp.map(pendingFieldLabel).join('、')}`;
     pendingBanner.hidden = false;
   } else {
     pendingBanner.hidden = true;
@@ -344,15 +345,24 @@ async function restoreSnapshotWithConfirm(snapshotId) {
 
 function parseRouteFromHash() {
   const hash = location.hash || '';
-  const m = /#\/([a-z0-9_-]+)/i.exec(hash);
+  const m = /#\/([a-z0-9_-]+)(?:\?([^#]*))?/i.exec(hash);
   const candidate = m ? m[1].toLowerCase() : 'overview';
-  return ROUTES[candidate] ? candidate : 'overview';
+  const route = ROUTES[candidate] ? candidate : 'overview';
+  const params = {};
+  if (m && m[2]) {
+    const sp = new URLSearchParams(m[2]);
+    for (const [k, v] of sp.entries()) params[k] = v;
+  }
+  return { route, params };
 }
 
-function navigate(routeName) {
+function navigate(routeName, params = {}) {
   const target = ROUTES[routeName] ? routeName : 'overview';
-  if (location.hash !== `#/${target}`) {
-    location.hash = `#/${target}`;
+  const qs = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== null && v !== '')).toString();
+  const nextHash = qs ? `#/${target}?${qs}` : `#/${target}`;
+  state.routeParams = { ...(params || {}) };
+  if (location.hash !== nextHash) {
+    location.hash = nextHash;
   } else {
     state.route = target;
     renderCurrentView();
@@ -361,6 +371,8 @@ function navigate(routeName) {
 }
 
 function renderCurrentView() {
+  const parsed = parseRouteFromHash();
+  state.routeParams = parsed.params;
   const def = ROUTES[state.route] || ROUTES.overview;
   $('pageTitle').textContent = def.title;
   $('pageSubtitle').textContent = def.subtitle;
@@ -372,6 +384,7 @@ function renderCurrentView() {
   if (!state.status) return;
   const ctx = {
     status: state.status,
+    routeParams: { ...(state.routeParams || {}) },
     api: (method, pathname, body) => apiRequest(method, pathname, body),
     toast,
     confirm: confirmDialog,
@@ -554,9 +567,11 @@ async function connectEventStream() {
 function bindEvents() {
   window.addEventListener('hashchange', () => {
     readStoredToken();
-    const next = parseRouteFromHash();
-    if (next !== state.route) {
-      state.route = next;
+    const parsed = parseRouteFromHash();
+    const sameRoute = parsed.route === state.route && JSON.stringify(parsed.params) === JSON.stringify(state.routeParams);
+    if (!sameRoute) {
+      state.route = parsed.route;
+      state.routeParams = parsed.params;
       renderCurrentView();
     }
   });
@@ -612,7 +627,9 @@ async function boot() {
   mountNavIcons();
   initTheme();
   readStoredToken();
-  state.route = parseRouteFromHash();
+  const initialRoute = parseRouteFromHash();
+  state.route = initialRoute.route;
+  state.routeParams = initialRoute.params;
   bindEvents();
   const ok = await refresh({ rerender: true });
   if (ok) connectEventStream();

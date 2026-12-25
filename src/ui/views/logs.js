@@ -11,7 +11,18 @@ export function renderLogsView(root, ctx) {
     activeLogsAuditListener = null;
   }
 
-  let activeTab = 'audit';
+  const VALID_TABS = new Set(['audit', 'snapshots', 'host', 'tunnel']);
+  const reqTab = ctx.routeParams && ctx.routeParams.tab;
+  let activeTab = VALID_TABS.has(reqTab) ? reqTab : 'audit';
+  const switchTab = (nextTab) => {
+    if (!VALID_TABS.has(nextTab)) return;
+    activeTab = nextTab;
+    try {
+      const nextHash = nextTab === 'audit' ? '#/logs' : `#/logs?tab=${nextTab}`;
+      if (location.hash !== nextHash) history.replaceState(null, '', `${location.pathname}${nextHash}`);
+    } catch (_) { /* ignore */ }
+    renderActiveTab();
+  };
 
   const tabAudit = el('button', { className: 'subtab active', type: 'button', text: 'MCP 工具审计' });
   const tabSnapshots = el('button', { className: 'subtab', type: 'button', text: '写前快照回滚' });
@@ -284,10 +295,10 @@ export function renderLogsView(root, ctx) {
     }
   }
 
-  tabAudit.addEventListener('click', () => { activeTab = 'audit'; renderActiveTab(); });
-  tabSnapshots.addEventListener('click', () => { activeTab = 'snapshots'; renderActiveTab(); });
-  tabHost.addEventListener('click', () => { activeTab = 'host'; renderActiveTab(); });
-  tabTunnel.addEventListener('click', () => { activeTab = 'tunnel'; renderActiveTab(); });
+  tabAudit.addEventListener('click', () => switchTab('audit'));
+  tabSnapshots.addEventListener('click', () => switchTab('snapshots'));
+  tabHost.addEventListener('click', () => switchTab('host'));
+  tabTunnel.addEventListener('click', () => switchTab('tunnel'));
   toolFilter.addEventListener('change', loadAudit);
   okFilter.addEventListener('change', loadAudit);
   sourceFilter.addEventListener('change', loadHostLogs);

@@ -1,7 +1,7 @@
 // OAuth & Credentials view: authorized clients table with individual revoke,
 // Owner Token & persistent Admin Token management, and OAuth TTL settings.
 
-import { el, maskSecret, copyText, formatTime, saveStoredToken } from '../api.js';
+import { el, maskSecret, copyText, formatTime, saveStoredToken, createEffectBadge, bindDirtyForm } from '../api.js';
 
 export function renderOAuthView(root, ctx) {
   const st = ctx.status;
@@ -93,7 +93,7 @@ export function renderOAuthView(root, ctx) {
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
         el('h2', { className: 'card-title', text: '已授权 OAuth 客户端' }),
-        el('p', { className: 'card-desc', text: '查看并按客户端粒度吊销已连接的网页 AI 授权。' })
+        el('p', { className: 'card-desc', text: '切换客户端权限上限或点击吊销均立即生效，无需重启。' })
       ),
       el('div', { className: 'card-head-actions' },
         el('button', {
@@ -157,7 +157,7 @@ export function renderOAuthView(root, ctx) {
         type: 'button',
         text: '重新生成',
         onClick: async () => {
-          const ok = await ctx.confirm('重新生成 Owner Token？', '旧令牌立即失效，新令牌写入 owner-token.txt 并热生效。');
+          const ok = await ctx.confirm('重新生成 Owner Token？', '旧令牌立即失效，新令牌写入 owner-token.txt 并立即生效。');
           if (!ok) return;
           try {
             await ctx.api('POST', '/api/tokens/rotate-owner', { revokeOAuth: false });
@@ -191,7 +191,7 @@ export function renderOAuthView(root, ctx) {
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
         el('h2', { className: 'card-title', text: '本地 Admin Token' }),
-        el('p', { className: 'card-desc', text: '持久化保存于 admin-token.txt（0600），仅用于本机控制面鉴权。' })
+        el('p', { className: 'card-desc', text: '保存于 admin-token.txt（0600），仅用于本机管理后台鉴权。' })
       )
     ),
     el('p', { className: 'muted-sm', text: `当前浏览器已缓存该令牌，可直接收藏 http://127.0.0.1:${st.panelPort}/panel 免密进入。` }),
@@ -223,11 +223,44 @@ export function renderOAuthView(root, ctx) {
   const refreshTtlInput = el('input', { id: 'cfgRefreshTtl', type: 'number', min: 300, max: 31536000, value: cfg.oauth.refreshTokenTtlSec });
   const authCodeTtlInput = el('input', { id: 'cfgAuthCodeTtl', type: 'number', min: 30, max: 600, value: cfg.oauth.authCodeTtlSec });
 
+  const btnSaveTtl = el('button', {
+    className: 'btn primary',
+    type: 'button',
+    text: '保存有效期',
+    onClick: async () => {
+      try {
+        await ctx.api('POST', '/api/config', {
+          oauth: {
+            accessTokenTtlSec: Number(accessTtlInput.value),
+            refreshTokenTtlSec: Number(refreshTtlInput.value),
+            authCodeTtlSec: Number(authCodeTtlInput.value),
+          },
+        });
+        ctx.toast('OAuth 有效期已保存并立即生效', 'ok');
+        await ctx.refresh();
+      } catch (err) {
+        ctx.toast(err.message, 'err');
+      }
+    },
+  });
+  const ttlHint = el('span', { className: 'muted-sm' });
+  bindDirtyForm({
+    controls: [accessTtlInput, refreshTtlInput, authCodeTtlInput],
+    getSnapshot: () => ({ a: Number(accessTtlInput.value), r: Number(refreshTtlInput.value), c: Number(authCodeTtlInput.value) }),
+    buttons: [btnSaveTtl],
+    hintEl: ttlHint,
+    cleanText: '默认：Access 3600s · Refresh 2592000s (30天) · Code 120s',
+    dirtyText: '有效期已修改，点击保存后立即生效',
+  });
+
   const ttlCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
-        el('h2', { className: 'card-title', text: 'OAuth 令牌有效期' }),
-        el('p', { className: 'card-desc', text: '保存即热生效，作用于后续新签发的授权码与令牌。' })
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: 'OAuth 令牌有效期' }),
+          createEffectBadge('instant')
+        ),
+        el('p', { className: 'card-desc', text: '保存后立即生效，作用于后续新签发的授权码与令牌。' })
       )
     ),
     el('div', { className: 'grid-3' },
@@ -236,27 +269,8 @@ export function renderOAuthView(root, ctx) {
       el('div', { className: 'field' }, el('label', { for: 'cfgAuthCodeTtl', text: '授权码有效期（秒）' }), authCodeTtlInput)
     ),
     el('div', { className: 'card-foot' },
-      el('span', { className: 'muted-sm', text: '默认：Access 3600s · Refresh 2592000s (30天) · Code 120s' }),
-      el('button', {
-        className: 'btn primary',
-        type: 'button',
-        text: '保存有效期',
-        onClick: async () => {
-          try {
-            await ctx.api('POST', '/api/config', {
-              oauth: {
-                accessTokenTtlSec: Number(accessTtlInput.value),
-                refreshTokenTtlSec: Number(refreshTtlInput.value),
-                authCodeTtlSec: Number(authCodeTtlInput.value),
-              },
-            });
-            ctx.toast('OAuth 有效期已保存', 'ok');
-            await ctx.refresh();
-          } catch (err) {
-            ctx.toast(err.message, 'err');
-          }
-        },
-      })
+      ttlHint,
+      btnSaveTtl
     )
   );
 

@@ -182,7 +182,7 @@ node src/cli.mjs mcp start
 | `localmcp status [--json]` | 查看实例实时状态（面板端口、MCP 状态、工作区、模式、公网地址） |
 | `localmcp use [目录]` | 热切换工作区并持久化至 `config.json`（支持 `~/xxx`） |
 | `localmcp mode <readonly\|write\|full> [--ttl <分钟>]` | 热切换权限模式（附 `--ttl` 到期自动恢复只读） |
-| `localmcp sandbox <on\|off>` / `localmcp sensitive <on\|off>` | 运行期临时开关两层安全保护（仅本次会话有效，绝不持久化，支持 `--ttl`） |
+| `localmcp sandbox <on\|off>` / `localmcp sensitive <on\|off>` | 运行期临时开关两层安全保护（仅本次运行有效，重启程序后自动恢复开启，支持 `--ttl`） |
 | `localmcp reconnect` | 立即重连内置托管隧道 |
 | `localmcp doctor [--json]` | 环境与运行实例一键自检 |
 | `localmcp help` / `localmcp version` | 查看帮助 / 版本号 |

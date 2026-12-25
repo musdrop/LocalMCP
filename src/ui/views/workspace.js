@@ -1,7 +1,7 @@
 // Workspace & Tools view: workspace path switching, presets, permission mode,
 // per-tool granular toggles, skipDirs and command timeout.
 
-import { el, createToggle } from '../api.js';
+import { el, createToggle, createEffectBadge, bindDirtyForm } from '../api.js';
 
 const MODE_CHOICES = [
   { id: 'readonly', title: '只读模式', desc: '仅列出目录、搜索、查找与读取文件，最安全。' },
@@ -66,8 +66,11 @@ export function renderWorkspaceView(root, ctx) {
   const wsCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
-        el('h2', { className: 'card-title', text: '工作区目录' }),
-        el('p', { className: 'card-desc', text: '切换根目录即时热生效并保存到 config.json。' })
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: '工作区目录' }),
+          createEffectBadge('instant')
+        ),
+        el('p', { className: 'card-desc', text: '切换目录后立即生效并保存到本地配置，无需重启 MCP。' })
       )
     ),
     el('div', { className: 'stack' },
@@ -129,8 +132,11 @@ export function renderWorkspaceView(root, ctx) {
   const modeCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
-        el('h2', { className: 'card-title', text: '权限模式' }),
-        el('p', { className: 'card-desc', text: '热生效，变更立即反映到 MCP tools/list。' })
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: '权限模式' }),
+          createEffectBadge('instant')
+        ),
+        el('p', { className: 'card-desc', text: '点击卡片即刻切换并生效，无需重启服务。' })
       )
     ),
     el('div', { className: 'choice-grid-3' },
@@ -209,8 +215,11 @@ export function renderWorkspaceView(root, ctx) {
   const toolsCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
-        el('h2', { className: 'card-title', text: '单工具开关' }),
-        el('p', { className: 'card-desc', text: '按工具粒度精细启停，保存即热生效。' })
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: '单工具开关' }),
+          createEffectBadge('instant')
+        ),
+        el('p', { className: 'card-desc', text: '按工具粒度精细启停，拨动开关即刻生效并保存。' })
       )
     ),
     el('div', { className: 'table-wrap' }, toolTable)
@@ -232,11 +241,40 @@ export function renderWorkspaceView(root, ctx) {
     value: ws.commandTimeoutMs || 30000,
   });
 
+  const btnSaveParams = el('button', {
+    className: 'btn primary',
+    type: 'button',
+    text: '保存参数',
+    onClick: async () => {
+      const skipDirs = skipDirsInput.value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+      const commandTimeoutMs = Number(cmdTimeoutInput.value) || 30000;
+      try {
+        await ctx.api('POST', '/api/config', { workspace: { skipDirs, commandTimeoutMs } });
+        ctx.toast('扫描与执行参数已保存并立即生效', 'ok');
+        await ctx.refresh();
+      } catch (err) {
+        ctx.toast(err.message, 'err');
+      }
+    },
+  });
+  const paramsHint = el('span', { className: 'muted-sm' });
+  bindDirtyForm({
+    controls: [skipDirsInput, cmdTimeoutInput],
+    getSnapshot: () => ({ skipDirs: skipDirsInput.value.trim(), timeout: Number(cmdTimeoutInput.value) }),
+    buttons: [btnSaveParams],
+    hintEl: paramsHint,
+    cleanText: '超时范围 1000–300000 毫秒；保存后立即生效。',
+    dirtyText: '参数已修改，点击保存后立即生效',
+  });
+
   const paramsCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
-        el('h2', { className: 'card-title', text: '扫描与执行参数' }),
-        el('p', { className: 'card-desc', text: '控制遍历忽略目录及命令默认超时。' })
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: '扫描与执行参数' }),
+          createEffectBadge('instant')
+        ),
+        el('p', { className: 'card-desc', text: '控制遍历忽略目录及命令默认超时，保存后立即生效。' })
       )
     ),
     el('div', { className: 'grid-2' },
@@ -250,23 +288,8 @@ export function renderWorkspaceView(root, ctx) {
       )
     ),
     el('div', { className: 'card-foot' },
-      el('span', { className: 'muted-sm', text: '范围 1000–300000 毫秒，热生效。' }),
-      el('button', {
-        className: 'btn primary',
-        type: 'button',
-        text: '保存参数',
-        onClick: async () => {
-          const skipDirs = skipDirsInput.value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
-          const commandTimeoutMs = Number(cmdTimeoutInput.value) || 30000;
-          try {
-            await ctx.api('POST', '/api/config', { workspace: { skipDirs, commandTimeoutMs } });
-            ctx.toast('执行参数已保存', 'ok');
-            await ctx.refresh();
-          } catch (err) {
-            ctx.toast(err.message, 'err');
-          }
-        },
-      })
+      paramsHint,
+      btnSaveParams
     )
   );
 

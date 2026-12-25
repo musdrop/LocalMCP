@@ -206,8 +206,8 @@ export function renderOverviewView(root, ctx) {
   // Risk banner (only shown when a protection is lowered or workspace is broad)
   const risks = [];
   if (st.mode === 'full') risks.push('完整模式已开启（允许执行本机命令）');
-  if (!st.sandboxEnabled) risks.push('路径沙箱已关闭（仅本次会话）');
-  if (!st.sensitiveFilter) risks.push('敏感路径过滤已关闭（仅本次会话）');
+  if (!st.sandboxEnabled) risks.push('路径沙箱已临时关闭（重启 LocalMCP 程序后自动恢复）');
+  if (!st.sensitiveFilter) risks.push('敏感路径过滤已临时关闭（重启 LocalMCP 程序后自动恢复）');
   if (cfg.mcp && cfg.mcp.authEnabled === false) risks.push('MCP 认证已关闭');
   if (st.workspaceWarning) risks.push(st.workspaceWarning);
   if (st.elevationExpiresAt && st.elevationExpiresAt > Date.now()) {
@@ -278,7 +278,7 @@ export function renderOverviewView(root, ctx) {
     el('div', { className: 'stat-card' },
       el('div', { className: 'stat-label', text: '端口（MCP / 面板）' }),
       el('div', { className: 'stat-value mono', text: `${running ? mcp.port : (cfg.mcp ? cfg.mcp.port : 8766)} / ${st.panelPort}` }),
-      el('div', { className: 'stat-sub', text: running ? `活跃会话 ${mcp.activeSessions || 0}${paused ? ' · 已暂停' : ''}` : 'MCP 待机中' })
+      el('div', { className: 'stat-sub', text: running ? `已连接客户端 ${mcp.activeSessions || 0}${paused ? ' · 已暂停' : ''}` : 'MCP 未启动' })
     ),
     el('div', { className: 'stat-card' },
       el('div', { className: 'stat-label', text: `权限模式 · 启用 ${(st.tools || []).length}/${(st.allToolNames || []).length || 14} 工具` }),
@@ -294,7 +294,6 @@ export function renderOverviewView(root, ctx) {
     ),
     el('div', { className: 'stat-card' },
       el('div', { className: 'stat-label', text: '当前工作区（快切）' }),
-      el('div', { className: 'stat-value mono', title: st.workspaceRoot, text: wsName }),
       el('div', { className: 'stat-inline-row' },
         wsQuickSelect,
         el('button', {
@@ -306,7 +305,7 @@ export function renderOverviewView(root, ctx) {
             onSelect: async (chosen) => {
               try {
                 await ctx.api('POST', '/api/workspace', { workspace: chosen });
-                ctx.toast('工作区已热切换', 'ok');
+                ctx.toast('工作区已切换并立即生效', 'ok');
                 await ctx.refresh();
               } catch (err) {
                 ctx.toast(err.message, 'err');
@@ -314,7 +313,8 @@ export function renderOverviewView(root, ctx) {
             },
           }),
         })
-      )
+      ),
+      el('div', { className: 'stat-sub mono', title: st.workspaceRoot, text: st.workspaceRoot || wsName })
     ),
     el('div', { className: 'stat-card' },
       el('div', { className: 'stat-label', text: 'OAuth 客户端 / 审批' }),

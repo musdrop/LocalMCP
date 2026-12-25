@@ -783,6 +783,14 @@ table.data-table tbody tr:hover td { background: var(--bg); }
 
 /* ---- Utilities ---- */
 .muted-sm { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.dirty-hint { color: var(--warn); font-weight: 600; }
+.inline-save-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.inline-save-row .field { flex: 0 1 260px; }
+.card-helper { background: var(--bg); border-style: dashed; }
+.helper-details { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 18px 22px; }
+.helper-summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.helper-summary::-webkit-details-marker { display: none; }
+.helper-body { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
 .cell-clip { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-nowrap { white-space: nowrap; }
 .break-all { word-break: break-all; }

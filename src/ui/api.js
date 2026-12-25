@@ -141,16 +141,76 @@ export function createToggle({ id, checked = false, onChange } = {}) {
   return { wrapper, input };
 }
 
-export function createSettingRow({ id, title, desc, checked = false, onChange }) {
+export function createSettingRow({ id, title, desc, badge = null, checked = false, onChange }) {
   const toggle = createToggle({ id, checked, onChange });
   const row = el('label', { className: 'setting-row' },
     el('div', { className: 'setting-meta' },
-      el('div', { className: 'setting-title', text: title }),
+      badge
+        ? el('div', { className: 'title-row' }, el('span', { className: 'setting-title', text: title }), badge)
+        : el('div', { className: 'setting-title', text: title }),
       desc ? el('div', { className: 'setting-desc', text: desc }) : null
     ),
     toggle.wrapper
   );
   return { row, input: toggle.input };
+}
+
+const EFFECT_BADGE_MAP = {
+  instant: { cls: 'pill ok', text: '立即生效' },
+  runtime: { cls: 'pill warn', text: '仅本次运行有效 · 重启程序后恢复' },
+  'restart-mcp': { cls: 'pill info', text: '修改后需重启 MCP' },
+  'restart-app': { cls: 'pill', text: '重启程序后生效' },
+  helper: { cls: 'pill', text: '参考工具 · 非系统配置' },
+};
+
+export function createEffectBadge(kind, customText) {
+  const def = EFFECT_BADGE_MAP[kind] || { cls: 'pill', text: customText || '' };
+  return el('span', { className: def.cls, text: customText || def.text });
+}
+
+const PENDING_FIELD_LABELS = {
+  'panel.host': '管理后台监听地址',
+  'panel.port': '管理后台监听端口',
+  'mcp.host': 'MCP 监听地址',
+  'mcp.port': 'MCP 监听端口',
+  'mcp.authEnabled': 'MCP 访问认证开关',
+  'mcp.maxBodyBytes': '最大请求体上限',
+  'mcp.maxSessions': '最大并发连接数',
+  'publishing.provider': '公网发布方式',
+  'publishing.publicBaseUrl': '公网访问基地址',
+  'publishing.forcePublicOrigin': 'OAuth 强制使用公网 Origin',
+  'publishing.cloudflared': 'Cloudflare 隧道设置',
+  'publishing.ssh': 'SSH 隧道设置',
+  'publishing.tailscale': 'Tailscale Funnel 设置',
+};
+
+export function pendingFieldLabel(field) {
+  return PENDING_FIELD_LABELS[field] || field;
+}
+
+/**
+ * Tracks unsaved changes on a group of form inputs, toggling button state & status text.
+ */
+export function bindDirtyForm({ controls = [], getSnapshot, buttons = [], hintEl = null, cleanText = '', dirtyText = '有未保存的更改' }) {
+  const initial = JSON.stringify(getSnapshot());
+  const sync = () => {
+    const dirty = JSON.stringify(getSnapshot()) !== initial;
+    for (const btn of buttons) {
+      if (btn) btn.disabled = !dirty;
+    }
+    if (hintEl) {
+      hintEl.textContent = dirty ? dirtyText : cleanText;
+      hintEl.classList.toggle('dirty-hint', dirty);
+    }
+    return dirty;
+  };
+  for (const node of controls) {
+    if (!node) continue;
+    node.addEventListener('input', sync);
+    node.addEventListener('change', sync);
+  }
+  sync();
+  return { sync };
 }
 
 export function maskSecret(token) {
