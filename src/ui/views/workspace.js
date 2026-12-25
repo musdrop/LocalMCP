@@ -14,26 +14,28 @@ import {
   bindDirtyForm,
   copyText,
 } from '../api.js';
+import { parseMcpServersJson } from '../mcp-json.js';
 
 const expandedSlotIds = new Set();
 let showNewSlotDrawer = false;
+let showImportJsonDrawer = false;
 const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 
 const KERNEL_CHOICES = [
   {
     id: 'builtin',
-    title: '内置本地工作区（默认）',
-    desc: '开箱即用的文件读写、搜索、Git 与终端工具（14 个内置工具，支持路径沙箱与写前快照）。',
+    title: '内置本地工作区',
+    desc: '开箱即用的 14 个文件读写、搜索、Git 与终端工具（支持路径沙箱与写前快照，适合手机/网页端远程访问本机）。',
   },
   {
     id: 'http',
     title: '外部 HTTP MCP 内核',
-    desc: '代理任意本机或内网 Streamable HTTP MCP 服务（推荐接入附带的 DSH 会话桥接插件）。',
+    desc: '公网化代理任意本机或内网 Streamable HTTP MCP 服务（可一键接入附带的 DSH 会话桥接插件）。',
   },
   {
     id: 'stdio',
     title: '外部 Stdio MCP 内核',
-    desc: '托管任意命令行 MCP 子进程（例如 dsh --profile cua-mcp、Playwright 或数据库 MCP）。',
+    desc: '托管任意本地命令行 MCP 子进程（如 SQLite、Playwright、Filesystem、DSH CUA 等），统一套上 OAuth 与治理护栏。',
   },
 ];
 
@@ -1359,7 +1361,162 @@ function buildSlotsCard(st, cfg, ctx) {
     text: showNewSlotDrawer ? '收起新建面板' : '+ 新增插槽',
   });
 
+  const btnImportJson = el('button', {
+    id: 'btnImportMcpJson',
+    className: showImportJsonDrawer ? 'btn primary sm' : 'btn sm',
+    type: 'button',
+    text: showImportJsonDrawer ? '收起 JSON 导入' : '导入 mcpServers JSON',
+  });
+
   const newDrawerHost = el('div');
+  const importDrawerHost = el('div');
+
+  function renderImportDrawer() {
+    btnImportJson.className = showImportJsonDrawer ? 'btn primary sm' : 'btn sm';
+    btnImportJson.textContent = showImportJsonDrawer ? '收起 JSON 导入' : '导入 mcpServers JSON';
+    if (!showImportJsonDrawer) {
+      importDrawerHost.replaceChildren();
+      importDrawerHost.hidden = true;
+      return;
+    }
+    importDrawerHost.hidden = false;
+    const existingIds = configuredSlots.map((s) => s.id);
+    let lastResult = null;
+
+    const jsonTextarea = el('textarea', {
+      id: 'importMcpJsonInput',
+      className: 'mono import-json-textarea',
+      rows: 7,
+      placeholder: '粘贴 Cursor / Claude Desktop / VS Code 的 mcpServers JSON，例如：\n{\n  "mcpServers": {\n    "sqlite": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-sqlite", "./app.db"] },\n    "local-api": { "url": "http://127.0.0.1:19876/mcp", "headers": { "Authorization": "Bearer xxx" } }\n  }\n}',
+    });
+    const overwriteCheck = el('input', { type: 'checkbox', checked: false });
+    const previewHost = el('div', { className: 'stack-sm' });
+    const btnDoImport = el('button', {
+      id: 'btnConfirmImportMcpJson',
+      className: 'btn primary sm',
+      type: 'button',
+      disabled: true,
+      text: '一键导入并热生效',
+    });
+
+    function refreshPreview() {
+      const raw = jsonTextarea.value.trim();
+      if (!raw) {
+        lastResult = null;
+        btnDoImport.disabled = true;
+        btnDoImport.textContent = '一键导入并热生效';
+        previewHost.replaceChildren();
+        return;
+      }
+      const res = parseMcpServersJson(raw, { existingSlotIds: existingIds, maxSlots: 16 });
+      lastResult = res;
+      const nodes = [];
+      if (res.errors.length > 0) {
+        nodes.push(el('div', { className: `banner ${res.ok ? 'warn' : 'danger'} banner-inline` },
+          el('div', { className: 'banner-body' },
+            el('strong', { text: res.ok ? '部分条目已跳过：' : '无法解析：' }),
+            el('span', { text: res.errors.join('；') })
+          )));
+      }
+      if (res.slots.length > 0) {
+        const overwrite = overwriteCheck.checked;
+        const actionable = res.slots.filter((item) => !item.conflict || overwrite);
+        nodes.push(el('div', { className: 'import-preview-list' },
+          res.slots.map((item) => {
+            const skippedByConflict = item.conflict && !overwrite;
+            return el('div', { className: `import-preview-row${skippedByConflict ? ' is-muted' : ''}` },
+              el('div', { className: 'btn-row' },
+                el('span', { className: 'slot-label', text: item.slot.label }),
+                el('span', { className: 'slot-route-chip', text: `/r/${item.slot.id}/mcp` }),
+                el('span', { className: 'pill', text: item.slot.kernel.type === 'http' ? 'HTTP' : 'Stdio' }),
+                item.conflict
+                  ? el('span', { className: overwrite ? 'pill warn' : 'pill', text: overwrite ? '覆盖同名' : '已存在（跳过）' })
+                  : el('span', { className: 'pill ok', text: '新增' })
+              ),
+              el('span', { className: 'overview-slot-url', title: item.summary, text: item.summary })
+            );
+          })
+        ));
+        btnDoImport.disabled = actionable.length === 0;
+        btnDoImport.textContent = actionable.length > 0
+          ? `一键导入 ${actionable.length} 个插槽并热生效`
+          : '无新插槽可导入（勾选覆盖可更新同名）';
+      } else {
+        btnDoImport.disabled = true;
+        btnDoImport.textContent = '一键导入并热生效';
+      }
+      previewHost.replaceChildren(...nodes);
+    }
+
+    jsonTextarea.addEventListener('input', refreshPreview);
+    overwriteCheck.addEventListener('change', refreshPreview);
+
+    btnDoImport.addEventListener('click', async () => {
+      if (!lastResult || !lastResult.ok) return;
+      const overwrite = overwriteCheck.checked;
+      const nextSlots = [...configuredSlots];
+      let added = 0;
+      let updated = 0;
+      for (const item of lastResult.slots) {
+        const idx = nextSlots.findIndex((s) => s.id === item.slot.id);
+        if (idx >= 0) {
+          if (!overwrite) continue;
+          nextSlots[idx] = item.slot;
+          updated += 1;
+        } else {
+          nextSlots.push(item.slot);
+          added += 1;
+        }
+      }
+      if (added === 0 && updated === 0) {
+        ctx.toast('没有可导入的插槽', 'warn');
+        return;
+      }
+      if (nextSlots.length > 16) {
+        ctx.toast('最多支持 16 个并行路由插槽，请精简后再导入', 'warn');
+        return;
+      }
+      btnDoImport.disabled = true;
+      try {
+        showImportJsonDrawer = false;
+        const parts = [];
+        if (added > 0) parts.push(`新增 ${added} 个`);
+        if (updated > 0) parts.push(`覆盖 ${updated} 个`);
+        await persistSlots(nextSlots, `已导入插槽（${parts.join('，')}）并立即热生效`);
+      } catch (err) {
+        showImportJsonDrawer = true;
+        ctx.toast(err.message, 'err');
+      } finally {
+        btnDoImport.disabled = false;
+      }
+    });
+
+    importDrawerHost.replaceChildren(
+      el('div', { className: 'slot-new-drawer import-json-drawer' },
+        el('div', { className: 'field' },
+          el('label', { for: 'importMcpJsonInput', text: '粘贴 mcpServers / servers JSON（兼容 Claude Desktop、Cursor、VS Code）' }),
+          jsonTextarea,
+          el('div', { className: 'hint', text: '自动识别 Stdio（command/args/env）与 Streamable HTTP（url/headers/Bearer Token），导入后立即可通过 /r/<slot>/mcp 经由公网隧道与 OAuth 访问。' })
+        ),
+        previewHost,
+        el('div', { className: 'slot-body-foot' },
+          el('label', { className: 'btn-row muted-sm', style: 'cursor:pointer' },
+            overwriteCheck,
+            el('span', { text: '允许覆盖同名插槽' })
+          ),
+          el('div', { className: 'btn-row' },
+            el('button', {
+              className: 'btn sm',
+              type: 'button',
+              text: '取消',
+              onClick: () => { showImportJsonDrawer = false; renderImportDrawer(); },
+            }),
+            btnDoImport
+          )
+        )
+      )
+    );
+  }
   function renderNewDrawer() {
     btnAddSlot.className = showNewSlotDrawer ? 'btn sm' : 'btn primary sm';
     btnAddSlot.textContent = showNewSlotDrawer ? '收起新建面板' : '+ 新增插槽';
@@ -1513,15 +1670,28 @@ function buildSlotsCard(st, cfg, ctx) {
   }
   btnAddSlot.addEventListener('click', () => {
     showNewSlotDrawer = !showNewSlotDrawer;
+    if (showNewSlotDrawer) {
+      showImportJsonDrawer = false;
+      renderImportDrawer();
+    }
     renderNewDrawer();
   });
+  btnImportJson.addEventListener('click', () => {
+    showImportJsonDrawer = !showImportJsonDrawer;
+    if (showImportJsonDrawer) {
+      showNewSlotDrawer = false;
+      renderNewDrawer();
+    }
+    renderImportDrawer();
+  });
   renderNewDrawer();
+  renderImportDrawer();
 
   let slotsBody;
   if (!configuredSlots.length) {
     slotsBody = el('div', {
       className: 'empty-state',
-      text: '尚未添加并行路由插槽。默认主内核服务于 /mcp；如需通过同一条隧道额外暴露其他本地目录、CUA 电脑操作或第三方 MCP，点击右上角「+ 新增插槽」即可热挂载。',
+      text: '尚未挂载并行路由插槽。你可以点击右上角「导入 mcpServers JSON」批量导入 Cursor / Claude / VS Code 的本地 MCP，或点击「+ 新增插槽」挂载任意 Stdio / HTTP MCP 与本地目录。',
     });
   } else {
     slotsBody = el('div', { className: 'slot-list' },
@@ -1806,8 +1976,8 @@ function buildSlotsCard(st, cfg, ctx) {
           text: '保留默认 /mcp 主内核的同时，按路径挂载额外目录或外部 MCP，共用同一条公网隧道与 OAuth 鉴权；增删改立即热生效，无需重启 MCP。',
         })
       ),
-      el('div', { className: 'card-head-actions' }, btnAddSlot)
+      el('div', { className: 'card-head-actions' }, btnImportJson, btnAddSlot)
     ),
-    el('div', { className: 'stack' }, newDrawerHost, slotsBody)
+    el('div', { className: 'stack' }, importDrawerHost, newDrawerHost, slotsBody)
   );
 }

@@ -26,6 +26,7 @@ const UI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const UI_ASSET_MAP = new Map([
   ['/ui/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
   ['/ui/api.js', { file: 'api.js', type: 'application/javascript; charset=utf-8' }],
+  ['/ui/mcp-json.js', { file: 'mcp-json.js', type: 'application/javascript; charset=utf-8' }],
   ['/ui/app.js', { file: 'app.js', type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/overview.js', { file: path.join('views', 'overview.js'), type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/network.js', { file: path.join('views', 'network.js'), type: 'application/javascript; charset=utf-8' }],

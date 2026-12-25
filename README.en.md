@@ -6,34 +6,36 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-> **Turn your local computer workspace into a public MCP server for Web AI (Gemini / ChatGPT / Claude).**
-> Unlock web-chat AI quotas that are normally trapped in the browser — for example, **Google AI Pro** includes both **Antigravity** (which can already work on local workspaces) and a separate **Gemini App (web chat)** quota. LocalMCP lets you put that Gemini App quota to work directly on your local files, codebases, and terminal.
+> **Zero-dependency Local MCP Public Gateway & Governance Hub.**
+> Publish any local `stdio` or `Streamable HTTP` MCP server over public HTTPS with built-in **OAuth 2.1, multi-slot parallel routing, client annotation policy, approvals, and audit logs** — ready for Web, Mobile, and Cloud AI (Gemini, Claude, ChatGPT, and any remote MCP client). Ships with a bundled 14-tool local workspace kernel and a DeepSeek Harness (DSH) session bridge plugin.
 
 ![LocalMCP Web Admin Console](docs/panel.png)
 
 ## Why LocalMCP?
 
-Many AI subscription bundles split your usage across separate surfaces, leaving a large **web-chat quota** stuck inside a browser tab with no access to your local machine:
+Even as desktop AI apps add native local folder access, a **desktop local-folder feature** and a **local MCP public gateway** solve fundamentally different problems:
 
-- **The core use case (e.g. Google AI Pro)**: A Google AI Pro subscription gives you two distinct allowances — **Antigravity** (which natively operates on local workspaces) and **Gemini App (web chat)** (which normally cannot touch local files). When you want to make full use of that Gemini App quota for real local engineering work, LocalMCP bridges the gap.
-- **Same value for ChatGPT & Claude on the web**: Put your existing ChatGPT Plus/Pro or Claude Free/Pro/Max web connectors to work directly on local repositories without paying extra API bills or copy-pasting code back and forth.
+| Capability | Desktop AI Native Local Folder | LocalMCP Gateway |
+|---|---|---|
+| **Remote / Cross-Device Access** (mobile app, web browser, remote workstation/server) | Local desktop app only | ✅ Any Web, Mobile, or Cloud Agent over public HTTPS |
+| **Publish Any Local `stdio` / `HTTP` MCP** (SQLite, Playwright, private tools, CUA) | Not a public MCP gateway | ✅ Paste `mcpServers` JSON to batch-mount slots at `/r/<slot>/mcp` |
+| **Unified Auth & Governance** (OAuth 2.1, per-client caps, annotation policy, audit) | Locked to one vendor app | ✅ Serve Gemini, Claude & ChatGPT from one gateway with read-only guardrails, approvals & kill-switch |
+| **Live Agent-to-Agent Session Bridge** (join a running local coding agent & terminal) | Static files only | ✅ Bundled `dsh-plugin` with multi-session pool & bidirectional Session Handoff |
 
-**LocalMCP** keeps it simple:
-1. Run one zero-dependency command on your computer to expose a chosen workspace as a **public HTTPS remote MCP server protected by OAuth 2.0** (via built-in tunnels or your own FRP / reverse proxy);
-2. Add the URL as a **custom MCP connector in Gemini / ChatGPT / Claude on the web**;
-3. Approve access with your local Owner Token, and let your web AI work directly on your machine:
-   - Explore project trees, search code, and read any source or documentation file;
-   - Make surgical single-file edits or transactional multi-file patches;
-   - Run local tests (`npm test`), build scripts, or `git` / `gh` CLI commands (when explicitly switched to `full` mode).
+**Three-Layer Design**:
+1. **Core Gateway**: Turn any local `stdio` or `Streamable HTTP` MCP into a public HTTPS endpoint (Cloudflare / Tailscale Funnel / FRP) with OAuth 2.1 (DCR + PKCE + RFC 9728 path-scoped discovery), multi-slot routing (`/r/<slot>/mcp`), client annotation policy (`annotationMode` + `readOnlyHintTools`), real-time local approval, audit trail, and kill-switch.
+2. **Bundled Local Workspace Kernel**: Ready-to-use 14-tool workspace kernel (path sandbox, sensitive-path filter, pre-write snapshot rollback) for mobile, web, and remote AI clients that have no local filesystem access.
+3. **DSH Session Bridge Plugin (`dsh-plugin/`)**: Expose running DeepSeek Harness sessions (workspace, terminal, SSH remote, and bidirectional Session Handoff) to external cloud models through a single MCP connection.
 
 ## Key Features
 
 - **Zero External Dependencies**: Pure Node.js ≥ 20 with zero npm dependencies; consistent behavior across Windows, macOS, and Linux.
-- **Safe by Default, On-Demand Permissions**: Starts in `readonly` mode with both **workspace path sandboxing** and **sensitive-path filtering** (`.env*`, private keys, `.git`, cloud credentials, and state directory) enabled. Hot-switch between `readonly` / `write` / `full` anytime from the console or CLI; unsafe toggles are never persisted.
+- **Any Local MCP to Public HTTPS + Multi-Slot Routing**: Proxy external **Streamable HTTP / Stdio MCP** servers, paste standard Cursor / Claude Desktop / VS Code **`mcpServers` JSON** to batch-import parallel routing slots (`/r/<slot>/mcp` with RFC 9728 path-scoped OAuth), and hot-mount up to 16 independent servers behind one tunnel without restarting.
+- **Unified Gateway Governance**: Protocol-level read-only guardrail (`readOnlyOnly`), client annotation policy (`upstream` / `relax_non_destructive` / `force_readonly_hint` + `readOnlyHintTools` allowlist), per-tool search/filter toggles, **local-panel Human-in-the-Loop approval**, per-client `maxMode` caps, audit logs, and one-click kill-switch.
 - **Control Plane / Data Plane Separation**: The local Web Admin Console is pinned to loopback (`127.0.0.1:18765`), while the MCP server runs independently (`127.0.0.1:8766`). Tunnels and `frpc` forward only the MCP port — the admin panel is never exposed publicly and stays online when you start, stop, or reconfigure MCP.
-- **7-View Local Web Admin Console**: Overview, Network & Publishing, Workspace & Tools, Security & Protection, OAuth & Credentials, Logs & Audit, and System & Config — all settings persist to `~/.localmcp/config.json`.
 - **Flexible Public Publishing**: Zero-config tunnels out of the box (Cloudflare Quick Tunnel with `localhost.run` SSH fallback), first-class **Tailscale Funnel (free permanent `.ts.net` HTTPS domain)**, and self-hosted FRP / Caddy / Nginx reverse proxies (with OAuth public Origin locking, live config snippet generator, and one-click reachability & isolation self-check).
-- **Web-AI-Optimized Toolset (14 Tools)**: Adds batch reading (`read_many_files`), multimodal image inspection (`read_media`), safe read-only Git (`git_inspect`), full command log reader (`read_command_output`), multi-hunk edits, atomic file `move`, and search `contextLines` — backed by strict UTF-8 checks, raw-byte SHA-256 optimistic locking, **automatic pre-write snapshots with one-click rollback**, and optional **local-panel Human-in-the-Loop approval**.
+- **Bundled Workspace Kernel (14 Tools)**: Safe-by-default `readonly` mode with path sandboxing and sensitive-path filtering; includes `read_many_files`, `read_media`, `git_inspect`, `read_command_output`, raw-byte SHA-256 optimistic locking, and **automatic pre-write snapshots with one-click rollback**.
+- **Bundled DSH Session Bridge (`dsh-plugin/`)**: Single-MCP multi-session pool with `session_info`, `session_handoff`, `session_history`, and `session_sync` bidirectional handoff plus one-click credential import in the Admin Console.
 - **Standard MCP + OAuth 2.0**: Built-in OAuth 2.0 server (DCR, PKCE, bilingual consent page, **one-click local Admin Console approval**, per-client `maxMode` permission caps, caller audit attribution, and per-client/global revocation) supporting MCP `2024-11-05` and minimal `2026-07-28` compatibility.
 
 ## Documentation
@@ -49,6 +51,10 @@ Many AI subscription bundles split your usage across separate surfaces, leaving 
 Requirement: **Node.js ≥ 20**.
 
 ```bash
+# Option 1: Run directly via npx (once published to npm)
+npx localmcp --open
+
+# Option 2: Run from source
 # Clone the repository
 git clone https://github.com/musdrop/LocalMCP.git
 cd LocalMCP

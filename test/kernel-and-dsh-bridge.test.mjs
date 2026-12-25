@@ -1450,3 +1450,69 @@ test('DSH Plugin: dsh_session parameter description and session_info schema stay
   assert.ok(readTool && readTool.inputSchema.properties.dsh_session);
   assert.doesNotMatch(readTool.inputSchema.properties.dsh_session.description, /first-alias|second-alias|renamed-first/);
 });
+
+test('parseMcpServersJson imports Claude/Cursor/VS Code stdio & HTTP entries into strict-valid LocalMCP slots', async () => {
+  const { parseMcpServersJson } = await import('../src/ui/mcp-json.js');
+
+  // 1. Standard mcpServers with both stdio and HTTP (including Bearer extraction, reserved ID rewrite & conflict flag)
+  const res = parseMcpServersJson(JSON.stringify({
+    mcpServers: {
+      sqlite: {
+        command: 'npx',
+        args: ['-y', '@modelcontextprotocol/server-sqlite', './app.db'],
+        env: { DEBUG: '1' },
+      },
+      mcp: {
+        url: 'http://127.0.0.1:19876/mcp',
+        headers: {
+          Authorization: 'Bearer secret-tok-123',
+          'X-Client': 'cursor',
+        },
+      },
+      broken: {
+        args: ['--only-args'],
+      },
+    },
+  }), { existingSlotIds: ['sqlite'] });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.slots.length, 2);
+  assert.equal(res.errors.length, 1);
+
+  const sqliteItem = res.slots.find((x) => x.sourceKey === 'sqlite');
+  assert.equal(sqliteItem.conflict, true);
+  assert.equal(sqliteItem.slot.id, 'sqlite');
+  assert.equal(sqliteItem.slot.kernel.type, 'stdio');
+  assert.equal(sqliteItem.slot.kernel.stdio.command, 'npx');
+  assert.deepEqual(sqliteItem.slot.kernel.stdio.args, ['-y', '@modelcontextprotocol/server-sqlite', './app.db']);
+  assert.deepEqual(sqliteItem.slot.kernel.stdio.env, { DEBUG: '1' });
+
+  const httpItem = res.slots.find((x) => x.sourceKey === 'mcp');
+  assert.equal(httpItem.conflict, false);
+  assert.equal(httpItem.slot.id, 'mcp-mcp');
+  assert.equal(httpItem.slot.kernel.type, 'http');
+  assert.equal(httpItem.slot.kernel.http.url, 'http://127.0.0.1:19876/mcp');
+  assert.equal(httpItem.slot.kernel.http.bearerToken, 'secret-tok-123');
+  assert.deepEqual(httpItem.slot.kernel.http.headers, { 'X-Client': 'cursor' });
+
+  // Verify strict normalizeConfig accepts the imported slots with zero errors
+  const normalized = normalizeConfig({ slots: res.slots.map((x) => x.slot) }, { strict: true });
+  assert.equal(normalized.slots.length, 2);
+  assert.equal(normalized.slots[0].id, 'sqlite');
+  assert.equal(normalized.slots[1].id, 'mcp-mcp');
+
+  // 2. VS Code "servers" format
+  const vsRes = parseMcpServersJson(JSON.stringify({
+    servers: {
+      'My GitHub': { type: 'http', url: 'https://api.example.com/mcp', disabled: true },
+    },
+  }));
+  assert.equal(vsRes.ok, true);
+  assert.equal(vsRes.slots[0].slot.id, 'my-github');
+  assert.equal(vsRes.slots[0].slot.enabled, false);
+
+  // 3. Invalid JSON
+  const bad = parseMcpServersJson('{not-json');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.slots.length, 0);
+});

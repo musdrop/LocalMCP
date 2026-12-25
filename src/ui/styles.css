@@ -1412,6 +1412,31 @@ table.data-table tbody tr:hover td { background: var(--bg); }
   white-space: nowrap;
   max-width: 420px;
 }
+.import-json-textarea {
+  min-height: 132px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.import-preview-list {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  overflow: hidden;
+}
+.import-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  flex-wrap: wrap;
+}
+.import-preview-row + .import-preview-row {
+  border-top: 1px solid var(--border);
+}
+.import-preview-row.is-muted {
+  opacity: 0.55;
+}
 @media (prefers-reduced-motion: reduce) {
   .chevron-btn .chevron-svg, .details-panel > summary::after { transition: none !important; }
 }

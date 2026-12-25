@@ -195,6 +195,23 @@ export function renderOverviewView(root, ctx) {
       ),
       listEl
     );
+  } else {
+    slotsStrip = el('div', { className: 'overview-slots-box' },
+      el('div', { className: 'overview-slots-head' },
+        el('div', { className: 'btn-row' },
+          el('span', { className: 'slot-label', text: '多插槽 MCP 网关' }),
+          el('span', { className: 'muted-sm', text: '可在同一条公网隧道下按 /r/<slot>/mcp 并行挂载任意本地 Stdio / HTTP MCP' })
+        ),
+        el('div', { className: 'btn-row' },
+          el('button', {
+            className: 'btn sm',
+            type: 'button',
+            text: '导入 mcpServers / 挂载外部 MCP',
+            onClick: () => ctx.navigate('workspace'),
+          })
+        )
+      )
+    );
   }
 
   const heroCard = el('section', { className: 'card' },

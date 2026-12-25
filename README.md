@@ -7,35 +7,36 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > **把你的本地电脑工作区变成一个公网 MCP 服务，直接交给网页版 AI（Gemini / ChatGPT / Claude）操作干活。**
-> 盘活「只能聊天、碰不到本地文件」的网页端 AI 额度——比如 **Google AI Pro** 同时包含 **Antigravity**（可操作本地）与 **Gemini App 网页端** 两份额度，通过 LocalMCP 就能把后者也接进本地工作区，直接读代码、改文件、跑命令。
+> **零依赖的本地 MCP 公网化与安全治理网关（Zero-Dependency Local MCP Public Gateway & Governance Hub）。**
+> 一行命令把任意本机 `stdio` / `Streamable HTTP` MCP 服务发布为带 **OAuth 2.1 鉴权、多槽位并行路由、权限护栏与审计日志** 的公网 HTTPS 端点，供网页端 / 移动端 / 云端 AI（Gemini、Claude、ChatGPT 等）安全调用；同时附带开箱即用的本地工作区内核与 DeepSeek Harness（DSH）会话桥接插件。
 
 ![LocalMCP 本地管理后台](docs/panel.png)
 
 ## 为什么做 LocalMCP？
 
-很多 AI 订阅方案其实把额度拆成了几块，其中**网页端对话额度**往往只能留在浏览器里纯聊天，碰不到你本地电脑上的项目：
+即便部分 AI 桌面端已陆续支持直接打开本地文件夹，**“桌面端原生本地目录”**与**“本地 MCP 公网化网关”**解决的依然是不同层级的问题：
 
-- **典型场景（Google AI Pro 等多端订阅）**：Google AI Pro 同时提供 **Antigravity**（原生支持操作本地工作区）和 **Gemini App（网页端对话）** 两份额度。Antigravity 额度用完或想并行干活时，Gemini App 里还有大把额度，却默认没法直接读写你电脑里的代码仓库；
-- **同理适用于 ChatGPT / Claude 网页端**：你已经付费订阅了网页版会员（甚至 Claude 免费版也开放了 1 个自定义 MCP 名额），但不想再额外掏 API 费用，也不想手工来回复制粘贴代码。
+| 能力维度 | AI 桌面端原生本地目录 | LocalMCP 网关 |
+|---|---|---|
+| **跨端 / 远程访问**（手机端、网页端、出差连家里电脑/内网服务器） | 仅限本机桌面 App | ✅ 任意网页端 / 移动端 / 云端 Agent 通过 HTTPS 接入 |
+| **暴露任意本地 `stdio` / `HTTP` MCP**（SQLite、Playwright、私有工具、CUA 等） | 不负责公网化发布 | ✅ 支持粘贴 `mcpServers` JSON 一键批量导入并按 `/r/<slot>/mcp` 并行路由 |
+| **统一认证与多客户端治理**（OAuth 2.1、按客户端限权、注解策略、审计回滚） | 绑定单一厂商客户端 | ✅ 一套网关同时服务 Gemini / Claude / ChatGPT，含只读护栏、人工审批与一键熔断 |
+| **跨 Agent 活体会话协同**（接入正在运行的本地 Agent 会话与终端） | 仅暴露静态文件 | ✅ 附带 `dsh-plugin`，支持多会话共享池与双向进展回写（Session Handoff） |
 
-**LocalMCP** 的做法非常直接：
-1. 在你本地电脑启动一个轻量、零依赖的 MCP 服务，并通过内置隧道或自建 FRP/反代生成一个**带 OAuth 2.0 保护的公网 HTTPS 地址**；
-2. 把这个地址填进 **Gemini / ChatGPT / Claude 网页端的自定义 MCP 连接器**；
-3. 用本地 Owner Token 授权后，网页端 AI 就能直接操作你的本地工作区：
-   - 浏览项目目录、全文检索代码、读取任意源码与文档；
-   - 精确修改单文件，或原子化批量补丁重构多文件；
-   - 运行本地 `npm test`、构建脚本、`git` / `gh` 等终端命令（需显式开启 `full` 模式）。
+**LocalMCP 的三层组合**：
+1. **核心网关（MCP Public Gateway & Governance）**：把本机任意 `stdio` 或 `Streamable HTTP` MCP 统一加上公网穿透（Cloudflare / Tailscale Funnel / FRP）、OAuth 2.1（DCR + PKCE + RFC 9728 路径级发现）、多槽位路由（`/r/<slot>/mcp`）、客户端注解策略（`annotationMode` + `readOnlyHintTools` 白名单）、实时人工审批、审计日志与一键熔断；
+2. **内置本地工作区内核（Bundled Workspace Kernel）**：面向手机端、网页端等无本地目录能力的远端 AI，开箱即用提供 14 个高复用文件/搜索/Git/命令工具（带路径沙箱、敏感过滤与写前快照回滚）；
+3. **DSH 会话桥接插件（`dsh-plugin/`）**：把运行中的 DeepSeek Harness 会话上下文、工作区、终端与 SSH 远程环境通过单个 MCP 暴露给外部云端模型，并支持双向会话交接（Session Handoff）。
 
 ## 核心特性
 
 - **开箱即用、零外部依赖**：纯 Node.js ≥ 20 原生实现，无任何 npm 依赖，Windows / macOS / Linux 行为一致。
-- **默认安全、按需放权**：默认 `readonly` 只读模式 + 「工作区路径沙箱」+ 「敏感路径过滤」（自动屏蔽 `.env*`、私钥、`.git`、云凭据与状态目录）；随时可在本地后台一键切换 `readonly` / `write` / `full` 权限，且高风险开关不持久化。
+- **任意本地 MCP 一键公网化 + 多槽位路由**：支持直接挂载外部 **Streamable HTTP / Stdio MCP**，支持粘贴 Cursor / Claude Desktop / VS Code 的 **`mcpServers` JSON 一键批量导入**为并行路由插槽（`/r/<slot>/mcp` + RFC 9728 路径级 OAuth），在同一条隧道下热挂载最多 16 个独立服务，无需重启 MCP。
+- **统一网关安全治理**：提供协议级只读护栏（`readOnlyOnly`）、客户端注解策略（`upstream` / `relax_non_destructive` / `force_readonly_hint` + `readOnlyHintTools` 白名单）、单工具搜索/筛选与开关、**本地面板实时人工审批**、按客户端最高权限上限（`maxMode`）、完整审计日志与一键熔断。
 - **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 独立监听（默认 `127.0.0.1:8766`）；公网仅转发 MCP 端口，管理面板永不暴露公网，启停或重启 MCP 时后台不断线。
-- **7 视图本地 Web 管理后台**：覆盖总览、网络与公网发布、工作区与工具、安全与防护、OAuth 与凭证、日志与审计、系统与配置；所有配置自动持久化到 `~/.localmcp/config.json`。
-- **可插拔 MCP 内核与多槽位并行路由**：默认开箱即用内置 14 个本地工作区工具；支持切换为**外部 Streamable HTTP / Stdio MCP 内核**，并支持通过**并行路由插槽（`/r/<slot>/mcp` + RFC 9728 路径级 OAuth）**在同一条隧道下热挂载多个本地目录或外部 MCP，复用统一公网穿透、OAuth 2.0、协议级只读护栏、单工具开关、审计与熔断。
-- **附带 DeepSeek Harness（DSH）会话桥接插件（`dsh-plugin/`）**：采用单 MCP 多会话共享池架构，通过一个本机端点即可同时共享多个 DSH 会话（工作区、终端、Timeline、CUA 及插件工具），内置 `session_info`、短会话 ID、最近活跃时间、行内别名重命名与透明 `dsh_session` 路由参数，并支持在 LocalMCP 后台一键自动导入本机 DSH 凭据。
 - **灵活的公网发布**：默认零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），一等支持 **Tailscale Funnel（免费永久固定 `.ts.net` HTTPS 域名）** 与自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
-- **专为网页端 AI 优化的工具集**：14 个高复用工作区工具——新增批量读取 `read_many_files`、多模态看图 `read_media`、只读安全审查 `git_inspect`、长命令日志续读 `read_command_output`，并增强单文件多块编辑、`apply_patch` 移动重命名与搜索上下文行；内置严格 UTF-8 校验、raw-byte SHA-256 乐观锁、原子写、**写前自动快照与一键回滚**，以及可选的**本地面板实时人工审批**。
+- **内置本地工作区内核（14 工具）**：面向手机/网页端等无本地目录能力的远端 AI，默认 `readonly` + 路径沙箱 + 敏感路径过滤；提供批量读取 `read_many_files`、多模态看图 `read_media`、只读 `git_inspect`、长日志续读 `read_command_output`、raw-byte SHA-256 乐观锁与**写前自动快照回滚**。
+- **附带 DeepSeek Harness（DSH）会话桥接插件（`dsh-plugin/`）**：单 MCP 多会话共享池架构，内置 `session_info`、`session_handoff`、`session_history`、`session_sync` 双向会话交接能力与顶部一键开关按钮，支持在 LocalMCP 后台一键自动读取本机 DSH 凭据。
 - **标准 MCP + OAuth 2.0**：内置完整 OAuth 2.0（动态客户端注册、PKCE、中英双语同意页、**本地管理后台一键批准免复制令牌**、按客户端独立最高权限上限与单独/全量吊销），兼容 MCP `2024-11-05` 及 `2026-07-28` 最小特性集。
 
 ## 文档导航
@@ -52,6 +53,10 @@
 前置条件：**Node.js ≥ 20**。
 
 ```bash
+# 方式一：直接通过 npx 启动（发布至 npm 后可用）
+npx localmcp --open
+
+# 方式二：从源码运行
 # 克隆仓库
 git clone https://github.com/musdrop/LocalMCP.git
 cd LocalMCP
