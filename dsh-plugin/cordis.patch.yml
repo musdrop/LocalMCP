@@ -1,0 +1,7 @@
+- insert:
+    - id: localmcp-session-bridge
+      name: localmcp-dsh-session-bridge
+      config:
+        port: 19876
+        autoBindLatest: true
+        requireAuth: true

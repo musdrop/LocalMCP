@@ -1,0 +1,44 @@
+{
+  "name": "localmcp-dsh-session-bridge",
+  "version": "0.1.0",
+  "description": "Expose a DeepSeek Harness session's real tool environment over a loopback Streamable HTTP MCP endpoint for LocalMCP Gateway and Web AI (Gemini / ChatGPT / Claude).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./mcp-server": "./mcp-server.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-api-remotes"
+      ]
+    }
+  },
+  "files": [
+    "index.js",
+    "mcp-server.js",
+    "rpc-contract.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ]
+}

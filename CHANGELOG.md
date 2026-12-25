@@ -4,6 +4,18 @@ All notable changes to **LocalMCP** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Pluggable MCP Kernel architecture (`src/kernel.mjs`)**: LocalMCP remains an out-of-the-box local workspace MCP server by default (`kernel.type = 'builtin'`), while also supporting external **Streamable HTTP** (`json` & `text/event-stream` SSE) and **Stdio** MCP upstreams with zero external dependencies.
+- **Layered Gateway vs Kernel-Native Governance**:
+  - Gateway-wide controls (`readOnlyOnly` via `annotations.readOnlyHint`, dynamic per-tool toggles, optional LocalMCP HITL approval with `'upstream'` delegation mode to prevent double popups with DSH, unified JSONL audit, live abort, and Kill Switch) work across every kernel.
+  - Built-in workspace-only protections (path sandbox, sensitive file filter, pre-write snapshots, blocked command rules) automatically hide when running an external kernel so no misleading controls appear.
+  - Added `POST /api/kernel/test` (live upstream handshake & tool preview) and `POST /api/kernel/refresh` endpoints, plus quick presets for DSH Session Bridge and `dsh --profile cua-mcp`.
+- **Bundled DeepSeek Harness plugin (`dsh-plugin/`, `localmcp-dsh-session-bridge`)**:
+  - Zero-dependency, installable DSH Host + Client bundle that exposes an active DSH session's live tools (`ctx.tools.getAll` + `ctx.tools.execute` with image attachment forwarding) over a loopback Streamable HTTP MCP endpoint (`127.0.0.1:19876/mcp`).
+  - Includes `/localmcp` slash commands (`status`/`bind`/`auto`/`unbind`/`token`/`rotate`) and a collapsible composer dock widget to hot-switch the bound DSH session without reconfiguring Web AI connectors.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

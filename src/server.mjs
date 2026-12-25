@@ -161,6 +161,9 @@ function toolTextResult(data, isError = false, modern = false) {
 }
 
 function buildServerInstructions(tools, caller = null) {
+  if (typeof tools.buildInstructions === 'function') {
+    return tools.buildInstructions(caller);
+  }
   const root = tools.root;
   const effTools = tools.listTools(caller).map((t) => t.name);
   const plat = process.platform === 'win32'
@@ -240,6 +243,14 @@ export function createWorkspaceServer(options = {}) {
   const sessions = new Map();
   const lastSeenEpochByCaller = new Map();
   let paused = options.paused === true;
+
+  function resolveServerInfo() {
+    if (typeof tools.getServerInfo === 'function') {
+      const info = tools.getServerInfo();
+      if (info && info.name) return info;
+    }
+    return SERVER_INFO;
+  }
 
   function createSession() {
     if (sessions.size >= maxSessions) {
@@ -322,6 +333,7 @@ export function createWorkspaceServer(options = {}) {
       || transport.protocolVersion === MODERN_PROTOCOL_VERSION;
 
     if (method === 'server/discover') {
+      const srvInfo = resolveServerInfo();
       return {
         statusCode: 200,
         response: {
@@ -333,9 +345,9 @@ export function createWorkspaceServer(options = {}) {
             capabilities: { tools: {} },
             _meta: {
               'io.modelcontextprotocol/serverInfo': {
-                name: SERVER_INFO.name,
-                title: SERVER_INFO.title,
-                version: SERVER_INFO.version,
+                name: srvInfo.name,
+                title: srvInfo.title || srvInfo.name,
+                version: srvInfo.version || VERSION,
               },
             },
             instructions: buildServerInstructions(tools, transport.auth || null),
@@ -348,6 +360,7 @@ export function createWorkspaceServer(options = {}) {
 
     if (method === 'initialize') {
       const sessionId = createSession();
+      const srvInfo = resolveServerInfo();
       return {
         sessionId,
         statusCode: 200,
@@ -357,7 +370,7 @@ export function createWorkspaceServer(options = {}) {
           result: {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
-            serverInfo: SERVER_INFO,
+            serverInfo: srvInfo,
             instructions: buildServerInstructions(tools, transport.auth || null),
             ...(modern ? { resultType: 'complete' } : {}),
           },
@@ -370,13 +383,16 @@ export function createWorkspaceServer(options = {}) {
     }
 
     if (method === 'tools/list') {
+      const listedTools = typeof tools.ensureToolsLoaded === 'function'
+        ? await tools.ensureToolsLoaded(transport.auth || null)
+        : tools.listTools(transport.auth || null);
       return {
         statusCode: 200,
         response: {
           jsonrpc: '2.0',
           id,
           result: {
-            tools: tools.listTools(transport.auth || null),
+            tools: listedTools,
             // tools/list can change at any time via the local admin panel
             // (mode hot-switch), so modern clients must not cache it.
             ...(modern ? { resultType: 'complete', ttlMs: 0, cacheScope: 'private' } : {}),
@@ -415,26 +431,37 @@ export function createWorkspaceServer(options = {}) {
         };
       }
       // Detect workspace root hot-switch since this session/caller last interacted.
+      const isBuiltinKernel = !tools.kernelType || tools.kernelType === 'builtin';
       const curEpoch = tools.workspaceEpoch || 1;
       let workspaceSwitchNotice = '';
-      const sid = transport.sessionId || '';
-      if (sid && sessions.has(sid)) {
-        const sess = sessions.get(sid);
-        if (sess.workspaceEpoch && sess.workspaceEpoch !== curEpoch) {
-          workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
+      if (isBuiltinKernel && tools.root) {
+        const sid = transport.sessionId || '';
+        if (sid && sessions.has(sid)) {
+          const sess = sessions.get(sid);
+          if (sess.workspaceEpoch && sess.workspaceEpoch !== curEpoch) {
+            workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
+          }
+          sess.workspaceEpoch = curEpoch;
+        } else {
+          const callerKey = (transport.auth && transport.auth.clientId) || 'default';
+          const prevEpoch = lastSeenEpochByCaller.get(callerKey);
+          if (prevEpoch && prevEpoch !== curEpoch) {
+            workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
+          }
+          lastSeenEpochByCaller.set(callerKey, curEpoch);
         }
-        sess.workspaceEpoch = curEpoch;
-      } else {
-        const callerKey = (transport.auth && transport.auth.clientId) || 'default';
-        const prevEpoch = lastSeenEpochByCaller.get(callerKey);
-        if (prevEpoch && prevEpoch !== curEpoch) {
-          workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
-        }
-        lastSeenEpochByCaller.set(callerKey, curEpoch);
       }
       try {
-        const { result } = await tools.execute(toolName, params.arguments, { caller: transport.auth || null });
-        const mcpRes = toolTextResult(result, false, modern);
+        const execRes = await tools.execute(toolName, params.arguments, { caller: transport.auth || null });
+        let mcpRes;
+        if (execRes && execRes.mcpResult) {
+          mcpRes = {
+            ...execRes.mcpResult,
+            ...(modern ? { resultType: 'complete' } : {}),
+          };
+        } else {
+          mcpRes = toolTextResult(execRes ? execRes.result : null, false, modern);
+        }
         if (workspaceSwitchNotice) {
           mcpRes.content = [{ type: 'text', text: workspaceSwitchNotice }, ...mcpRes.content];
         }
@@ -498,10 +525,13 @@ export function createWorkspaceServer(options = {}) {
         return;
       }
       const authed = isAuthorized(req, urlObj, 'standard', '');
+      const srvInfo = resolveServerInfo();
       writeJson(res, 200, {
         ok: true,
-        name: SERVER_INFO.name,
-        title: SERVER_INFO.title,
+        product: 'localmcp',
+        kernelType: tools.kernelType || 'builtin',
+        name: srvInfo.name,
+        title: srvInfo.title || srvInfo.name,
         version: VERSION,
         authEnabled,
         oauthSupported: true,
@@ -511,7 +541,8 @@ export function createWorkspaceServer(options = {}) {
         allowWrite: tools.allowWrite,
         allowShell: tools.allowShell,
         tools: tools.listTools().map((t) => t.name),
-        ...(authed ? { workspaceRoot: tools.root } : {}),
+        ...(typeof tools.getUpstreamSummary === 'function' ? { upstream: tools.getUpstreamSummary() } : {}),
+        ...(authed && tools.root ? { workspaceRoot: tools.root } : {}),
       });
       return;
     }

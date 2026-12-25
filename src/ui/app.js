@@ -12,8 +12,8 @@ import { renderSettingsView } from './views/settings.js';
 const ROUTES = {
   overview: { title: '总览', subtitle: 'MCP 运行状态、接入地址与关键指标', render: renderOverviewView },
   network: { title: '网络与公网发布', subtitle: '公网发布方式、穿透连通性自检与 MCP 服务监听设置', render: renderNetworkView },
-  workspace: { title: '工作区与工具', subtitle: '工作区目录、权限模式与单工具开关（均立即生效）', render: renderWorkspaceView },
-  security: { title: '安全与防护', subtitle: '临时运行防护、本地人工审批、写前快照与敏感路径过滤', render: renderSecurityView },
+  workspace: { title: '内核与工具', subtitle: '内置本地工作区或外部 MCP 内核接入，以及单工具启停与过滤', render: renderWorkspaceView },
+  security: { title: '安全与防护', subtitle: '按当前 MCP 内核展示对应的网关通用防护与内置工作区防护', render: renderSecurityView },
   oauth: { title: 'OAuth 与凭证', subtitle: '已授权客户端管理、Owner Token 与管理令牌', render: renderOAuthView },
   logs: { title: '日志、审计与快照', subtitle: '工具调用审计、代码 Diff 与写前快照一键回滚', render: renderLogsView },
   settings: { title: '系统与配置', subtitle: '管理后台偏好与端口、审计日志、环境自检与配置文件管理', render: renderSettingsView },
@@ -251,7 +251,9 @@ function renderLiveBanners() {
       el('div', { className: 'mono muted-sm break-all', text: reqItem.argsSummary }),
       reqItem.command
         ? el('pre', { className: 'code-box', text: `$ ${reqItem.command}\n(cwd: ${reqItem.cwd || reqItem.workspace})` })
-        : (reqItem.diffPreview ? renderDiffBlock(reqItem.diffPreview) : null),
+        : (reqItem.diffPreview
+          ? renderDiffBlock(reqItem.diffPreview)
+          : (reqItem.argsPreview ? el('pre', { className: 'code-box', text: reqItem.argsPreview }) : null)),
       el('div', { className: 'approval-foot' },
         reasonInput,
         el('div', { className: 'btn-row' },

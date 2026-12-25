@@ -34,6 +34,7 @@
   },
   "files": [
     "src",
+    "dsh-plugin",
     "docs",
     "README.md",
     "README.en.md",
@@ -45,7 +46,7 @@
   "scripts": {
     "panel": "node src/cli.mjs",
     "start": "node src/cli.mjs start",
-    "test": "node --test test/tools.test.mjs test/advanced-tools.test.mjs test/tools-p1.test.mjs test/server.test.mjs test/app.test.mjs test/supervisor.test.mjs test/admin.test.mjs test/host.test.mjs test/cli.test.mjs test/v03-features.test.mjs"
+    "test": "node --test test/tools.test.mjs test/advanced-tools.test.mjs test/tools-p1.test.mjs test/server.test.mjs test/app.test.mjs test/supervisor.test.mjs test/admin.test.mjs test/host.test.mjs test/cli.test.mjs test/v03-features.test.mjs test/kernel-and-dsh-bridge.test.mjs"
   },
   "dependencies": {}
 }

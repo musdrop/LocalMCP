@@ -1,10 +1,16 @@
-// Security & Protection view:
-//   1. Temporary Runtime Guards (instant, current process run only — resets on app restart)
-//   2. MCP Authentication (requires MCP restart)
-//   3. Local Human-in-the-Loop Approval (instant mode cards + inline timeout save)
-//   4. Pre-write Snapshots (instant toggle + inline cap save + direct jump to Snapshots tab)
-//   5. Custom Sensitive Patterns (dirty-tracked save, instant)
-//   6. Built-in Blocked Commands (read-only)
+// Security & Protection view — layered Gateway vs Built-in Kernel governance:
+//   - Built-in Workspace kernel:
+//       1. Temporary Runtime Guards (process-lifetime only)
+//       2. MCP Authentication (requires MCP restart)
+//       3. Local Human-in-the-Loop Approval (instant mode cards + inline timeout)
+//       4. Pre-write Snapshots (instant toggle + inline cap + jump to Snapshots tab)
+//       5. Custom Sensitive Patterns (dirty-tracked save, instant)
+//       6. Built-in Blocked Commands (read-only)
+//   - External MCP kernel (HTTP / Stdio):
+//       0. Clear explanation banner (no misleading built-in file controls)
+//       1. MCP Authentication (requires MCP restart)
+//       2. Gateway Tool Approval (upstream delegation / non_readonly / all)
+//       3. Protocol-level Read-only Guardrail (readOnlyHint filter)
 
 import { el, createSettingRow, createEffectBadge, bindDirtyForm, formatRemaining } from '../api.js';
 
@@ -14,12 +20,189 @@ const APPROVAL_CHOICES = [
   { id: 'mutations', title: '所有写入与命令需审批', desc: '每次改文件、打补丁或跑命令前均展示完整 Diff 供确认。' },
 ];
 
+const EXTERNAL_APPROVAL_CHOICES = [
+  { id: 'upstream', title: '委派上游内核审批（推荐）', desc: 'LocalMCP 直接转发，由上游自身审批（如 DSH 原生审批弹窗），避免重复确认。' },
+  { id: 'non_readonly', title: '仅非只读工具需网关审批', desc: '上游未标注 readOnlyHint=true 的工具调用前，在 LocalMCP 顶部展示参数确认。' },
+  { id: 'all', title: '所有工具均需网关审批', desc: '每次跨公网调用外部工具前，均在 LocalMCP 顶部展示完整 JSON 参数确认。' },
+];
+
 export function renderSecurityView(root, ctx) {
   const st = ctx.status;
   const cfg = st.config;
   const ws = cfg.workspace || {};
+  const kernelCfg = cfg.kernel || { type: 'builtin', gateway: {} };
+  const gwCfg = kernelCfg.gateway || {};
+  const isExternal = kernelCfg.type && kernelCfg.type !== 'builtin';
 
-  // ---- Card 1: Temporary Runtime Guards (Process-lifetime only) ----
+  // ---- Shared Gateway Card: MCP Access Auth (Persisted, requires MCP restart) ----
+  const authRow = createSettingRow({
+    id: 'secAuthToggle',
+    title: 'MCP 访问认证（OAuth 2.0 + Owner Token）',
+    desc: '公网暴露时务必保持开启。拨动后立即保存，重启 MCP 服务后生效。',
+    checked: cfg.mcp.authEnabled !== false,
+    onChange: async () => {
+      if (!authRow.input.checked) {
+        const ok = await ctx.confirm('高危操作：确认关闭 MCP 认证？', '关闭后任何访问你公网地址的人都无需授权即可调用工具。');
+        if (!ok) { authRow.input.checked = true; return; }
+      }
+      try {
+        await ctx.api('POST', '/api/config', { mcp: { authEnabled: authRow.input.checked } });
+        ctx.toast(st.mcp && st.mcp.running ? '认证设置已保存，请点击顶部「立即重启 MCP」生效' : '认证设置已保存', 'warn');
+        await ctx.refresh();
+      } catch (err) {
+        ctx.toast(err.message, 'err');
+        await ctx.refresh();
+      }
+    },
+  });
+
+  const authCard = el('section', { className: 'card' },
+    el('div', { className: 'card-head' },
+      el('div', { className: 'card-head-main' },
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: 'MCP 接入认证' }),
+          createEffectBadge('restart-mcp')
+        ),
+        el('p', { className: 'card-desc', text: '控制公网 /mcp 接口是否校验 OAuth 令牌与 Owner Token；会持久化保存。' })
+      )
+    ),
+    el('div', { className: 'setting-list' }, authRow.row)
+  );
+
+  // =========================================================================
+  // External MCP Kernel Mode — Pure Gateway Governance View
+  // =========================================================================
+  if (isExternal) {
+    const scopeNotice = el('div', { className: 'banner info banner-inline' },
+      el('div', { className: 'banner-body' },
+        el('strong', { text: `当前为外部 ${kernelCfg.type.toUpperCase()} MCP 网关模式` }),
+        el('span', { text: '文件系统路径沙箱、敏感路径过滤、写前文件快照与内置高危命令拦截属于「内置本地工作区」专属能力，已自动隐藏；外部内核的执行安全由上游自身（如 DSH 会话沙箱与权限审批）负责，下方仅展示跨内核通用的网关防护。' })
+      ),
+      el('button', { className: 'btn sm', type: 'button', text: '内核设置', onClick: () => ctx.navigate('workspace') })
+    );
+
+    const curExtApproval = gwCfg.approvalMode || 'upstream';
+    const extTimeoutInput = el('input', {
+      id: 'cfgExtApprovalTimeout',
+      type: 'number',
+      min: 15,
+      max: 300,
+      value: gwCfg.approvalTimeoutSec || 60,
+    });
+    const btnSaveExtTimeout = el('button', {
+      className: 'btn primary',
+      type: 'button',
+      text: '保存超时',
+      onClick: async () => {
+        try {
+          await ctx.api('POST', '/api/config', { kernel: { gateway: { approvalTimeoutSec: Number(extTimeoutInput.value) || 60 } } });
+          ctx.toast('网关审批超时已保存并立即生效', 'ok');
+          await ctx.refresh();
+        } catch (err) {
+          ctx.toast(err.message, 'err');
+        }
+      },
+    });
+    const extTimeoutHint = el('span', { className: 'muted-sm' });
+    bindDirtyForm({
+      controls: [extTimeoutInput],
+      getSnapshot: () => Number(extTimeoutInput.value),
+      buttons: [btnSaveExtTimeout],
+      hintEl: extTimeoutHint,
+      cleanText: '超时无人响应时自动拒绝本次调用。',
+      dirtyText: '超时数值已修改，点击保存即可立即生效',
+    });
+
+    const selectExtApproval = async (id, title) => {
+      if (curExtApproval === id) return;
+      try {
+        await ctx.api('POST', '/api/config', { kernel: { gateway: { approvalMode: id } } });
+        ctx.toast(`网关审批策略已切换为：${title}`, 'ok');
+        await ctx.refresh();
+      } catch (err) {
+        ctx.toast(err.message, 'err');
+      }
+    };
+
+    const extApprovalCard = el('section', { className: 'card' },
+      el('div', { className: 'card-head' },
+        el('div', { className: 'card-head-main' },
+          el('div', { className: 'title-row' },
+            el('h2', { className: 'card-title', text: '网关工具调用审批' }),
+            createEffectBadge('instant')
+          ),
+          el('p', { className: 'card-desc', text: '在 LocalMCP 网关层拦截外部工具调用并等待人工放行；若上游（如 DSH）已自带审批弹窗，建议选「委派上游内核审批」。' })
+        )
+      ),
+      el('div', { className: 'stack' },
+        el('div', { className: 'choice-grid-3' },
+          EXTERNAL_APPROVAL_CHOICES.map((c) => el('div', {
+            className: `choice-card${curExtApproval === c.id ? ' selected' : ''}`,
+            role: 'button',
+            tabIndex: 0,
+            onClick: () => selectExtApproval(c.id, c.title),
+            onKeydown: (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                selectExtApproval(c.id, c.title);
+              }
+            },
+          },
+            el('div', { className: 'choice-card-title', text: c.title }),
+            el('div', { className: 'choice-card-desc', text: c.desc })
+          ))
+        ),
+        el('div', { className: 'inline-save-row' },
+          el('div', { className: 'field' },
+            el('label', { for: 'cfgExtApprovalTimeout', text: '单次网关审批等待超时（秒，15–300）' }),
+            extTimeoutInput
+          ),
+          btnSaveExtTimeout
+        ),
+        extTimeoutHint
+      )
+    );
+
+    const roGuardRow = createSettingRow({
+      id: 'secExtReadOnlyToggle',
+      title: '协议级只读护栏（仅放行 readOnlyHint=true）',
+      desc: '开启后，未声明只读标注的上游工具会被网关自动隐藏并阻断；触发顶部「熔断」时也会自动开启此项。拨动立即生效。',
+      checked: Boolean(gwCfg.readOnlyOnly),
+      onChange: async () => {
+        try {
+          await ctx.api('POST', '/api/config', { kernel: { gateway: { readOnlyOnly: roGuardRow.input.checked } } });
+          ctx.toast(`协议级只读护栏已${roGuardRow.input.checked ? '开启' : '关闭'}`, 'ok');
+          await ctx.refresh();
+        } catch (err) {
+          ctx.toast(err.message, 'err');
+          await ctx.refresh();
+        }
+      },
+    });
+
+    const roGuardCard = el('section', { className: 'card' },
+      el('div', { className: 'card-head' },
+        el('div', { className: 'card-head-main' },
+          el('div', { className: 'title-row' },
+            el('h2', { className: 'card-title', text: '协议级工具护栏' }),
+            createEffectBadge('instant')
+          ),
+          el('p', { className: 'card-desc', text: '不依赖具体工具实现，直接依据 MCP 工具注解与单工具开关在网关层控制暴露范围。' })
+        ),
+        el('div', { className: 'card-head-actions' },
+          el('button', { className: 'btn sm', type: 'button', text: '管理单工具开关', onClick: () => ctx.navigate('workspace') })
+        )
+      ),
+      el('div', { className: 'setting-list' }, roGuardRow.row)
+    );
+
+    root.replaceChildren(scopeNotice, authCard, extApprovalCard, roGuardCard);
+    return;
+  }
+
+  // =========================================================================
+  // Built-in Local Workspace Kernel Mode — Full Local Security View
+  // =========================================================================
   const ttlSelect = el('select', { id: 'secDisableTtl', className: 'client-mode-select', title: '临时关闭保护时的自动恢复时间' },
     el('option', { value: '0', text: '关闭后：重启管理后台自动恢复' }),
     el('option', { value: '15', text: '关闭后：15 分钟自动恢复' }),
@@ -92,42 +275,7 @@ export function renderSecurityView(root, ctx) {
     el('div', { className: 'setting-list' }, sandboxRow.row, sensitiveRow.row)
   );
 
-  // ---- Card 2: MCP Access Auth (Persisted, requires MCP restart) ----
-  const authRow = createSettingRow({
-    id: 'secAuthToggle',
-    title: 'MCP 访问认证（OAuth 2.0 + Owner Token）',
-    desc: '公网暴露时务必保持开启。拨动后立即保存，重启 MCP 服务后生效。',
-    checked: cfg.mcp.authEnabled !== false,
-    onChange: async () => {
-      if (!authRow.input.checked) {
-        const ok = await ctx.confirm('高危操作：确认关闭 MCP 认证？', '关闭后任何访问你公网地址的人都无需授权即可调用工作区工具。');
-        if (!ok) { authRow.input.checked = true; return; }
-      }
-      try {
-        await ctx.api('POST', '/api/config', { mcp: { authEnabled: authRow.input.checked } });
-        ctx.toast(st.mcp && st.mcp.running ? '认证设置已保存，请点击顶部「立即重启 MCP」生效' : '认证设置已保存', 'warn');
-        await ctx.refresh();
-      } catch (err) {
-        ctx.toast(err.message, 'err');
-        await ctx.refresh();
-      }
-    },
-  });
-
-  const authCard = el('section', { className: 'card' },
-    el('div', { className: 'card-head' },
-      el('div', { className: 'card-head-main' },
-        el('div', { className: 'title-row' },
-          el('h2', { className: 'card-title', text: 'MCP 接入认证' }),
-          createEffectBadge('restart-mcp')
-        ),
-        el('p', { className: 'card-desc', text: '控制公网 /mcp 接口是否校验 OAuth 令牌与 Owner Token；与上方临时防护独立，会持久化保存。' })
-      )
-    ),
-    el('div', { className: 'setting-list' }, authRow.row)
-  );
-
-  // ---- Card 3: Human-in-the-Loop Approval (Instant choice cards + inline timeout) ----
+  // Human-in-the-Loop Approval (Built-in)
   const currentApproval = ws.requireApproval || 'off';
   const approvalTimeoutInput = el('input', {
     id: 'cfgApprovalTimeout',
@@ -215,7 +363,7 @@ export function renderSecurityView(root, ctx) {
     )
   );
 
-  // ---- Card 4: Pre-write Snapshots (Instant toggle + inline cap save) ----
+  // Pre-write Snapshots
   const snapshotsRow = createSettingRow({
     id: 'cfgSnapshotsEnabled',
     title: '写前自动快照（支持一键回滚）',
@@ -289,7 +437,7 @@ export function renderSecurityView(root, ctx) {
     )
   );
 
-  // ---- Card 5: Custom Sensitive Patterns ----
+  // Custom Sensitive Patterns
   const patternsArea = el('textarea', {
     id: 'cfgExtraSensitive',
     className: 'mono',
@@ -335,7 +483,7 @@ export function renderSecurityView(root, ctx) {
     el('div', { className: 'card-foot' }, patternsHint, btnSavePatterns)
   );
 
-  // ---- Card 6: Built-in Blocked Commands ----
+  // Built-in Blocked Commands
   const rules = st.blockedCommandRules || [];
   const rulesCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },

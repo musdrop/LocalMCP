@@ -262,6 +262,8 @@ export function createAdminPanel(options = {}) {
     '/api/mcp/pause',
     '/api/mcp/resume',
     '/api/mcp/kill-switch',
+    '/api/kernel/test',
+    '/api/kernel/refresh',
     '/api/activity/abort',
     '/api/events',
     '/api/approvals',
@@ -578,6 +580,31 @@ export function createAdminPanel(options = {}) {
         writeJson(res, 200, { ok: true, data: { mcp, status: hostController.getStatus() } });
       } catch (err) {
         writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'MCP_RESTART_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/kernel/test') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      try {
+        const report = await hostController.testKernel(body.kernel || null);
+        writeJson(res, 200, { ok: true, data: report });
+      } catch (err) {
+        writeJson(res, 400, { ok: false, error: { code: (err && err.code) || 'KERNEL_TEST_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/kernel/refresh') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      try { await readBody(req); } catch (_) { /* ignore */ }
+      try {
+        const result = await hostController.refreshKernelTools();
+        writeJson(res, 200, { ok: true, data: result });
+      } catch (err) {
+        writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'KERNEL_REFRESH_FAILED', message: (err && err.message) || String(err) } });
       }
       return true;
     }

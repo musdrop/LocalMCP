@@ -15,6 +15,8 @@ export const DEFAULT_MCP_PORT = 8766;
 export const PUBLISHING_PROVIDERS = ['auto', 'external', 'tailscale', 'quick', 'named', 'ssh', 'none'];
 export const FRP_PROXY_TYPES = ['http', 'https', 'tcp'];
 export const APPROVAL_MODES = ['off', 'shell', 'mutations'];
+export const KERNEL_TYPES = ['builtin', 'http', 'stdio'];
+export const EXTERNAL_APPROVAL_MODES = ['upstream', 'non_readonly', 'all'];
 export const ALL_TOOL_NAMES = [
   'list_dir',
   'search_files',
@@ -71,6 +73,29 @@ export function createDefaultConfig({ workspaceDir = process.cwd() } = {}) {
       authEnabled: true,
       maxBodyBytes: 4 * 1024 * 1024,
       maxSessions: 500,
+    },
+    kernel: {
+      type: 'builtin',
+      http: {
+        url: '',
+        bearerToken: '',
+        headers: {},
+        timeoutMs: 120000,
+      },
+      stdio: {
+        command: '',
+        args: [],
+        cwd: '',
+        env: {},
+        timeoutMs: 120000,
+      },
+      gateway: {
+        readOnlyOnly: false,
+        disabledTools: [],
+        approvalMode: 'upstream',
+        approvalTimeoutSec: 60,
+        serverName: '',
+      },
     },
     workspace: {
       root: resolvedWs,
@@ -154,6 +179,53 @@ function asStringList(value, fallback, { maxItems = 50, allowedSet = null } = {}
   return out;
 }
 
+function asRawStringArray(value, fallback, { maxItems = 64 } = {}) {
+  if (!Array.isArray(value)) return [...fallback];
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    out.push(item);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function asStringMap(value, fallback, { maxEntries = 64, headerMode = false, fieldName = 'map', strict = false } = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { ...fallback };
+  const out = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(value)) {
+    const key = String(rawKey || '').trim();
+    if (!key) continue;
+    const val = rawVal === undefined || rawVal === null ? '' : String(rawVal);
+    if (headerMode && (/[\r\n:]/.test(key) || /[\r\n]/.test(val))) {
+      if (strict) throw makeConfigError('INVALID_CONFIG', `${fieldName} 包含非法 HTTP Header 字符: ${key}`);
+      continue;
+    }
+    out[key] = val;
+    count++;
+    if (count >= maxEntries) break;
+  }
+  return out;
+}
+
+export function normalizeUpstreamHttpUrl(raw, { strict = false } = {}) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  let u;
+  try {
+    u = new URL(s);
+  } catch (_) {
+    if (strict) throw makeConfigError('INVALID_CONFIG', `上游 MCP URL 格式无效: ${s}（需要完整 http:// 或 https:// 地址）`);
+    return '';
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    if (strict) throw makeConfigError('INVALID_CONFIG', '上游 MCP URL 必须使用 http:// 或 https:// 协议');
+    return '';
+  }
+  return u.toString();
+}
+
 export function normalizePublicOrigin(raw, { strict = false } = {}) {
   const s = typeof raw === 'string' ? raw.trim() : '';
   if (!s) return '';
@@ -192,6 +264,10 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
 
   const panelIn = (src.panel && typeof src.panel === 'object') ? src.panel : {};
   const mcpIn = (src.mcp && typeof src.mcp === 'object') ? src.mcp : {};
+  const kernelIn = (src.kernel && typeof src.kernel === 'object') ? src.kernel : {};
+  const kernelHttpIn = (kernelIn.http && typeof kernelIn.http === 'object') ? kernelIn.http : {};
+  const kernelStdioIn = (kernelIn.stdio && typeof kernelIn.stdio === 'object') ? kernelIn.stdio : {};
+  const kernelGwIn = (kernelIn.gateway && typeof kernelIn.gateway === 'object') ? kernelIn.gateway : {};
   const wsIn = (src.workspace && typeof src.workspace === 'object') ? src.workspace : {};
   const pubIn = (src.publishing && typeof src.publishing === 'object') ? src.publishing : {};
   const frpIn = (pubIn.frp && typeof pubIn.frp === 'object') ? pubIn.frp : {};
@@ -266,6 +342,26 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
     })
     .filter(Boolean);
 
+  const rawKernelType = typeof kernelIn.type === 'string' ? kernelIn.type.trim().toLowerCase() : def.kernel.type;
+  if (!KERNEL_TYPES.includes(rawKernelType) && strict) {
+    throw makeConfigError('INVALID_CONFIG', `kernel.type 必须是 ${KERNEL_TYPES.join(' / ')} 之一`);
+  }
+  const kernelType = KERNEL_TYPES.includes(rawKernelType) ? rawKernelType : def.kernel.type;
+
+  const rawExtApproval = typeof kernelGwIn.approvalMode === 'string'
+    ? kernelGwIn.approvalMode.trim().toLowerCase()
+    : def.kernel.gateway.approvalMode;
+  if (!EXTERNAL_APPROVAL_MODES.includes(rawExtApproval) && strict) {
+    throw makeConfigError('INVALID_CONFIG', `kernel.gateway.approvalMode 必须是 ${EXTERNAL_APPROVAL_MODES.join(' / ')} 之一`);
+  }
+  const extApprovalMode = EXTERNAL_APPROVAL_MODES.includes(rawExtApproval)
+    ? rawExtApproval
+    : def.kernel.gateway.approvalMode;
+
+  const kernelHttpUrl = normalizeUpstreamHttpUrl(kernelHttpIn.url, { strict });
+  const rawStdioCwd = expandHomeDir(kernelStdioIn.cwd);
+  const kernelStdioCwd = rawStdioCwd ? path.resolve(rawStdioCwd) : '';
+
   return {
     schemaVersion: CONFIG_SCHEMA_VERSION,
     panel: {
@@ -280,6 +376,29 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
       authEnabled: mcpIn.authEnabled !== undefined ? Boolean(mcpIn.authEnabled) : def.mcp.authEnabled,
       maxBodyBytes: asIntInRange(mcpIn.maxBodyBytes, def.mcp.maxBodyBytes, 64 * 1024, 64 * 1024 * 1024, 'mcp.maxBodyBytes', strict),
       maxSessions: asIntInRange(mcpIn.maxSessions, def.mcp.maxSessions, 10, 5000, 'mcp.maxSessions', strict),
+    },
+    kernel: {
+      type: kernelType,
+      http: {
+        url: kernelHttpUrl,
+        bearerToken: typeof kernelHttpIn.bearerToken === 'string' ? kernelHttpIn.bearerToken.trim() : def.kernel.http.bearerToken,
+        headers: asStringMap(kernelHttpIn.headers, def.kernel.http.headers, { maxEntries: 32, headerMode: true, fieldName: 'kernel.http.headers', strict }),
+        timeoutMs: asIntInRange(kernelHttpIn.timeoutMs, def.kernel.http.timeoutMs, 3000, 600000, 'kernel.http.timeoutMs', strict),
+      },
+      stdio: {
+        command: typeof kernelStdioIn.command === 'string' ? kernelStdioIn.command.trim() : def.kernel.stdio.command,
+        args: asRawStringArray(kernelStdioIn.args, def.kernel.stdio.args, { maxItems: 64 }),
+        cwd: kernelStdioCwd,
+        env: asStringMap(kernelStdioIn.env, def.kernel.stdio.env, { maxEntries: 64, fieldName: 'kernel.stdio.env', strict }),
+        timeoutMs: asIntInRange(kernelStdioIn.timeoutMs, def.kernel.stdio.timeoutMs, 3000, 600000, 'kernel.stdio.timeoutMs', strict),
+      },
+      gateway: {
+        readOnlyOnly: kernelGwIn.readOnlyOnly !== undefined ? Boolean(kernelGwIn.readOnlyOnly) : def.kernel.gateway.readOnlyOnly,
+        disabledTools: asStringList(kernelGwIn.disabledTools, def.kernel.gateway.disabledTools, { maxItems: 500 }),
+        approvalMode: extApprovalMode,
+        approvalTimeoutSec: asIntInRange(kernelGwIn.approvalTimeoutSec, def.kernel.gateway.approvalTimeoutSec, 15, 300, 'kernel.gateway.approvalTimeoutSec', strict),
+        serverName: typeof kernelGwIn.serverName === 'string' ? kernelGwIn.serverName.trim().slice(0, 80) : def.kernel.gateway.serverName,
+      },
     },
     workspace: {
       root: wsRoot,
@@ -331,12 +450,14 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
   };
 }
 
+const REPLACE_MAP_KEYS = new Set(['headers', 'env']);
+
 function deepMergeObjects(base, patch) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return base;
   const out = { ...base };
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
-    if (v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) {
+    if (!REPLACE_MAP_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) {
       out[k] = deepMergeObjects(base[k], v);
     } else {
       out[k] = v;
@@ -396,6 +517,21 @@ export function sanitizeConfigForExport(config) {
   if (clone.publishing && clone.publishing.cloudflared) {
     clone.publishing.cloudflared.tunnelToken = '';
   }
+  if (clone.kernel) {
+    if (clone.kernel.http) {
+      clone.kernel.http.bearerToken = '';
+      if (clone.kernel.http.headers && typeof clone.kernel.http.headers === 'object') {
+        for (const k of Object.keys(clone.kernel.http.headers)) {
+          if (/auth|token|key|secret|cookie|pass/i.test(k)) {
+            clone.kernel.http.headers[k] = '';
+          }
+        }
+      }
+    }
+    if (clone.kernel.stdio && clone.kernel.stdio.env) {
+      clone.kernel.stdio.env = {};
+    }
+  }
   return clone;
 }
 
@@ -422,6 +558,14 @@ export function classifyConfigChanges(prev, next) {
   if (!eq(prev.mcp.authEnabled, next.mcp.authEnabled)) mcpRestart.push('mcp.authEnabled');
   if (!eq(prev.mcp.maxBodyBytes, next.mcp.maxBodyBytes)) mcpRestart.push('mcp.maxBodyBytes');
   if (!eq(prev.mcp.maxSessions, next.mcp.maxSessions)) mcpRestart.push('mcp.maxSessions');
+
+  if (!eq(prev.kernel && prev.kernel.type, next.kernel && next.kernel.type)) mcpRestart.push('kernel.type');
+  if (!eq(prev.kernel && prev.kernel.http, next.kernel && next.kernel.http)) mcpRestart.push('kernel.http');
+  if (!eq(prev.kernel && prev.kernel.stdio, next.kernel && next.kernel.stdio)) mcpRestart.push('kernel.stdio');
+  if (!eq(prev.kernel && prev.kernel.gateway && prev.kernel.gateway.serverName, next.kernel && next.kernel.gateway && next.kernel.gateway.serverName)) {
+    mcpRestart.push('kernel.gateway.serverName');
+  }
+  if (!eq(prev.kernel && prev.kernel.gateway, next.kernel && next.kernel.gateway)) hot.push('kernel.gateway');
 
   if (!eq(prev.publishing.provider, next.publishing.provider)) mcpRestart.push('publishing.provider');
   if (!eq(prev.publishing.publicBaseUrl, next.publishing.publicBaseUrl)) mcpRestart.push('publishing.publicBaseUrl');

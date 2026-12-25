@@ -3248,6 +3248,7 @@ export function createWorkspaceTools({
   }
 
   return {
+    kernelType: 'builtin',
     get root() { return rootReal; },
     get initialRoot() { return initialRoot; },
     get workspaceEpoch() { return workspaceEpoch; },

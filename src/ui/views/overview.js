@@ -204,15 +204,22 @@ export function renderOverviewView(root, ctx) {
   );
 
   // Risk banner (only shown when a protection is lowered or workspace is broad)
+  const kernelCfg = cfg.kernel || { type: 'builtin', gateway: {} };
+  const isExternalKernel = kernelCfg.type && kernelCfg.type !== 'builtin';
+  const kInfo = st.kernel || {};
   const risks = [];
-  if (st.mode === 'full') risks.push('完整模式已开启（允许执行本机命令）');
-  if (!st.sandboxEnabled) risks.push('路径沙箱已临时关闭（重启管理后台后自动恢复）');
-  if (!st.sensitiveFilter) risks.push('敏感路径过滤已临时关闭（重启管理后台后自动恢复）');
-  if (cfg.mcp && cfg.mcp.authEnabled === false) risks.push('MCP 认证已关闭');
-  if (st.workspaceWarning) risks.push(st.workspaceWarning);
-  if (st.elevationExpiresAt && st.elevationExpiresAt > Date.now()) {
-    risks.push(`临时放权倒计时：剩余 ${formatRemaining(st.elevationExpiresAt)} 自动恢复只读与安全保护`);
+  if (!isExternalKernel) {
+    if (st.mode === 'full') risks.push('完整模式已开启（允许执行本机命令）');
+    if (!st.sandboxEnabled) risks.push('路径沙箱已临时关闭（重启管理后台后自动恢复）');
+    if (!st.sensitiveFilter) risks.push('敏感路径过滤已临时关闭（重启管理后台后自动恢复）');
+    if (st.workspaceWarning) risks.push(st.workspaceWarning);
+    if (st.elevationExpiresAt && st.elevationExpiresAt > Date.now()) {
+      risks.push(`临时放权倒计时：剩余 ${formatRemaining(st.elevationExpiresAt)} 自动恢复只读与安全保护`);
+    }
+  } else if (running && !kInfo.connected && kInfo.lastError) {
+    risks.push(`外部 ${kernelCfg.type.toUpperCase()} 内核未连通：${kInfo.lastError}`);
   }
+  if (cfg.mcp && cfg.mcp.authEnabled === false) risks.push('MCP 认证已关闭');
 
   const riskBanner = risks.length > 0
     ? el('div', { className: 'banner warn banner-inline' },
@@ -274,54 +281,113 @@ export function renderOverviewView(root, ctx) {
     return el('option', { value: p, text: label, selected: p === st.workspaceRoot ? 'selected' : null });
   }));
 
+  const extApprovalLabel = (m) => (m === 'all' ? '全部审批' : (m === 'non_readonly' ? '非只读审批' : '委派上游'));
+  const extReadOnlyOn = Boolean(kernelCfg.gateway && kernelCfg.gateway.readOnlyOnly);
+
+  const statCard2 = isExternalKernel
+    ? el('div', { className: 'stat-card' },
+        el('div', { className: 'stat-label', text: `外部内核 · 可用 ${(st.tools || []).length}/${(st.toolCatalog || []).length} 工具` }),
+        el('div', { className: 'stat-inline-row' },
+          el('span', {
+            className: !running ? 'pill' : (kInfo.connected ? 'pill ok' : 'pill warn'),
+            text: !running ? 'MCP 未启动' : (kInfo.connected ? '上游已连接' : '上游未连通'),
+          }),
+          el('button', {
+            className: 'btn sm',
+            type: 'button',
+            disabled: !running || st.kernelType === 'builtin',
+            text: '刷新工具',
+            onClick: async () => {
+              try {
+                await ctx.api('POST', '/api/kernel/refresh', {});
+                ctx.toast('已刷新上游工具清单', 'ok');
+                await ctx.refresh();
+              } catch (err) {
+                ctx.toast(err.message, 'err');
+              }
+            },
+          })
+        ),
+        el('div', { className: 'stat-inline-row' },
+          el('button', {
+            className: `btn sm${extReadOnlyOn ? ' primary' : ''}`,
+            type: 'button',
+            text: extReadOnlyOn ? '只读护栏：已开' : '只读护栏：关',
+            onClick: async () => {
+              try {
+                await ctx.api('POST', '/api/config', { kernel: { gateway: { readOnlyOnly: !extReadOnlyOn } } });
+                ctx.toast(`协议级只读护栏已${!extReadOnlyOn ? '开启' : '关闭'}`, 'ok');
+                await ctx.refresh();
+              } catch (err) {
+                ctx.toast(err.message, 'err');
+              }
+            },
+          })
+        )
+      )
+    : el('div', { className: 'stat-card' },
+        el('div', { className: 'stat-label', text: `权限模式 · 启用 ${(st.tools || []).length}/${(st.allToolNames || []).length || 14} 工具` }),
+        el('div', { className: 'mode-seg' },
+          ['readonly', 'write', 'full'].map((m) => el('button', {
+            type: 'button',
+            className: `mode-seg-btn${st.mode === m ? ` active${m === 'full' ? ' danger' : (m === 'write' ? ' warn' : '')}` : ''}`,
+            text: m === 'readonly' ? '只读' : (m === 'write' ? '可写' : '完整'),
+            onClick: () => quickSetMode(m),
+          }))
+        ),
+        el('div', { className: 'stat-inline-row' }, ttlSelect)
+      );
+
+  const statCard3 = isExternalKernel
+    ? el('div', { className: 'stat-card' },
+        el('div', { className: 'stat-label', text: `上游 MCP（${kernelCfg.type.toUpperCase()}）` }),
+        el('div', { className: 'stat-inline-row' },
+          el('span', { className: 'mono cell-clip', text: (kInfo.serverInfo && kInfo.serverInfo.name) || kernelCfg.type.toUpperCase() }),
+          el('button', { className: 'btn sm', type: 'button', text: '切换内核', onClick: () => ctx.navigate('workspace') })
+        ),
+        el('div', { className: 'stat-sub mono', title: kInfo.endpoint || '', text: kInfo.endpoint || '未填写上游地址' })
+      )
+    : el('div', { className: 'stat-card' },
+        el('div', { className: 'stat-label', text: '当前工作区（快切）' }),
+        el('div', { className: 'stat-inline-row' },
+          wsQuickSelect,
+          el('button', {
+            className: 'btn sm',
+            type: 'button',
+            text: '浏览',
+            onClick: () => ctx.openFolderPicker({
+              initialPath: st.workspaceRoot,
+              onSelect: async (chosen) => {
+                try {
+                  await ctx.api('POST', '/api/workspace', { workspace: chosen });
+                  ctx.toast('工作区已切换并立即生效', 'ok');
+                  await ctx.refresh();
+                } catch (err) {
+                  ctx.toast(err.message, 'err');
+                }
+              },
+            }),
+          })
+        ),
+        el('div', { className: 'stat-sub mono', title: st.workspaceRoot, text: st.workspaceRoot || wsName })
+      );
+
   const metrics = el('section', { className: 'grid-4' },
     el('div', { className: 'stat-card' },
       el('div', { className: 'stat-label', text: '端口（MCP / 管理后台）' }),
       el('div', { className: 'stat-value mono', text: `${running ? mcp.port : (cfg.mcp ? cfg.mcp.port : 8766)} / ${st.panelPort}` }),
       el('div', { className: 'stat-sub', text: running ? `已连接客户端 ${mcp.activeSessions || 0}${paused ? ' · 已暂停' : ''}` : 'MCP 未启动' })
     ),
-    el('div', { className: 'stat-card' },
-      el('div', { className: 'stat-label', text: `权限模式 · 启用 ${(st.tools || []).length}/${(st.allToolNames || []).length || 14} 工具` }),
-      el('div', { className: 'mode-seg' },
-        ['readonly', 'write', 'full'].map((m) => el('button', {
-          type: 'button',
-          className: `mode-seg-btn${st.mode === m ? ` active${m === 'full' ? ' danger' : (m === 'write' ? ' warn' : '')}` : ''}`,
-          text: m === 'readonly' ? '只读' : (m === 'write' ? '可写' : '完整'),
-          onClick: () => quickSetMode(m),
-        }))
-      ),
-      el('div', { className: 'stat-inline-row' }, ttlSelect)
-    ),
-    el('div', { className: 'stat-card' },
-      el('div', { className: 'stat-label', text: '当前工作区（快切）' }),
-      el('div', { className: 'stat-inline-row' },
-        wsQuickSelect,
-        el('button', {
-          className: 'btn sm',
-          type: 'button',
-          text: '浏览',
-          onClick: () => ctx.openFolderPicker({
-            initialPath: st.workspaceRoot,
-            onSelect: async (chosen) => {
-              try {
-                await ctx.api('POST', '/api/workspace', { workspace: chosen });
-                ctx.toast('工作区已切换并立即生效', 'ok');
-                await ctx.refresh();
-              } catch (err) {
-                ctx.toast(err.message, 'err');
-              }
-            },
-          }),
-        })
-      ),
-      el('div', { className: 'stat-sub mono', title: st.workspaceRoot, text: st.workspaceRoot || wsName })
-    ),
+    statCard2,
+    statCard3,
     el('div', { className: 'stat-card' },
       el('div', { className: 'stat-label', text: 'OAuth 客户端 / 审批' }),
       el('div', { className: 'stat-value', text: `${oauthSummary.clientCount}` }),
       el('div', {
         className: 'stat-sub',
-        text: `审批：${cfg.workspace && cfg.workspace.requireApproval !== 'off' ? cfg.workspace.requireApproval : '直通'} · 快照：${cfg.workspace && cfg.workspace.snapshotsEnabled !== false ? '开' : '关'}`,
+        text: isExternalKernel
+          ? `网关审批：${extApprovalLabel(kernelCfg.gateway && kernelCfg.gateway.approvalMode)}`
+          : `审批：${cfg.workspace && cfg.workspace.requireApproval !== 'off' ? cfg.workspace.requireApproval : '直通'} · 快照：${cfg.workspace && cfg.workspace.snapshotsEnabled !== false ? '开' : '关'}`,
       })
     )
   );

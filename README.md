@@ -32,6 +32,8 @@
 - **默认安全、按需放权**：默认 `readonly` 只读模式 + 「工作区路径沙箱」+ 「敏感路径过滤」（自动屏蔽 `.env*`、私钥、`.git`、云凭据与状态目录）；随时可在本地后台一键切换 `readonly` / `write` / `full` 权限，且高风险开关不持久化。
 - **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 独立监听（默认 `127.0.0.1:8766`）；公网仅转发 MCP 端口，管理面板永不暴露公网，启停或重启 MCP 时后台不断线。
 - **7 视图本地 Web 管理后台**：覆盖总览、网络与公网发布、工作区与工具、安全与防护、OAuth 与凭证、日志与审计、系统与配置；所有配置自动持久化到 `~/.localmcp/config.json`。
+- **可插拔 MCP 内核与分层治理**：默认开箱即用内置 14 个本地工作区工具；也支持在管理后台无缝切换为**外部 Streamable HTTP / Stdio MCP 内核**（复用 LocalMCP 的公网穿透、OAuth 2.0、协议级只读护栏、单工具开关、可选网关审批、统一审计与紧急熔断），安全视图按当前内核自动分层呈现。
+- **附带 DeepSeek Harness（DSH）会话桥接插件（`dsh-plugin/`）**：可直接在 DSH 中安装，将任意运行中的 DSH 会话（文件、Shell、可见终端、Timeline、CUA 自动电脑操作、SSH 远程工作区及全部插件工具）暴露为本机 MCP，配合 LocalMCP 交给网页端 Gemini 使用，并支持在 DSH 会话间一键热切换绑定目标。
 - **灵活的公网发布**：默认零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），一等支持 **Tailscale Funnel（免费永久固定 `.ts.net` HTTPS 域名）** 与自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
 - **专为网页端 AI 优化的工具集**：14 个高复用工作区工具——新增批量读取 `read_many_files`、多模态看图 `read_media`、只读安全审查 `git_inspect`、长命令日志续读 `read_command_output`，并增强单文件多块编辑、`apply_patch` 移动重命名与搜索上下文行；内置严格 UTF-8 校验、raw-byte SHA-256 乐观锁、原子写、**写前自动快照与一键回滚**，以及可选的**本地面板实时人工审批**。
 - **标准 MCP + OAuth 2.0**：内置完整 OAuth 2.0（动态客户端注册、PKCE、中英双语同意页、**本地管理后台一键批准免复制令牌**、按客户端独立最高权限上限与单独/全量吊销），兼容 MCP `2024-11-05` 及 `2026-07-28` 最小特性集。
@@ -40,6 +42,7 @@
 
 - [公网发布与反向代理指南](docs/DEPLOYMENT.md) — 自建 FRP (`frpc.toml`)、Caddy、Nginx、Cloudflare Tunnel 与 `localhost.run` 详细配置及信任边界
 - [架构决策与路线图](docs/DECISION.md) — 同类项目对比、架构取舍、已落地能力与 Backlog
+- [DSH 会话桥接插件说明](dsh-plugin/README.md) — 将 DeepSeek Harness 会话工具环境交给 Gemini 网页端的安装与联动指南
 - [安全模型与漏洞报告](SECURITY.md) — 认证授权、沙箱边界、凭据存储与安全上报流程
 - [更新日志](CHANGELOG.md) — 版本演进记录
 - [贡献指南](CONTRIBUTING.md) — 本地开发、测试与 PR 规范
@@ -189,10 +192,23 @@ node src/cli.mjs mcp start
 
 常用参数：`--panel-port <端口>`（默认 `18765`）、`--port <端口>`（默认 `8766`）、`--host <地址>`、`-w/--workspace <目录>`、`--config <路径>`、`--save`、`--read-only` / `--allow-write` / `--allow-shell`、`--tunnel <auto\|external\|tailscale\|quick\|named\|ssh\|none>`、`--ttl <分钟>`、`--panel-only`、`--public-url <url>`、`--tunnel-token <token>`、`--state-dir <目录>`、`--no-sandbox`、`--allow-sensitive`、`--no-auth`、`--no-tunnel`、`--no-download`、`--open`。
 
+## 进阶用法：接入外部 MCP 内核 & 联动 DSH 会话插件
+
+除了默认开箱即用的内置本地工作区，LocalMCP 还可以作为**面向网页端 AI 的通用 MCP 安全网关**代理任意外部 MCP 服务：
+
+1. **接入附带的 DSH 会话桥接插件（推荐）**：
+   - 在 DeepSeek Harness 中打开 **插件 → 添加插件**，直接选择仓库内的 `dsh-plugin` 目录安装；
+   - 在 DSH 任意会话输入框上方展开 **「LocalMCP 桥接」** 状态条（或输入 `/localmcp status` / `/localmcp token`），复制地址与 Bearer Token；
+   - 在 LocalMCP 管理后台 **「内核与工具」** 选择 **「外部 HTTP MCP 内核」** → 点击快捷预设填入 `http://127.0.0.1:19876/mcp` → 粘贴 Token → 测试连接并重启 MCP；
+   - 在 LocalMCP **「安全与防护」** 保持 **「委派上游内核审批」**，避免与 DSH 原生审批弹窗重复；
+   - 后续在 DSH 切换项目会话时，点一下新会话里的 **「绑定本会话」**（或 `/localmcp bind`）即可热切换网页端 Gemini 接管的环境，无需重配网页端连接器。
+2. **接入任意第三方 Stdio / HTTP MCP**（例如 `dsh --profile cua-mcp`、Playwright MCP、数据库 MCP）：
+   - 在 **「内核与工具」** 切换为外部 HTTP 或 Stdio 内核并填写连接参数，即可享有公网穿透、OAuth 2.0 认证、协议级只读护栏（`readOnlyHint`）、单工具开关、可选网关审批与一键熔断。
+
 ## 测试与验证
 
 ```bash
-# 运行 80 项离线自动化测试（Windows：79 通过 + 1 项 POSIX 专属跳过）
+# 运行 83 项离线自动化测试（Windows：82 通过 + 1 项 POSIX 专属跳过）
 npm test
 
 # 真实公网隧道端到端冒烟测试（需联网，不随 npm test 运行）
@@ -209,6 +225,7 @@ src/
   app.mjs            # 兼容入口（导出 startLocalMcpHost 及旧版 startLocalMcp）
   server.mjs         # Streamable HTTP MCP 路由（含 2026-07-28 最小兼容）与鉴权
   tools.mjs          # 14 个工作区工具、双层防护、原子写、SHA-256 乐观锁、审批钩子与审计
+  kernel.mjs         # 可插拔外部 MCP 内核（零依赖 Streamable HTTP/SSE & Stdio 客户端 + 协议级治理）
   snapshots.mjs      # 写前自动文件快照与冲突检测一键回滚引擎
   oauth.mjs          # 零依赖 OAuth 2.0 授权服务器（Origin 锁定、客户端管理与吊销）
   tunnel.mjs         # cloudflared 与 localhost.run SSH 隧道管理器
@@ -219,6 +236,7 @@ src/
   runtime.mjs        # runtime.json 本地运行会话管理
   client.mjs         # CLI 使用的回环 Admin API 客户端
   search-worker.mjs  # search_files / find_files 的 worker_threads 入口
+dsh-plugin/          # 附带的可安装 DeepSeek Harness 会话 MCP 桥接插件（Host + Client UI）
 test/                # 自动化测试套件 + 端到端冒烟测试
 docs/                # 部署指南、架构决策文档与界面截图
 ```

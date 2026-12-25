@@ -26,6 +26,7 @@ import {
 } from './server.mjs';
 import { createOAuthManager } from './oauth.mjs';
 import { createWorkspaceTools, getBlockedCommandRules, MODES, readSpilledCommandOutput } from './tools.mjs';
+import { createExternalMcpKernel, probeExternalKernel } from './kernel.mjs';
 import { TunnelSupervisor } from './supervisor.mjs';
 import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
 import { listSnapshots, restoreSnapshot } from './snapshots.mjs';
@@ -257,6 +258,7 @@ export async function startLocalMcpHost(options = {}) {
         auditId: p.auditId,
         tool: p.tool,
         argsSummary: p.argsSummary,
+        argsPreview: p.argsPreview || null,
         workspace: p.workspace,
         diffPreview: p.diffPreview || null,
         command: p.command || null,
@@ -270,7 +272,10 @@ export async function startLocalMcpHost(options = {}) {
   }
 
   function requestToolApproval(reqInfo) {
-    const timeoutSec = (config.workspace && config.workspace.approvalTimeoutSec) || 60;
+    const isExt = mcpTools && mcpTools.kernelType && mcpTools.kernelType !== 'builtin';
+    const timeoutSec = isExt
+      ? ((config.kernel && config.kernel.gateway && config.kernel.gateway.approvalTimeoutSec) || 60)
+      : ((config.workspace && config.workspace.approvalTimeoutSec) || 60);
     const id = crypto.randomBytes(8).toString('hex');
     const createdAt = Date.now();
     const expiresAt = createdAt + timeoutSec * 1000;
@@ -434,6 +439,9 @@ export async function startLocalMcpHost(options = {}) {
 
   function previewToolCatalog() {
     if (mcpTools) return mcpTools.listAllToolCatalog();
+    if (config.kernel && config.kernel.type !== 'builtin') {
+      return [];
+    }
     // Compute offline catalog matching current workspace config
     const temp = createWorkspaceTools({
       workspaceDir: (() => {
@@ -455,31 +463,44 @@ export async function startLocalMcpHost(options = {}) {
 
   function applyHotConfigToRunningMcp() {
     if (mcpTools) {
-      if (mcpTools.mode !== config.workspace.mode) mcpTools.setMode(config.workspace.mode);
-      try {
-        const nextReal = resolveWorkspaceDirCheck(config.workspace.root);
-        if (mcpTools.root !== nextReal) mcpTools.setWorkspace(nextReal);
-      } catch (e) {
-        pushLog('workspace', 'warn', `工作区路径热更新跳过: ${e.message}`);
+      if (!mcpTools.kernelType || mcpTools.kernelType === 'builtin') {
+        if (mcpTools.mode !== config.workspace.mode) mcpTools.setMode(config.workspace.mode);
+        try {
+          const nextReal = resolveWorkspaceDirCheck(config.workspace.root);
+          if (mcpTools.root !== nextReal) mcpTools.setWorkspace(nextReal);
+        } catch (e) {
+          pushLog('workspace', 'warn', `工作区路径热更新跳过: ${e.message}`);
+        }
+        mcpTools.setSandboxDisabled(!config.workspace.sandbox);
+        mcpTools.setAllowSensitive(!config.workspace.sensitiveFilter);
+        mcpTools.setDisabledTools(config.workspace.disabledTools);
+        mcpTools.setSkipDirs(config.workspace.skipDirs);
+        mcpTools.setExtraSensitivePatterns(config.workspace.extraSensitivePatterns);
+        mcpTools.setCommandTimeoutMs(config.workspace.commandTimeoutMs);
+        mcpTools.setAuditConfig({
+          enabled: config.logging.auditEnabled,
+          maxLines: config.logging.maxAuditLines,
+        });
+        mcpTools.setSnapshotConfig({
+          enabled: config.workspace.snapshotsEnabled !== false,
+          maxCount: config.workspace.maxSnapshots || 100,
+        });
+        mcpTools.setApprovalConfig({
+          mode: config.workspace.requireApproval || 'off',
+          handler: requestToolApproval,
+        });
+      } else {
+        mcpTools.setGatewayConfig({
+          readOnlyOnly: Boolean(config.kernel && config.kernel.gateway && config.kernel.gateway.readOnlyOnly),
+          disabledTools: (config.kernel && config.kernel.gateway && config.kernel.gateway.disabledTools) || [],
+          approvalMode: (config.kernel && config.kernel.gateway && config.kernel.gateway.approvalMode) || 'upstream',
+          handler: requestToolApproval,
+        });
+        mcpTools.setAuditConfig({
+          enabled: config.logging.auditEnabled,
+          maxLines: config.logging.maxAuditLines,
+        });
       }
-      mcpTools.setSandboxDisabled(!config.workspace.sandbox);
-      mcpTools.setAllowSensitive(!config.workspace.sensitiveFilter);
-      mcpTools.setDisabledTools(config.workspace.disabledTools);
-      mcpTools.setSkipDirs(config.workspace.skipDirs);
-      mcpTools.setExtraSensitivePatterns(config.workspace.extraSensitivePatterns);
-      mcpTools.setCommandTimeoutMs(config.workspace.commandTimeoutMs);
-      mcpTools.setAuditConfig({
-        enabled: config.logging.auditEnabled,
-        maxLines: config.logging.maxAuditLines,
-      });
-      mcpTools.setSnapshotConfig({
-        enabled: config.workspace.snapshotsEnabled !== false,
-        maxCount: config.workspace.maxSnapshots || 100,
-      });
-      mcpTools.setApprovalConfig({
-        mode: config.workspace.requireApproval || 'off',
-        handler: requestToolApproval,
-      });
     }
     const oauthPatch = {
       expectedToken: ownerToken,
@@ -499,46 +520,90 @@ export async function startLocalMcpHost(options = {}) {
     mcpLastError = null;
     syncRuntimeFile();
 
-    let workspaceRoot;
-    try {
-      workspaceRoot = resolveWorkspaceDirCheck(config.workspace.root);
-    } catch (err) {
-      mcpState = 'error';
-      mcpLastError = err.message;
-      syncRuntimeFile();
-      throw err;
-    }
-
     const startConfigSnapshot = JSON.parse(JSON.stringify(config));
-    const tools = createWorkspaceTools({
-      workspaceDir: workspaceRoot,
-      mode: startConfigSnapshot.workspace.mode,
-      stateDir,
-      log: (...a) => pushLog('mcp', 'info', ...a),
-      allowSensitive: !startConfigSnapshot.workspace.sensitiveFilter,
-      sandbox: startConfigSnapshot.workspace.sandbox,
-      disabledTools: startConfigSnapshot.workspace.disabledTools,
-      skipDirs: startConfigSnapshot.workspace.skipDirs,
-      extraSensitivePatterns: startConfigSnapshot.workspace.extraSensitivePatterns,
-      commandTimeoutMs: startConfigSnapshot.workspace.commandTimeoutMs,
-      auditEnabled: startConfigSnapshot.logging.auditEnabled,
-      maxAuditLines: startConfigSnapshot.logging.maxAuditLines,
-      snapshotsEnabled: startConfigSnapshot.workspace.snapshotsEnabled !== false,
-      maxSnapshots: startConfigSnapshot.workspace.maxSnapshots || 100,
-      requireApproval: startConfigSnapshot.workspace.requireApproval || 'off',
-      requestApproval: requestToolApproval,
-      onEvent: (evt) => {
-        if (!evt) return;
-        if (evt.type === 'call_start' || evt.type === 'call_end') {
-          broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
-          if (evt.type === 'call_end' && evt.entry) {
-            broadcastEvent('audit', evt.entry);
+    const kernelType = (startConfigSnapshot.kernel && startConfigSnapshot.kernel.type) || 'builtin';
+    let tools;
+    if (kernelType === 'builtin') {
+      let workspaceRoot;
+      try {
+        workspaceRoot = resolveWorkspaceDirCheck(config.workspace.root);
+      } catch (err) {
+        mcpState = 'error';
+        mcpLastError = err.message;
+        syncRuntimeFile();
+        throw err;
+      }
+      tools = createWorkspaceTools({
+        workspaceDir: workspaceRoot,
+        mode: startConfigSnapshot.workspace.mode,
+        stateDir,
+        log: (...a) => pushLog('mcp', 'info', ...a),
+        allowSensitive: !startConfigSnapshot.workspace.sensitiveFilter,
+        sandbox: startConfigSnapshot.workspace.sandbox,
+        disabledTools: startConfigSnapshot.workspace.disabledTools,
+        skipDirs: startConfigSnapshot.workspace.skipDirs,
+        extraSensitivePatterns: startConfigSnapshot.workspace.extraSensitivePatterns,
+        commandTimeoutMs: startConfigSnapshot.workspace.commandTimeoutMs,
+        auditEnabled: startConfigSnapshot.logging.auditEnabled,
+        maxAuditLines: startConfigSnapshot.logging.maxAuditLines,
+        snapshotsEnabled: startConfigSnapshot.workspace.snapshotsEnabled !== false,
+        maxSnapshots: startConfigSnapshot.workspace.maxSnapshots || 100,
+        requireApproval: startConfigSnapshot.workspace.requireApproval || 'off',
+        requestApproval: requestToolApproval,
+        onEvent: (evt) => {
+          if (!evt) return;
+          if (evt.type === 'call_start' || evt.type === 'call_end') {
+            broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
+            if (evt.type === 'call_end' && evt.entry) {
+              broadcastEvent('audit', evt.entry);
+            }
+          } else if (evt.type === 'workspace_changed' || evt.type === 'mode_changed') {
+            broadcastEvent('status', buildFullStatus());
           }
-        } else if (evt.type === 'workspace_changed' || evt.type === 'mode_changed') {
-          broadcastEvent('status', buildFullStatus());
-        }
-      },
-    });
+        },
+      });
+    } else {
+      if (kernelType === 'http' && !(startConfigSnapshot.kernel.http && startConfigSnapshot.kernel.http.url)) {
+        const err = Object.assign(new Error('已选择外部 HTTP MCP 内核，但尚未填写上游 URL（例如 http://127.0.0.1:19876/mcp）。'), { code: 'KERNEL_NOT_CONFIGURED' });
+        mcpState = 'error';
+        mcpLastError = err.message;
+        syncRuntimeFile();
+        throw err;
+      }
+      if (kernelType === 'stdio' && !(startConfigSnapshot.kernel.stdio && startConfigSnapshot.kernel.stdio.command)) {
+        const err = Object.assign(new Error('已选择外部 Stdio MCP 内核，但尚未填写启动命令（例如 dsh 或 node）。'), { code: 'KERNEL_NOT_CONFIGURED' });
+        mcpState = 'error';
+        mcpLastError = err.message;
+        syncRuntimeFile();
+        throw err;
+      }
+      tools = createExternalMcpKernel({
+        kernel: startConfigSnapshot.kernel,
+        stateDir,
+        log: (...a) => pushLog('kernel', 'info', ...a),
+        auditEnabled: startConfigSnapshot.logging.auditEnabled,
+        maxAuditLines: startConfigSnapshot.logging.maxAuditLines,
+        requestApproval: requestToolApproval,
+        onEvent: (evt) => {
+          if (!evt) return;
+          if (evt.type === 'call_start' || evt.type === 'call_end') {
+            broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
+            if (evt.type === 'call_end' && evt.entry) {
+              broadcastEvent('audit', evt.entry);
+            }
+          } else if (evt.type === 'tools_changed' || evt.type === 'upstream_error') {
+            broadcastEvent('status', buildFullStatus());
+          }
+        },
+      });
+      try {
+        await tools.connect();
+        const summary = tools.getUpstreamSummary();
+        pushLog('kernel', 'info', `外部 ${kernelType.toUpperCase()} MCP 内核已连接：${summary.endpoint}（发现 ${summary.toolCount} 个工具）`);
+      } catch (err) {
+        pushLog('kernel', 'warn', `启动时暂未连上外部 ${kernelType.toUpperCase()} MCP（稍后将按需自动重连）：${err.message}`);
+      }
+    }
 
     const server = createWorkspaceServer({
       host: startConfigSnapshot.mcp.host,
@@ -566,6 +631,9 @@ export async function startLocalMcpHost(options = {}) {
     try {
       info = await server.start();
     } catch (err) {
+      if (typeof tools.close === 'function') {
+        try { await tools.close(); } catch (_) { /* ignore */ }
+      }
       const wrapped = formatListenError(err, startConfigSnapshot.mcp.host, startConfigSnapshot.mcp.port, 'MCP 服务');
       mcpState = 'error';
       mcpLastError = wrapped.message;
@@ -580,7 +648,9 @@ export async function startLocalMcpHost(options = {}) {
     mcpStartedAt = Date.now();
     appliedMcpConfig = startConfigSnapshot;
     mcpState = 'running';
-    pushLog('mcp', 'info', `MCP 服务已启动：${info.baseUrl}/mcp (模式=${tools.mode}, 工作区=${tools.root})`);
+    pushLog('mcp', 'info', kernelType === 'builtin'
+      ? `MCP 服务已启动：${info.baseUrl}/mcp (内核=内置工作区, 模式=${tools.mode}, 工作区=${tools.root})`
+      : `MCP 服务已启动：${info.baseUrl}/mcp (内核=外部 ${kernelType.toUpperCase()}, 上游=${tools.getUpstreamSummary().endpoint})`);
 
     const pub = startConfigSnapshot.publishing;
     if (['auto', 'quick', 'named', 'ssh', 'tailscale'].includes(pub.provider)) {
@@ -629,6 +699,7 @@ export async function startLocalMcpHost(options = {}) {
     }
     const sup = supervisor;
     const srv = mcpServer;
+    const prevTools = mcpTools;
     supervisor = null;
     mcpServer = null;
     mcpTools = null;
@@ -641,6 +712,9 @@ export async function startLocalMcpHost(options = {}) {
     }
     if (srv) {
       try { await srv.close(); } catch (_) { /* ignore */ }
+    }
+    if (prevTools && typeof prevTools.close === 'function') {
+      try { await prevTools.close(); } catch (_) { /* ignore */ }
     }
     mcpState = 'stopped';
     pushLog('mcp', 'info', 'MCP 服务已停止');
@@ -796,7 +870,7 @@ export async function startLocalMcpHost(options = {}) {
         const ms = Date.now() - t0;
         if (res.ok) {
           const json = await res.json().catch(() => null);
-          if (json && (json.name === SERVER_INFO.name || json.name === 'localmcp-workspace')) {
+          if (json && (json.product === 'localmcp' || json.name === SERVER_INFO.name || json.name === 'localmcp-workspace')) {
             publicReachable = true;
             add('public_health', '公网 /health 穿透连通性', 'PASS', `${target}/health 连通成功（${ms}ms，v${json.version}）`, { latencyMs: ms });
           } else {
@@ -872,9 +946,26 @@ export async function startLocalMcpHost(options = {}) {
     add('tailscale', ts.loggedIn ? 'PASS' : 'INFO', ts.installed
       ? (ts.loggedIn ? `已就绪 ${ts.publicBaseUrl}（支持免费固定域名 Tailscale Funnel）` : `已安装 ${ts.binPath}（当前未登录或未启动）`)
       : '未安装 Tailscale（可选，用于免费永久固定 HTTPS 域名）');
-    const sensRoot = checkSensitiveWorkspaceRoot(config.workspace.root, stateDir);
-    if (sensRoot.sensitive) {
-      add('workspace_scope', 'WARN', sensRoot.reason);
+    const cfgKernelType = (config.kernel && config.kernel.type) || 'builtin';
+    if (cfgKernelType === 'builtin') {
+      const sensRoot = checkSensitiveWorkspaceRoot(config.workspace.root, stateDir);
+      if (sensRoot.sensitive) {
+        add('workspace_scope', 'WARN', sensRoot.reason);
+      }
+    } else {
+      const summary = (mcpTools && typeof mcpTools.getUpstreamSummary === 'function')
+        ? mcpTools.getUpstreamSummary()
+        : null;
+      if (summary) {
+        add('external_kernel', summary.connected ? 'PASS' : 'WARN', summary.connected
+          ? `外部 ${cfgKernelType.toUpperCase()} 内核在线：${summary.endpoint}（可用工具 ${summary.activeToolCount}/${summary.toolCount}）`
+          : `外部 ${cfgKernelType.toUpperCase()} 内核未连通：${summary.lastError || summary.endpoint}`);
+      } else {
+        const ep = cfgKernelType === 'http'
+          ? (config.kernel.http && config.kernel.http.url)
+          : [config.kernel.stdio && config.kernel.stdio.command, ...((config.kernel.stdio && config.kernel.stdio.args) || [])].filter(Boolean).join(' ');
+        add('external_kernel', ep ? 'INFO' : 'WARN', ep ? `已配置外部 ${cfgKernelType.toUpperCase()} 内核：${ep}（启动 MCP 后连接）` : `已选择外部 ${cfgKernelType.toUpperCase()} 内核，但尚未填写连接参数`);
+      }
     }
 
     return { checks, stateDir, configPath: configFile, checkedAt: Date.now() };
@@ -933,10 +1024,23 @@ export async function startLocalMcpHost(options = {}) {
   }
 
   function buildStarterPrompt() {
+    const activeKernelType = (mcpTools && mcpTools.kernelType) || (config.kernel && config.kernel.type) || 'builtin';
+    const toolsList = previewToolCatalog().filter((t) => t.active).map((t) => t.name);
+    if (activeKernelType !== 'builtin') {
+      const up = (mcpTools && typeof mcpTools.getUpstreamSummary === 'function') ? mcpTools.getUpstreamSummary() : null;
+      const upName = (up && up.serverInfo && up.serverInfo.name) || (up && up.endpoint) || `外部 ${activeKernelType.toUpperCase()} MCP`;
+      const roOnly = Boolean(config.kernel && config.kernel.gateway && config.kernel.gateway.readOnlyOnly);
+      const prompt = [
+        `你已通过 LocalMCP 网关连接到我本机的外部 MCP 内核「${upName}」${roOnly ? '（当前网关开启了仅只读工具护栏）' : ''}。`,
+        toolsList.length > 0 ? `当前可用工具（${toolsList.length} 个）：${toolsList.join(', ')}。` : '请先查询可用工具列表确认当前工具环境。',
+        '',
+        '请直接通过这些工具与我本机环境协作；若某个操作触发了本地人工审批，请等待我确认后再继续下一步。请先确认你已就绪，然后开始处理我下面的任务：',
+      ].join('\n');
+      return { prompt, workspaceName: upName, mode: roOnly ? 'readonly' : 'external', tools: toolsList };
+    }
     const root = mcpTools ? mcpTools.root : config.workspace.root;
     const name = path.basename(root) || root;
     const activeMode = mcpTools ? mcpTools.mode : config.workspace.mode;
-    const toolsList = previewToolCatalog().filter((t) => t.active).map((t) => t.name);
     const osName = process.platform === 'win32' ? 'Windows (cmd.exe)' : (process.platform === 'darwin' ? 'macOS (sh)' : 'Linux (sh)');
     const modeDesc = activeMode === 'full'
       ? '完整模式（可读写文件 + 执行命令）'
@@ -969,6 +1073,26 @@ export async function startLocalMcpHost(options = {}) {
     const activeTools = toolCatalog.filter((t) => t.active).map((t) => t.name);
     const activeRoot = mcpTools ? mcpTools.root : config.workspace.root;
     const activeMode = mcpTools ? mcpTools.mode : config.workspace.mode;
+    const activeKernelType = (mcpTools && mcpTools.kernelType) || (config.kernel && config.kernel.type) || 'builtin';
+    const configuredKernelType = (config.kernel && config.kernel.type) || 'builtin';
+    const kernelSummary = (mcpTools && typeof mcpTools.getUpstreamSummary === 'function')
+      ? mcpTools.getUpstreamSummary()
+      : {
+          type: configuredKernelType,
+          connected: configuredKernelType === 'builtin' ? (mcpState === 'running') : false,
+          endpoint: configuredKernelType === 'http'
+            ? ((config.kernel && config.kernel.http && config.kernel.http.url) || '')
+            : (configuredKernelType === 'stdio'
+                ? [config.kernel && config.kernel.stdio && config.kernel.stdio.command, ...((config.kernel && config.kernel.stdio && config.kernel.stdio.args) || [])].filter(Boolean).join(' ')
+                : activeRoot),
+          serverInfo: configuredKernelType === 'builtin' ? SERVER_INFO : null,
+          toolCount: toolCatalog.length,
+          activeToolCount: activeTools.length,
+          readOnlyOnly: Boolean(config.kernel && config.kernel.gateway && config.kernel.gateway.readOnlyOnly),
+          approvalMode: (config.kernel && config.kernel.gateway && config.kernel.gateway.approvalMode) || 'upstream',
+          lastError: null,
+          lastSyncedAt: null,
+        };
 
     return {
       version: VERSION,
@@ -979,6 +1103,9 @@ export async function startLocalMcpHost(options = {}) {
       panelBaseUrl,
       panelPort,
       panelHost: config.panel.host,
+      kernelType: activeKernelType,
+      configuredKernelType,
+      kernel: kernelSummary,
       // Backward-compatible top-level fields consumed by CLI & existing panel checks
       workspaceRoot: activeRoot,
       defaultWorkspaceRoot: mcpTools ? (mcpTools.initialRoot || activeRoot) : activeRoot,
@@ -1052,11 +1179,31 @@ export async function startLocalMcpHost(options = {}) {
         const denied = denyAllPendingApprovals('Kill Switch activated by owner');
         if (mcpServer) mcpServer.setPaused(true);
         clearElevationTimer();
-        updateConfig({ workspace: { mode: 'readonly', sandbox: true, sensitiveFilter: true } }, { persist: true });
+        const isExt = (mcpTools && mcpTools.kernelType && mcpTools.kernelType !== 'builtin') || (config.kernel && config.kernel.type !== 'builtin');
+        if (isExt) {
+          updateConfig({ kernel: { gateway: { readOnlyOnly: true } } }, { persist: true });
+        } else {
+          updateConfig({ workspace: { mode: 'readonly', sandbox: true, sensitiveFilter: true } }, { persist: true });
+        }
         pushLog('security', 'warn', `已触发紧急熔断：暂停 MCP、中止 ${aborted} 个在途任务、拒绝 ${denied} 个待审批请求并降级至只读安全模式`);
         const st = buildFullStatus();
         broadcastEvent('status', st);
         return { aborted, denied, status: st };
+      },
+      testKernel: async (candidateKernel) => {
+        const merged = candidateKernel && typeof candidateKernel === 'object'
+          ? normalizeConfig({ kernel: candidateKernel }, { workspaceDir: config.workspace.root, strict: true }).kernel
+          : config.kernel;
+        return probeExternalKernel(merged);
+      },
+      refreshKernelTools: async () => {
+        if (!mcpTools || typeof mcpTools.refreshTools !== 'function') {
+          throw Object.assign(new Error('当前未运行外部 MCP 内核，无需刷新上游工具'), { code: 'NOT_EXTERNAL_KERNEL' });
+        }
+        await mcpTools.refreshTools({ forceInit: false });
+        const st = buildFullStatus();
+        broadcastEvent('status', st);
+        return { kernel: st.kernel, toolCatalog: st.toolCatalog, tools: st.tools };
       },
       abortCall: (auditId) => {
         const ok = mcpTools ? mcpTools.abortCall(auditId) : false;

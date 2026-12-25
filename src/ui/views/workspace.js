@@ -1,7 +1,28 @@
-// Workspace & Tools view: workspace path switching, presets, permission mode,
-// per-tool granular toggles, skipDirs and command timeout.
+// Kernel & Tools view:
+//   1. MCP Kernel Selector (Built-in Workspace | External HTTP MCP | External Stdio MCP)
+//      with quick presets (DSH Session Bridge / DSH CUA MCP) and live connection probe
+//   2a. When Built-in Workspace: Workspace directory, permission mode, per-tool toggles, scan/exec params
+//   2b. When External MCP: Gateway read-only guardrail + dynamic upstream tool catalog toggles
 
-import { el, createToggle, createEffectBadge, bindDirtyForm } from '../api.js';
+import { el, createToggle, createSettingRow, createEffectBadge, bindDirtyForm } from '../api.js';
+
+const KERNEL_CHOICES = [
+  {
+    id: 'builtin',
+    title: '内置本地工作区（默认）',
+    desc: '开箱即用的文件读写、搜索、Git 与终端工具（14 个内置工具，支持路径沙箱与写前快照）。',
+  },
+  {
+    id: 'http',
+    title: '外部 HTTP MCP 内核',
+    desc: '代理任意本机或内网 Streamable HTTP MCP 服务（推荐接入附带的 DSH 会话桥接插件）。',
+  },
+  {
+    id: 'stdio',
+    title: '外部 Stdio MCP 内核',
+    desc: '托管任意命令行 MCP 子进程（例如 dsh --profile cua-mcp、Playwright 或数据库 MCP）。',
+  },
+];
 
 const MODE_CHOICES = [
   { id: 'readonly', title: '只读模式', desc: '仅列出目录、搜索、查找与读取文件，最安全。' },
@@ -9,12 +30,543 @@ const MODE_CHOICES = [
   { id: 'full', title: '完整模式（含 Shell）', desc: '额外开放 run_command，可执行本机命令。' },
 ];
 
+function formatKeyValueLines(obj, sep = ': ') {
+  if (!obj || typeof obj !== 'object') return '';
+  return Object.entries(obj)
+    .map(([k, v]) => `${k}${sep}${v}`)
+    .join('\n');
+}
+
+function parseKeyValueLines(text, sepChar = ':') {
+  const out = {};
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const idx = line.indexOf(sepChar);
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim();
+    const v = line.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
+}
+
 export function renderWorkspaceView(root, ctx) {
   const st = ctx.status;
   const cfg = st.config;
-  const ws = cfg.workspace;
+  const ws = cfg.workspace || {};
+  const kernelCfg = cfg.kernel || { type: 'builtin', http: {}, stdio: {}, gateway: {} };
+  const httpCfg = kernelCfg.http || {};
+  const stdioCfg = kernelCfg.stdio || {};
+  const gwCfg = kernelCfg.gateway || {};
+  const mcpRunning = Boolean(st.mcp && st.mcp.running);
 
-  // 1. Workspace directory & presets
+  let selectedKernel = kernelCfg.type || 'builtin';
+
+  // =========================================================================
+  // Card 1: MCP Kernel Source (Built-in vs External HTTP vs External Stdio)
+  // =========================================================================
+  const httpUrlInput = el('input', {
+    id: 'cfgKernelHttpUrl',
+    type: 'url',
+    className: 'mono',
+    placeholder: 'http://127.0.0.1:19876/mcp',
+    value: httpCfg.url || '',
+  });
+  const httpTokenInput = el('input', {
+    id: 'cfgKernelHttpToken',
+    type: 'password',
+    className: 'mono',
+    placeholder: '可选：上游 MCP 的 Bearer Token（如 DSH 桥接插件生成的令牌）',
+    value: httpCfg.bearerToken || '',
+  });
+  const httpTimeoutInput = el('input', {
+    id: 'cfgKernelHttpTimeout',
+    type: 'number',
+    min: 3000,
+    max: 600000,
+    value: httpCfg.timeoutMs || 120000,
+  });
+  const httpHeadersInput = el('textarea', {
+    id: 'cfgKernelHttpHeaders',
+    className: 'mono',
+    placeholder: '可选，每行一条 Key: Value，例如：\nX-Custom-Client: localmcp',
+    value: formatKeyValueLines(httpCfg.headers, ': '),
+  });
+
+  const stdioCmdInput = el('input', {
+    id: 'cfgKernelStdioCmd',
+    type: 'text',
+    className: 'mono',
+    placeholder: '例如 dsh、node 或 npx',
+    value: stdioCfg.command || '',
+  });
+  const stdioArgsInput = el('textarea', {
+    id: 'cfgKernelStdioArgs',
+    className: 'mono',
+    placeholder: '每行一个参数，例如：\n--profile\ncua-mcp',
+    value: Array.isArray(stdioCfg.args) ? stdioCfg.args.join('\n') : '',
+  });
+  const stdioCwdInput = el('input', {
+    id: 'cfgKernelStdioCwd',
+    type: 'text',
+    className: 'mono',
+    placeholder: '留空默认使用当前目录',
+    value: stdioCfg.cwd || '',
+  });
+  const stdioEnvInput = el('textarea', {
+    id: 'cfgKernelStdioEnv',
+    className: 'mono',
+    placeholder: '可选，每行一条 KEY=VALUE，例如：\nDSH_CUA_CONSENT=elicit',
+    value: formatKeyValueLines(stdioCfg.env, '='),
+  });
+  const stdioTimeoutInput = el('input', {
+    id: 'cfgKernelStdioTimeout',
+    type: 'number',
+    min: 3000,
+    max: 600000,
+    value: stdioCfg.timeoutMs || 120000,
+  });
+
+  const serverNameInput = el('input', {
+    id: 'cfgKernelServerName',
+    type: 'text',
+    placeholder: '留空自动使用上游 MCP 名称（例如 DSH Session MCP）',
+    value: gwCfg.serverName || '',
+  });
+
+  const probeResultBox = el('div', { hidden: true });
+
+  function collectKernelPayload() {
+    return {
+      type: selectedKernel,
+      http: {
+        url: httpUrlInput.value.trim(),
+        bearerToken: httpTokenInput.value.trim(),
+        headers: parseKeyValueLines(httpHeadersInput.value, ':'),
+        timeoutMs: Number(httpTimeoutInput.value) || 120000,
+      },
+      stdio: {
+        command: stdioCmdInput.value.trim(),
+        args: stdioArgsInput.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        cwd: stdioCwdInput.value.trim(),
+        env: parseKeyValueLines(stdioEnvInput.value, '='),
+        timeoutMs: Number(stdioTimeoutInput.value) || 120000,
+      },
+      gateway: {
+        serverName: serverNameInput.value.trim(),
+      },
+    };
+  }
+
+  const kernelHint = el('span', { className: 'muted-sm' });
+  const btnTestKernel = el('button', {
+    id: 'btnTestKernel',
+    className: 'btn',
+    type: 'button',
+    text: '测试连接并拉取工具',
+    onClick: async () => {
+      const payload = collectKernelPayload();
+      btnTestKernel.disabled = true;
+      btnTestKernel.textContent = '连接测试中…';
+      probeResultBox.hidden = false;
+      probeResultBox.replaceChildren(el('div', { className: 'muted-sm', text: '正在尝试握手上游 MCP 并拉取 tools/list…' }));
+      try {
+        const report = await ctx.api('POST', '/api/kernel/test', { kernel: payload });
+        if (report.ok) {
+          const previewNames = (report.tools || []).slice(0, 12).map((t) => t.name).join(', ');
+          const extra = (report.tools || []).length > 12 ? ` 等共 ${report.toolCount} 个工具` : `（共 ${report.toolCount} 个工具）`;
+          probeResultBox.replaceChildren(
+            el('div', { className: 'banner info banner-inline' },
+              el('div', { className: 'banner-body' },
+                el('strong', { text: `连接成功（${report.latencyMs}ms）· ${(report.serverInfo && report.serverInfo.name) || report.endpoint}` }),
+                el('span', { className: 'mono', text: previewNames ? `${previewNames}${extra}` : '上游暂未暴露工具（例如尚未绑定会话）' })
+              )
+            )
+          );
+          ctx.toast(`上游连接成功，发现 ${report.toolCount} 个工具`, 'ok');
+        } else {
+          probeResultBox.replaceChildren(
+            el('div', { className: 'banner danger banner-inline' },
+              el('div', { className: 'banner-body' },
+                el('strong', { text: `连接失败（${report.latencyMs}ms）` }),
+                el('span', { text: report.error || '无法连接上游 MCP' })
+              )
+            )
+          );
+          ctx.toast(report.error || '上游连接失败', 'err');
+        }
+      } catch (err) {
+        probeResultBox.replaceChildren(
+          el('div', { className: 'banner danger banner-inline' },
+            el('div', { className: 'banner-body' },
+              el('strong', { text: '测试失败：' }),
+              el('span', { text: err.message })
+            )
+          )
+        );
+        ctx.toast(err.message, 'err');
+      } finally {
+        btnTestKernel.disabled = false;
+        btnTestKernel.textContent = '测试连接并拉取工具';
+      }
+    },
+  });
+
+  const btnSaveKernelOnly = el('button', {
+    id: 'btnSaveKernelOnly',
+    className: mcpRunning ? 'btn' : 'btn primary',
+    type: 'button',
+    text: mcpRunning ? '仅保存（稍后重启）' : '保存内核配置',
+    onClick: () => saveKernel(false),
+  });
+  const btnSaveKernelRestart = mcpRunning
+    ? el('button', { id: 'btnSaveKernelRestart', className: 'btn primary', type: 'button', text: '保存并重启 MCP', onClick: () => saveKernel(true) })
+    : el('button', { id: 'btnSaveKernelStart', className: 'btn', type: 'button', text: '保存并启动 MCP', onClick: () => saveKernel(true) });
+
+  const kernelDirty = bindDirtyForm({
+    controls: [
+      httpUrlInput, httpTokenInput, httpTimeoutInput, httpHeadersInput,
+      stdioCmdInput, stdioArgsInput, stdioCwdInput, stdioEnvInput, stdioTimeoutInput,
+      serverNameInput,
+    ],
+    getSnapshot: collectKernelPayload,
+    buttons: [btnSaveKernelOnly, btnSaveKernelRestart],
+    hintEl: kernelHint,
+    cleanText: mcpRunning
+      ? '切换内核或修改上游连接参数后需重启 MCP 生效；当前无未保存更改。'
+      : '保存后将在下次启动 MCP 时启用所选内核。',
+    dirtyText: mcpRunning ? '内核配置已修改（需重启 MCP 生效）' : '内核配置已修改，点击保存即可',
+  });
+
+  async function saveKernel(andRestart) {
+    const payload = collectKernelPayload();
+    if (payload.type === 'http' && !payload.http.url) {
+      ctx.toast('请先填写外部 HTTP MCP 的上游 URL', 'warn');
+      return;
+    }
+    if (payload.type === 'stdio' && !payload.stdio.command) {
+      ctx.toast('请先填写外部 Stdio MCP 的启动命令', 'warn');
+      return;
+    }
+    try {
+      const res = await ctx.api('POST', '/api/config', { kernel: payload });
+      if (andRestart) {
+        ctx.toast(mcpRunning ? '内核配置已保存，正在重启 MCP…' : '内核配置已保存，正在启动 MCP…', 'ok');
+        await ctx.controlMcp(mcpRunning ? 'restart' : 'start');
+      } else {
+        const needsRestart = mcpRunning && res.pendingMcpRestart && res.pendingMcpRestart.length > 0;
+        ctx.toast(needsRestart ? '内核配置已保存，点击顶部「立即重启 MCP」后生效' : '内核配置已保存', needsRestart ? 'warn' : 'ok');
+        await ctx.refresh();
+      }
+    } catch (err) {
+      ctx.toast(err.message, 'err');
+    }
+  }
+
+  const builtinNote = el('div', { className: 'muted-sm', text: '当前选择 LocalMCP 内置工作区内核，开箱即用；无需额外外部进程，可在下方直接管理目录、权限模式和单工具开关。' });
+
+  const httpSection = el('div', { className: 'stack' },
+    el('div', { className: 'btn-row' },
+      el('span', { className: 'muted-sm', text: '快捷预设：' }),
+      el('button', {
+        className: 'btn sm',
+        type: 'button',
+        text: '填入 DSH 会话桥接插件（127.0.0.1:19876）',
+        onClick: () => {
+          httpUrlInput.value = 'http://127.0.0.1:19876/mcp';
+          httpTimeoutInput.value = '180000';
+          serverNameInput.value = 'DSH Session via LocalMCP';
+          kernelDirty.sync();
+          ctx.toast('已填入 DSH 会话桥接默认地址；请粘贴插件面板里的 Bearer Token 后测试连接', 'ok');
+        },
+      })
+    ),
+    el('div', { className: 'grid-2' },
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelHttpUrl', text: '上游 Streamable HTTP URL' }),
+        httpUrlInput,
+        el('div', { className: 'hint', text: '支持本机或内网标准 MCP HTTP 端点（JSON 与 SSE 响应均兼容）。' })
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelHttpToken', text: '上游 Bearer Token（可选）' }),
+        httpTokenInput,
+        el('div', { className: 'hint', text: '导出脱敏配置时会自动清除，不会外泄。' })
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelHttpTimeout', text: '单次调用超时（ms，3000–600000）' }),
+        httpTimeoutInput,
+        el('div', { className: 'hint', text: '若上游（如 DSH）包含人工审批或长耗时命令，建议保持 120000 以上。' })
+      )
+    ),
+    el('details', { className: 'details-panel' },
+      el('summary', { text: '高级选项：附加 HTTP Headers' }),
+      el('div', { className: 'details-body' },
+        el('div', { className: 'field' },
+          el('label', { for: 'cfgKernelHttpHeaders', text: '自定义请求头（每行 Key: Value）' }),
+          httpHeadersInput
+        )
+      )
+    )
+  );
+
+  const stdioSection = el('div', { className: 'stack' },
+    el('div', { className: 'btn-row' },
+      el('span', { className: 'muted-sm', text: '快捷预设：' }),
+      el('button', {
+        className: 'btn sm',
+        type: 'button',
+        text: '填入 DSH 自动电脑操作（cua-mcp）',
+        onClick: () => {
+          stdioCmdInput.value = 'dsh';
+          stdioArgsInput.value = '--profile\ncua-mcp';
+          stdioEnvInput.value = 'DSH_CUA_CONSENT=elicit';
+          stdioTimeoutInput.value = '180000';
+          serverNameInput.value = 'DSH Computer Use via LocalMCP';
+          kernelDirty.sync();
+          ctx.toast('已填入 DSH 自动电脑操作 MCP 预设，点击「测试连接」即可验证', 'ok');
+        },
+      })
+    ),
+    el('div', { className: 'grid-2' },
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelStdioCmd', text: '启动命令' }),
+        stdioCmdInput,
+        el('div', { className: 'hint', text: '如 node、npx、dsh 或可执行文件绝对路径。' })
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelStdioCwd', text: '工作目录（可选）' }),
+        stdioCwdInput
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelStdioArgs', text: '命令参数（每行一个）' }),
+        stdioArgsInput
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelStdioEnv', text: '附加环境变量（每行 KEY=VALUE，可选）' }),
+        stdioEnvInput
+      ),
+      el('div', { className: 'field' },
+        el('label', { for: 'cfgKernelStdioTimeout', text: '单次调用超时（ms，3000–600000）' }),
+        stdioTimeoutInput
+      )
+    )
+  );
+
+  const externalCommonSection = el('div', { className: 'field' },
+    el('label', { for: 'cfgKernelServerName', text: '自定义 MCP 显示名称（可选）' }),
+    serverNameInput,
+    el('div', { className: 'hint', text: '在网页 AI 连接器中显示的服务名称；留空则自动沿用上游 MCP 名称。' })
+  );
+
+  const kernelChoiceCards = new Map();
+  function syncKernelUI() {
+    for (const [id, node] of kernelChoiceCards.entries()) {
+      node.classList.toggle('selected', id === selectedKernel);
+    }
+    builtinNote.hidden = selectedKernel !== 'builtin';
+    httpSection.hidden = selectedKernel !== 'http';
+    stdioSection.hidden = selectedKernel !== 'stdio';
+    externalCommonSection.hidden = selectedKernel === 'builtin';
+    btnTestKernel.hidden = selectedKernel === 'builtin';
+    if (selectedKernel === 'builtin') probeResultBox.hidden = true;
+    kernelDirty.sync();
+  }
+
+  const kernelGrid = el('div', { className: 'choice-grid-3' },
+    KERNEL_CHOICES.map((k) => {
+      const card = el('div', {
+        className: 'choice-card',
+        role: 'button',
+        tabIndex: 0,
+        onClick: () => { selectedKernel = k.id; syncKernelUI(); },
+        onKeydown: (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            selectedKernel = k.id;
+            syncKernelUI();
+          }
+        },
+      },
+        el('div', { className: 'choice-card-title', text: k.title }),
+        el('div', { className: 'choice-card-desc', text: k.desc })
+      );
+      kernelChoiceCards.set(k.id, card);
+      return card;
+    })
+  );
+
+  const kernelCard = el('section', { className: 'card' },
+    el('div', { className: 'card-head' },
+      el('div', { className: 'card-head-main' },
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: 'MCP 内核来源' }),
+          createEffectBadge('restart-mcp')
+        ),
+        el('p', { className: 'card-desc', text: '默认使用开箱即用的内置工作区内核；也可切换为任意外部 MCP 服务，复用 LocalMCP 的公网穿透、OAuth 2.0、审计与熔断网关。' })
+      )
+    ),
+    el('div', { className: 'stack' },
+      kernelGrid,
+      builtinNote,
+      httpSection,
+      stdioSection,
+      externalCommonSection,
+      probeResultBox
+    ),
+    el('div', { className: 'card-foot' },
+      kernelHint,
+      el('div', { className: 'btn-row' }, btnTestKernel, btnSaveKernelOnly, btnSaveKernelRestart)
+    )
+  );
+  syncKernelUI();
+
+  // =========================================================================
+  // Branch B: External MCP Kernel Tool Governance & Upstream Tool Catalog
+  // =========================================================================
+  if (kernelCfg.type !== 'builtin') {
+    const kInfo = st.kernel || {};
+    const catalog = st.toolCatalog || [];
+    const extDisabledSet = new Set(gwCfg.disabledTools || []);
+
+    const roRow = createSettingRow({
+      id: 'cfgKernelReadOnly',
+      title: '协议级只读护栏（仅放行 readOnlyHint=true 的工具）',
+      desc: '开启后，未声明只读标注的上游工具会被网关自动隐藏并阻断调用；拨动立即生效。',
+      checked: Boolean(gwCfg.readOnlyOnly),
+      onChange: async () => {
+        try {
+          await ctx.api('POST', '/api/config', { kernel: { gateway: { readOnlyOnly: roRow.input.checked } } });
+          ctx.toast(`协议级只读护栏已${roRow.input.checked ? '开启' : '关闭'}`, 'ok');
+          await ctx.refresh();
+        } catch (err) {
+          ctx.toast(err.message, 'err');
+          await ctx.refresh();
+        }
+      },
+    });
+
+    const btnRefreshUpstream = el('button', {
+      className: 'btn sm',
+      type: 'button',
+      disabled: !mcpRunning || st.kernelType === 'builtin',
+      text: '刷新上游工具',
+      onClick: async () => {
+        btnRefreshUpstream.disabled = true;
+        btnRefreshUpstream.textContent = '刷新中…';
+        try {
+          const data = await ctx.api('POST', '/api/kernel/refresh', {});
+          ctx.toast(`已同步上游工具清单（可用 ${(data.tools || []).length}/${(data.toolCatalog || []).length}）`, 'ok');
+          await ctx.refresh();
+        } catch (err) {
+          ctx.toast(err.message, 'err');
+        } finally {
+          btnRefreshUpstream.disabled = !mcpRunning || st.kernelType === 'builtin';
+          btnRefreshUpstream.textContent = '刷新上游工具';
+        }
+      },
+    });
+
+    let catalogBody;
+    if (!mcpRunning) {
+      catalogBody = el('div', { className: 'empty-state', text: 'MCP 服务尚未启动。点击右上角「启动 MCP」后，LocalMCP 会连接上游并自动同步工具列表；也可以先在上方点击「测试连接并拉取工具」。' });
+    } else if (st.kernelType === 'builtin') {
+      catalogBody = el('div', { className: 'empty-state', text: '外部内核配置已保存，请点击顶部「立即重启 MCP」切换至新内核后再管理上游工具。' });
+    } else if (!catalog.length) {
+      catalogBody = el('div', {
+        className: 'empty-state',
+        text: kInfo.lastError
+          ? `暂未连通上游 MCP：${kInfo.lastError}`
+          : '上游 MCP 当前未返回任何工具（若接入了 DSH 会话桥接插件，请先在 DSH 里绑定一个会话后再点「刷新上游工具」）。',
+      });
+    } else {
+      catalogBody = el('div', { className: 'table-wrap' },
+        el('table', { className: 'data-table' },
+          el('thead', null,
+            el('tr', null,
+              el('th', { text: '上游工具名' }),
+              el('th', { text: '风险标注' }),
+              el('th', { text: '状态' }),
+              el('th', { text: '说明' }),
+              el('th', { className: 'col-right', text: '网关放行' })
+            )
+          ),
+          el('tbody', null,
+            catalog.map((t) => {
+              const tgl = createToggle({
+                checked: !extDisabledSet.has(t.name),
+                onChange: async () => {
+                  if (tgl.input.checked) extDisabledSet.delete(t.name);
+                  else extDisabledSet.add(t.name);
+                  try {
+                    await ctx.api('POST', '/api/config', { kernel: { gateway: { disabledTools: Array.from(extDisabledSet) } } });
+                    ctx.toast(`上游工具 ${t.name} 已${tgl.input.checked ? '放行' : '禁用'}`, 'ok');
+                    await ctx.refresh();
+                  } catch (err) {
+                    ctx.toast(err.message, 'err');
+                    await ctx.refresh();
+                  }
+                },
+              });
+              const riskPill = t.readOnly
+                ? el('span', { className: 'pill ok', text: '只读' })
+                : (t.destructive
+                  ? el('span', { className: 'pill danger', text: '高危' })
+                  : el('span', { className: 'pill warn', text: '操作/写入' }));
+              const statusPill = t.active
+                ? el('span', { className: 'pill ok', text: '可用' })
+                : (t.disabledByConfig
+                  ? el('span', { className: 'pill warn', text: '网关禁用' })
+                  : el('span', { className: 'pill', text: '只读护栏拦截' }));
+              return el('tr', null,
+                el('td', { className: 'mono cell-nowrap', text: t.name }),
+                el('td', { className: 'cell-nowrap' }, riskPill),
+                el('td', { className: 'cell-nowrap' }, statusPill),
+                el('td', { className: 'muted-sm', text: t.description || '—' }),
+                el('td', { className: 'col-right' }, tgl.wrapper)
+              );
+            })
+          )
+        )
+      );
+    }
+
+    const upstreamStatusBanner = (mcpRunning && st.kernelType !== 'builtin' && kInfo.lastError)
+      ? el('div', { className: 'banner warn banner-inline' },
+          el('div', { className: 'banner-body' },
+            el('strong', { text: '上游连接异常：' }),
+            el('span', { text: kInfo.lastError })
+          ))
+      : null;
+
+    const extToolsCard = el('section', { className: 'card' },
+      el('div', { className: 'card-head' },
+        el('div', { className: 'card-head-main' },
+          el('div', { className: 'title-row' },
+            el('h2', { className: 'card-title', text: '网关工具过滤与上游工具清单' }),
+            createEffectBadge('instant')
+          ),
+          el('p', {
+            className: 'card-desc',
+            text: 'LocalMCP 网关从上游动态同步 tools/list，支持按工具逐一放行/禁用或开启协议级只读护栏；本地工作区目录、路径沙箱与写前快照不适用于外部内核，已自动隐藏。',
+          })
+        ),
+        el('div', { className: 'card-head-actions' }, btnRefreshUpstream)
+      ),
+      el('div', { className: 'stack' },
+        upstreamStatusBanner,
+        el('div', { className: 'setting-list' }, roRow.row),
+        catalogBody
+      )
+    );
+
+    root.replaceChildren(kernelCard, extToolsCard);
+    return;
+  }
+
+  // =========================================================================
+  // Branch A: Built-in Local Workspace Kernel (Default Out-of-the-Box Cards)
+  // =========================================================================
   const wsInput = el('input', { id: 'workspaceInput', type: 'text', className: 'mono', value: st.workspaceRoot || ws.root });
   const presetsWrap = el('div');
 
@@ -35,7 +587,7 @@ export function renderWorkspaceView(root, ctx) {
               onClick: async () => {
                 try {
                   await ctx.api('POST', '/api/workspace', { workspace: p });
-                  ctx.toast('已切换工作区', 'ok');
+                  ctx.toast('工作区已切换并立即生效', 'ok');
                   await ctx.refresh();
                 } catch (err) {
                   ctx.toast(err.message, 'err');
@@ -128,7 +680,7 @@ export function renderWorkspaceView(root, ctx) {
     )
   );
 
-  // 2. Permission mode
+  // Permission mode
   const modeCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
@@ -147,15 +699,32 @@ export function renderWorkspaceView(root, ctx) {
         onClick: async () => {
           if (st.mode === m.id) return;
           if (m.id === 'full') {
-            const ok = await ctx.confirm('确认切换到完整模式？', '完整模式会开放 run_command，网页 AI 可以以你当前本机用户身份执行命令。');
+            const ok = await ctx.confirm('确认切换至完整模式？', '完整模式下网页 AI 可以通过 run_command 以当前系统用户身份执行命令。');
             if (!ok) return;
           }
           try {
             await ctx.api('POST', '/api/mode', { mode: m.id });
-            ctx.toast(`权限模式已切换为 ${m.id}`, 'ok');
+            ctx.toast(`权限模式已切换为 ${m.title}`, 'ok');
             await ctx.refresh();
           } catch (err) {
             ctx.toast(err.message, 'err');
+          }
+        },
+        onKeydown: async (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (st.mode === m.id) return;
+            if (m.id === 'full') {
+              const ok = await ctx.confirm('确认切换至完整模式？', '完整模式下网页 AI 可以通过 run_command 以当前系统用户身份执行命令。');
+              if (!ok) return;
+            }
+            try {
+              await ctx.api('POST', '/api/mode', { mode: m.id });
+              ctx.toast(`权限模式已切换为 ${m.title}`, 'ok');
+              await ctx.refresh();
+            } catch (err) {
+              ctx.toast(err.message, 'err');
+            }
           }
         },
       },
@@ -165,17 +734,16 @@ export function renderWorkspaceView(root, ctx) {
     )
   );
 
-  // 3. Per-tool toggles
-  const disabledSet = new Set(ws.disabledTools || []);
+  // Per-tool switches
   const catalog = st.toolCatalog || [];
-
+  const disabledSet = new Set(ws.disabledTools || []);
   const toolTable = el('table', { className: 'data-table' },
     el('thead', null,
       el('tr', null,
-        el('th', { text: '工具' }),
+        el('th', { text: '工具名' }),
         el('th', { text: '最低模式' }),
         el('th', { text: '状态' }),
-        el('th', { text: '功能说明' }),
+        el('th', { text: '说明' }),
         el('th', { className: 'col-right', text: '启用' })
       )
     ),
@@ -225,7 +793,7 @@ export function renderWorkspaceView(root, ctx) {
     el('div', { className: 'table-wrap' }, toolTable)
   );
 
-  // 4. Scan & execution parameters
+  // Scan & execution parameters
   const skipDirsInput = el('input', {
     id: 'cfgSkipDirs',
     type: 'text',
@@ -293,5 +861,5 @@ export function renderWorkspaceView(root, ctx) {
     )
   );
 
-  root.replaceChildren(wsCard, modeCard, toolsCard, paramsCard);
+  root.replaceChildren(kernelCard, wsCard, modeCard, toolsCard, paramsCard);
 }
