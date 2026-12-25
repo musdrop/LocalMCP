@@ -106,6 +106,8 @@ window.__ModuleLoader__.load({
   pointer-events: none;
 }
 .lmcp-dock-bar {
+  position: relative;
+  isolation: isolate;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -114,6 +116,28 @@ window.__ModuleLoader__.load({
   padding: 4px 8px 4px 12px;
   cursor: pointer;
   user-select: none;
+}
+.lmcp-dock-highlight {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.08));
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease;
+  pointer-events: none;
+}
+@media (hover: hover) {
+  .lmcp-dock-bar:hover > .lmcp-dock-highlight {
+    opacity: 1;
+  }
+}
+.lmcp-dock-bar:active > .lmcp-dock-highlight {
+  opacity: 1;
+  background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.14));
+}
+.lmcp-dock-bar:has(button:hover) > .lmcp-dock-highlight,
+.lmcp-dock-bar:has(button:active) > .lmcp-dock-highlight {
+  opacity: 0;
 }
 .lmcp-dock-left, .lmcp-dock-right {
   display: flex;
@@ -152,13 +176,39 @@ window.__ModuleLoader__.load({
   line-height: 1.5;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+@media (hover: hover) {
+  .lmcp-btn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+  }
+}
+.lmcp-btn:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.16));
+}
+.lmcp-dock-wrap button:focus-visible {
+  outline: 2px solid var(--dsw-alias-link, #2563eb);
+  outline-offset: 2px;
 }
 .lmcp-btn.primary {
   background: var(--dsw-alias-brand-primary, #2563eb);
   border-color: var(--dsw-alias-brand-primary, #2563eb);
   color: #fff;
 }
+@media (hover: hover) {
+  .lmcp-btn.primary:hover:not(:disabled) {
+    background: var(--dsw-alias-brand-primary, #2563eb);
+    opacity: 0.9;
+  }
+}
+.lmcp-btn.primary:active:not(:disabled) {
+  background: var(--dsw-alias-brand-primary, #2563eb);
+  opacity: 0.82;
+}
 .lmcp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+@media (prefers-reduced-motion: reduce) {
+  .lmcp-dock-highlight, .lmcp-btn { transition: none !important; }
+}
 .lmcp-panel {
   border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.2));
   padding: 8px 12px 10px;
@@ -316,6 +366,7 @@ window.__ModuleLoader__.load({
               className: 'lmcp-dock-bar',
               onClick: () => setExpanded((v) => !v),
             },
+              h('span', { className: 'lmcp-dock-highlight', 'aria-hidden': true }),
               h('div', { className: 'lmcp-dock-left' },
                 h('span', { className: dotCls }),
                 h('span', { className: 'lmcp-title' }, 'LocalMCP 桥接'),
