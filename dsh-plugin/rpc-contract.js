@@ -37,8 +37,12 @@ function makeUnary(method, hasRequest = false) {
 export const BRIDGE_REMOTE_INVOCATIONS = [
   makeUnary('getState', false),
   makeUnary('getToken', false),
+  makeUnary('exposeSession', true),
+  makeUnary('removeSession', true),
+  makeUnary('setDefaultSession', true),
+  makeUnary('renameSessionAlias', true),
+  makeUnary('clearExposed', false),
   makeUnary('bindSession', true),
-  makeUnary('setAutoMode', false),
   makeUnary('unbind', false),
   makeUnary('rotateToken', false),
   makeUnary('clearRecentCalls', false),

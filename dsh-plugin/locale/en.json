@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "LocalMCP Session Bridge",
-    "description": "Expose an active DSH session's live tool environment (files, terminals, Timeline, CUA, SSH workspaces, and plugins) as a loopback Streamable HTTP MCP server for LocalMCP Gateway and Web AI.",
+    "description": "Expose one or more active DSH sessions' live tool environments (local or SSH workspaces, terminals, Timeline, CUA, and plugins) through a single loopback Streamable HTTP MCP server with multi-session routing.",
     "detail": "docs/DETAIL.md"
   }
 }

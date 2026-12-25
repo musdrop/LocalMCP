@@ -3,6 +3,7 @@
 
 import {
   el,
+  createChevronButton,
   maskSecret,
   copyText,
   formatDuration,
@@ -13,6 +14,7 @@ import {
 } from '../api.js';
 
 let activeAuditListener = null;
+let overviewSlotsExpanded = false;
 
 export function renderOverviewView(root, ctx) {
   if (activeAuditListener) {
@@ -131,6 +133,70 @@ export function renderOverviewView(root, ctx) {
     })
   );
 
+  const slotsList = Array.isArray(st.slots) ? st.slots : [];
+  let slotsStrip = null;
+  if (slotsList.length > 0) {
+    const enabledCount = slotsList.filter((s) => s.enabled !== false).length;
+    const listEl = el('div', { className: 'overview-slots-list', hidden: !overviewSlotsExpanded },
+      slotsList.map((slot) => {
+              const url = slot.publicMcpUrl || slot.localMcpUrl || slot.routePath;
+              const scopeText = slot.publicMcpUrl ? '公网' : (slot.localMcpUrl ? '本机' : '路由');
+              const dotCls = slot.enabled === false
+                ? 'slot-dot'
+                : (slot.connected ? 'slot-dot ok' : (running ? 'slot-dot warn' : 'slot-dot'));
+              return el('div', { className: 'overview-slot-row' },
+                el('div', { className: 'btn-row' },
+                  el('span', { className: dotCls }),
+                  el('span', { className: 'slot-label', text: slot.label }),
+                  el('span', { className: 'slot-route-chip', text: slot.routePath }),
+                  el('span', { className: slot.publicMcpUrl ? 'pill ok' : 'pill', text: scopeText })
+                ),
+                el('div', { className: 'btn-row' },
+                  el('span', { className: 'overview-slot-url', title: url, text: url }),
+                  el('button', {
+                    className: 'btn sm',
+                    type: 'button',
+                    text: '复制',
+                    onClick: () => copyText(url, ctx.toast, `已复制插槽地址：${url}`),
+                  })
+                )
+              );
+      })
+    );
+    const overviewChevron = createChevronButton({
+      expanded: overviewSlotsExpanded,
+      label: overviewSlotsExpanded ? '收起并行插槽' : '展开并行插槽',
+    });
+    const toggleOverviewSlots = () => {
+      overviewSlotsExpanded = !overviewSlotsExpanded;
+      listEl.hidden = !overviewSlotsExpanded;
+      overviewChevron.classList.toggle('is-open', overviewSlotsExpanded);
+      overviewChevron.setAttribute('aria-expanded', overviewSlotsExpanded ? 'true' : 'false');
+      const lbl = overviewSlotsExpanded ? '收起并行插槽' : '展开并行插槽';
+      overviewChevron.title = lbl;
+      overviewChevron.setAttribute('aria-label', lbl);
+    };
+    overviewChevron.addEventListener('click', toggleOverviewSlots);
+    slotsStrip = el('div', { className: 'overview-slots-box' },
+      el('div', { className: 'overview-slots-head', onClick: toggleOverviewSlots },
+        el('div', { className: 'btn-row' },
+          el('span', { className: 'slot-label', text: '并行路由插槽' }),
+          el('span', { className: 'pill', text: `${enabledCount}/${slotsList.length} 已启用` })
+        ),
+        el('div', { className: 'btn-row', onClick: (e) => e.stopPropagation() },
+          el('button', {
+            className: 'btn sm',
+            type: 'button',
+            text: '管理插槽',
+            onClick: () => ctx.navigate('workspace'),
+          }),
+          overviewChevron
+        )
+      ),
+      listEl
+    );
+  }
+
   const heroCard = el('section', { className: 'card' },
     el('div', { className: 'card-head' },
       el('div', { className: 'card-head-main' },
@@ -199,6 +265,7 @@ export function renderOverviewView(root, ctx) {
           el('div', { className: 'hint', text: '本机浏览器授权时可直接在本页顶部横幅「一键批准」，也可手动复制此 48 位令牌。' })
         )
       ),
+      slotsStrip,
       connectorBar
     )
   );

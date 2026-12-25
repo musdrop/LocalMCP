@@ -1332,11 +1332,14 @@ export function createOAuthManager({
     }
 
     // RFC 9728: OAuth Protected Resource Metadata
+    // RFC 9728: OAuth Protected Resource Metadata (including path-scoped /r/<slot>/mcp)
+    const slotWellKnownMatch = pathname.match(/^\/\.well-known\/oauth-protected-resource\/r\/([^/]+)\/mcp\/?$/);
     if (
       pathname === '/.well-known/oauth-protected-resource' ||
       pathname === '/.well-known/oauth-protected-resource/' ||
       pathname === '/.well-known/oauth-protected-resource/mcp' ||
-      pathname === '/.well-known/oauth-protected-resource/mcp/'
+      pathname === '/.well-known/oauth-protected-resource/mcp/' ||
+      slotWellKnownMatch
     ) {
       if (method === 'OPTIONS') {
         writeEmpty(res, 204, corsHeaders);
@@ -1347,8 +1350,11 @@ export function createOAuthManager({
         return true;
       }
       const origin = getOrigin(req);
+      const resourcePath = slotWellKnownMatch
+        ? `/r/${encodeURIComponent(decodeURIComponent(slotWellKnownMatch[1]))}/mcp`
+        : '/mcp';
       writeJson(res, 200, {
-        resource: `${origin}/mcp`,
+        resource: `${origin}${resourcePath}`,
         resource_name: 'LocalMCP',
         authorization_servers: [origin],
         bearer_methods_supported: ['header'],

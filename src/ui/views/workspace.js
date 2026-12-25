@@ -4,7 +4,20 @@
 //   2a. When Built-in Workspace: Workspace directory, permission mode, per-tool toggles, scan/exec params
 //   2b. When External MCP: Gateway read-only guardrail + dynamic upstream tool catalog toggles
 
-import { el, createToggle, createSettingRow, createEffectBadge, bindDirtyForm } from '../api.js';
+import {
+  el,
+  createIcon,
+  createToggle,
+  createSettingRow,
+  createEffectBadge,
+  createChevronButton,
+  bindDirtyForm,
+  copyText,
+} from '../api.js';
+
+const expandedSlotIds = new Set();
+let showNewSlotDrawer = false;
+const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 
 const KERNEL_CHOICES = [
   {
@@ -269,21 +282,47 @@ export function renderWorkspaceView(root, ctx) {
 
   const builtinNote = el('div', { className: 'muted-sm', text: '当前选择 LocalMCP 内置工作区内核，开箱即用；无需额外外部进程，可在下方直接管理目录、权限模式和单工具开关。' });
 
+  const btnDetectDsh = el('button', {
+    id: 'btnDetectDshBridge',
+    className: 'btn sm',
+    type: 'button',
+    text: '自动读取本机 DSH 桥接凭据',
+    onClick: async () => {
+      btnDetectDsh.disabled = true;
+      btnDetectDsh.textContent = '检测中…';
+      try {
+        const info = await ctx.api('GET', '/api/dsh/detect');
+        httpUrlInput.value = info.mcpUrl || 'http://127.0.0.1:19876/mcp';
+        if (info.token) httpTokenInput.value = info.token;
+        httpTimeoutInput.value = '180000';
+        serverNameInput.value = '';
+        kernelDirty.sync();
+        if (info.healthy && info.token) {
+          const exposed = info.health && typeof info.health.exposedCount === 'number'
+            ? `（在线 · 已开放 ${info.health.exposedCount} 个会话）`
+            : '（服务在线）';
+          ctx.toast(`已自动导入本机 DSH 桥接地址与 Bearer Token ${exposed}`, 'ok');
+        } else if (info.token) {
+          ctx.toast('已自动读取本机 DSH Bearer Token（桥接服务当前未在线，请确认 DSH 插件已启用）', 'warn');
+        } else {
+          ctx.toast('未检测到本机 DSH 桥接凭据，已填入默认地址 127.0.0.1:19876/mcp', 'warn');
+        }
+      } catch (err) {
+        httpUrlInput.value = 'http://127.0.0.1:19876/mcp';
+        httpTimeoutInput.value = '180000';
+        kernelDirty.sync();
+        ctx.toast(`自动检测失败（${err.message}），已填入默认地址`, 'warn');
+      } finally {
+        btnDetectDsh.disabled = false;
+        btnDetectDsh.textContent = '自动读取本机 DSH 桥接凭据';
+      }
+    },
+  });
+
   const httpSection = el('div', { className: 'stack' },
     el('div', { className: 'btn-row' },
-      el('span', { className: 'muted-sm', text: '快捷预设：' }),
-      el('button', {
-        className: 'btn sm',
-        type: 'button',
-        text: '填入 DSH 会话桥接插件（127.0.0.1:19876）',
-        onClick: () => {
-          httpUrlInput.value = 'http://127.0.0.1:19876/mcp';
-          httpTimeoutInput.value = '180000';
-          serverNameInput.value = '';
-          kernelDirty.sync();
-          ctx.toast('已填入 DSH 会话桥接默认地址；请粘贴插件面板里的 Bearer Token 后测试连接', 'ok');
-        },
-      })
+      el('span', { className: 'muted-sm', text: '快捷接入：' }),
+      btnDetectDsh
     ),
     el('div', { className: 'grid-2' },
       el('div', { className: 'field' },
@@ -359,7 +398,7 @@ export function renderWorkspaceView(root, ctx) {
   const externalCommonSection = el('div', { className: 'field' },
     el('label', { for: 'cfgKernelServerName', text: '自定义 MCP 显示名称（可选）' }),
     serverNameInput,
-    el('div', { className: 'hint', text: '写入 MCP 协议 initialize 握手的 serverInfo.name（留空默认统一返回 LocalMCP；不会自动修改你在 Gemini/ChatGPT 网页端手工填写的连接器标题）。' })
+    el('div', { className: 'hint', text: '写入 MCP 协议 initialize 握手的 serverInfo.name，留空默认返回 LocalMCP。' })
   );
 
   const kernelChoiceCards = new Map();
@@ -423,6 +462,7 @@ export function renderWorkspaceView(root, ctx) {
     )
   );
   syncKernelUI();
+  const slotsCard = buildSlotsCard(st, cfg, ctx);
 
   // =========================================================================
   // Branch B: External MCP Kernel Tool Governance & Upstream Tool Catalog
@@ -563,7 +603,7 @@ export function renderWorkspaceView(root, ctx) {
       )
     );
 
-    root.replaceChildren(kernelCard, extToolsCard);
+    root.replaceChildren(kernelCard, slotsCard, extToolsCard);
     return;
   }
 
@@ -864,5 +904,799 @@ export function renderWorkspaceView(root, ctx) {
     )
   );
 
-  root.replaceChildren(kernelCard, wsCard, modeCard, toolsCard, paramsCard);
+  root.replaceChildren(kernelCard, slotsCard, wsCard, modeCard, toolsCard, paramsCard);
+}
+function slotTypeLabel(type) {
+  if (type === 'builtin') return '本地目录';
+  if (type === 'stdio') return 'Stdio MCP';
+  return 'HTTP MCP';
+}
+
+function buildSlotEditorControls(initial, ctx, { includeId = false, onDirtyChange = null } = {}) {
+  const k = (initial && initial.kernel) || { type: 'builtin', workspaceRoot: '', mode: 'readonly', http: {}, stdio: {}, gateway: {} };
+  const http = k.http || {};
+  const stdio = k.stdio || {};
+  const gw = k.gateway || {};
+
+  const idInput = includeId
+    ? el('input', {
+        type: 'text',
+        className: 'mono',
+        placeholder: '如 docs、cua、dsh（仅字母/数字/-/_）',
+        value: (initial && initial.id) || '',
+      })
+    : null;
+  const labelInput = el('input', {
+    type: 'text',
+    placeholder: '显示名称，如 文档目录 / 自动电脑操作',
+    value: (initial && initial.label) || '',
+  });
+  const typeSelect = el('select', null,
+    el('option', { value: 'builtin', text: '内置本地目录（workspace）' }),
+    el('option', { value: 'http', text: '外部 HTTP MCP（Streamable HTTP）' }),
+    el('option', { value: 'stdio', text: '外部 Stdio MCP（本地子进程）' })
+  );
+  typeSelect.value = k.type || 'builtin';
+
+  // Builtin fields
+  const wsRootInput = el('input', {
+    type: 'text',
+    className: 'mono',
+    placeholder: '目标本地目录绝对路径',
+    value: k.workspaceRoot || (ctx.status && ctx.status.workspaceRoot) || '',
+  });
+  const modeSelect = el('select', null,
+    el('option', { value: 'readonly', text: '只读模式（推荐）' }),
+    el('option', { value: 'write', text: '可写模式' }),
+    el('option', { value: 'full', text: '完整模式（含 Shell）' })
+  );
+  modeSelect.value = k.mode || 'readonly';
+
+  // HTTP fields
+  const httpUrlInput = el('input', {
+    type: 'url',
+    className: 'mono',
+    placeholder: 'http://127.0.0.1:19876/mcp',
+    value: http.url || '',
+  });
+  const httpTokenInput = el('input', {
+    type: 'password',
+    className: 'mono',
+    placeholder: '可选：Bearer Token',
+    value: http.bearerToken || '',
+  });
+  const httpTimeoutInput = el('input', {
+    type: 'number',
+    min: 3000,
+    max: 600000,
+    value: http.timeoutMs || 120000,
+  });
+  const httpHeadersInput = el('textarea', {
+    className: 'mono',
+    placeholder: '可选，每行 Key: Value',
+    value: formatKeyValueLines(http.headers, ': '),
+  });
+
+  // Stdio fields
+  const stdioCmdInput = el('input', {
+    type: 'text',
+    className: 'mono',
+    placeholder: '如 dsh、node 或 npx',
+    value: stdio.command || '',
+  });
+  const stdioArgsInput = el('textarea', {
+    className: 'mono',
+    placeholder: '每行一个参数，如：\n--profile\ncua-mcp',
+    value: Array.isArray(stdio.args) ? stdio.args.join('\n') : '',
+  });
+  const stdioCwdInput = el('input', {
+    type: 'text',
+    className: 'mono',
+    placeholder: '留空默认当前目录',
+    value: stdio.cwd || '',
+  });
+  const stdioEnvInput = el('textarea', {
+    className: 'mono',
+    placeholder: '每行 KEY=VALUE（可选）',
+    value: formatKeyValueLines(stdio.env, '='),
+  });
+  const stdioTimeoutInput = el('input', {
+    type: 'number',
+    min: 3000,
+    max: 600000,
+    value: stdio.timeoutMs || 120000,
+  });
+
+  // External gateway options
+  const roCheck = createToggle({ checked: Boolean(gw.readOnlyOnly), label: '仅放行只读工具' });
+  const approvalSelect = el('select', null,
+    el('option', { value: 'upstream', text: '委派上游内核审批（推荐）' }),
+    el('option', { value: 'non_readonly', text: '非只读工具由 LocalMCP 审批' }),
+    el('option', { value: 'all', text: '全部工具由 LocalMCP 审批' })
+  );
+  approvalSelect.value = gw.approvalMode || 'upstream';
+
+  const builtinBox = el('div', { className: 'grid-2' },
+    el('div', { className: 'field' },
+      el('label', { text: '工作区目录' }),
+      el('div', { className: 'input-group' },
+        wsRootInput,
+        el('button', {
+          className: 'btn sm',
+          type: 'button',
+          text: '浏览…',
+          onClick: () => ctx.openFolderPicker({
+            initialPath: wsRootInput.value.trim(),
+            onSelect: (chosen) => {
+              wsRootInput.value = chosen;
+              if (onDirtyChange) onDirtyChange();
+            },
+          }),
+        })
+      )
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '权限模式' }),
+      modeSelect
+    )
+  );
+
+  const btnSlotDetectDsh = el('button', {
+    className: 'btn sm',
+    type: 'button',
+    text: '自动读取本机 DSH 凭据',
+    onClick: async () => {
+      btnSlotDetectDsh.disabled = true;
+      btnSlotDetectDsh.textContent = '检测中…';
+      try {
+        const info = await ctx.api('GET', '/api/dsh/detect');
+        httpUrlInput.value = info.mcpUrl || 'http://127.0.0.1:19876/mcp';
+        if (info.token) httpTokenInput.value = info.token;
+        httpTimeoutInput.value = '180000';
+        if (onDirtyChange) onDirtyChange();
+        if (info.healthy && info.token) {
+          ctx.toast('已自动读取本机 DSH 桥接地址与 Bearer Token（服务在线）', 'ok');
+        } else if (info.token) {
+          ctx.toast('已填入本机 DSH 桥接 Token（桥接服务暂未在线，请确认 DSH 已启动）', 'warn');
+        } else {
+          ctx.toast('未发现本机 DSH 桥接凭据，已填入默认地址 127.0.0.1:19876/mcp', 'warn');
+        }
+      } catch (err) {
+        ctx.toast(err.message, 'err');
+      } finally {
+        btnSlotDetectDsh.disabled = false;
+        btnSlotDetectDsh.textContent = '自动读取本机 DSH 凭据';
+      }
+    },
+  });
+
+  const httpBox = el('div', { className: 'stack' },
+    el('div', { className: 'btn-row' }, btnSlotDetectDsh),
+    el('div', { className: 'grid-2' },
+      el('div', { className: 'field' },
+        el('label', { text: '上游 HTTP MCP 地址' }),
+        httpUrlInput
+      ),
+      el('div', { className: 'field' },
+        el('label', { text: 'Bearer Token（可选）' }),
+        httpTokenInput
+      ),
+      el('div', { className: 'field' },
+        el('label', { text: '调用超时（ms）' }),
+        httpTimeoutInput
+      )
+    ),
+    el('details', { className: 'details-panel' },
+      el('summary', { text: '附加 HTTP Headers（可选）' }),
+      el('div', { className: 'details-body' },
+        el('div', { className: 'field' },
+          el('label', { text: '自定义请求头（每行 Key: Value）' }),
+          httpHeadersInput
+        )
+      )
+    )
+  );
+
+  const stdioBox = el('div', { className: 'grid-2' },
+    el('div', { className: 'field' },
+      el('label', { text: '启动命令' }),
+      stdioCmdInput
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '工作目录（可选）' }),
+      stdioCwdInput
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '命令参数（每行一个）' }),
+      stdioArgsInput
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '环境变量（每行 KEY=VALUE）' }),
+      stdioEnvInput
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '调用超时（ms）' }),
+      stdioTimeoutInput
+    )
+  );
+
+  const extGwBox = el('div', { className: 'grid-2' },
+    el('div', { className: 'field' },
+      el('label', { text: '网关审批策略' }),
+      approvalSelect
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '协议级只读护栏' }),
+      el('div', { className: 'btn-row' },
+        roCheck.wrapper,
+        el('span', { className: 'muted-sm', text: '仅放行 readOnlyHint=true 的只读工具' })
+      )
+    )
+  );
+
+  function syncVisible() {
+    const t = typeSelect.value;
+    builtinBox.hidden = t !== 'builtin';
+    httpBox.hidden = t !== 'http';
+    stdioBox.hidden = t !== 'stdio';
+    extGwBox.hidden = t === 'builtin';
+  }
+  typeSelect.addEventListener('change', () => {
+    syncVisible();
+    if (onDirtyChange) onDirtyChange();
+  });
+  syncVisible();
+
+  const baseGrid = el('div', { className: includeId ? 'grid-3' : 'grid-2' },
+    ...(includeId
+      ? [el('div', { className: 'field' },
+          el('label', { text: '插槽路由 ID（生成 /r/<id>/mcp）' }),
+          idInput
+        )]
+      : []),
+    el('div', { className: 'field' },
+      el('label', { text: '显示名称' }),
+      labelInput
+    ),
+    el('div', { className: 'field' },
+      el('label', { text: '内核类型' }),
+      typeSelect
+    )
+  );
+
+  const container = el('div', { className: 'stack' }, baseGrid, builtinBox, httpBox, stdioBox, extGwBox);
+
+  function collectSlot(fallbackId) {
+    const id = includeId ? idInput.value.trim().toLowerCase() : fallbackId;
+    const t = typeSelect.value;
+    return {
+      id,
+      label: labelInput.value.trim() || `插槽 ${id}`,
+      enabled: initial && initial.enabled !== undefined ? initial.enabled !== false : true,
+      kernel: {
+        type: t,
+        workspaceRoot: wsRootInput.value.trim(),
+        mode: modeSelect.value,
+        http: {
+          url: httpUrlInput.value.trim(),
+          bearerToken: httpTokenInput.value.trim(),
+          headers: parseKeyValueLines(httpHeadersInput.value, ':'),
+          timeoutMs: Number(httpTimeoutInput.value) || 120000,
+        },
+        stdio: {
+          command: stdioCmdInput.value.trim(),
+          args: stdioArgsInput.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+          cwd: stdioCwdInput.value.trim(),
+          env: parseKeyValueLines(stdioEnvInput.value, '='),
+          timeoutMs: Number(stdioTimeoutInput.value) || 120000,
+        },
+        gateway: {
+          readOnlyOnly: Boolean(roCheck.input.checked),
+          disabledTools: (gw.disabledTools || []),
+          approvalMode: approvalSelect.value,
+          approvalTimeoutSec: gw.approvalTimeoutSec || 60,
+          serverName: gw.serverName || '',
+        },
+      },
+    };
+  }
+
+  return {
+    container,
+    fields: {
+      idInput,
+      labelInput,
+      typeSelect,
+      wsRootInput,
+      modeSelect,
+      httpUrlInput,
+      httpTokenInput,
+      httpTimeoutInput,
+      httpHeadersInput,
+      stdioCmdInput,
+      stdioArgsInput,
+      stdioCwdInput,
+      stdioEnvInput,
+      stdioTimeoutInput,
+      roCheck,
+      approvalSelect,
+    },
+    syncVisible,
+    collectSlot,
+  };
+}
+
+function buildSlotsCard(st, cfg, ctx) {
+  const configuredSlots = Array.isArray(cfg.slots) ? cfg.slots : [];
+  const runtimeSlots = new Map((st.slots || []).map((s) => [s.id, s]));
+  const mcpRunning = Boolean(st.mcp && st.mcp.running);
+  const tunnelPub = (st.tunnel && st.tunnel.publicBaseUrl)
+    || (cfg.publishing && cfg.publishing.publicBaseUrl)
+    || '';
+  const pubOrigin = tunnelPub ? tunnelPub.replace(/\/+$/, '') : '';
+
+  async function persistSlots(nextSlots, toastMsg) {
+    await ctx.api('POST', '/api/config', { slots: nextSlots });
+    if (toastMsg) ctx.toast(toastMsg, 'ok');
+    await ctx.refresh();
+  }
+
+  const btnAddSlot = el('button', {
+    id: 'btnAddSlot',
+    className: showNewSlotDrawer ? 'btn sm' : 'btn primary sm',
+    type: 'button',
+    text: showNewSlotDrawer ? '收起新建面板' : '+ 新增插槽',
+  });
+
+  const newDrawerHost = el('div');
+  function renderNewDrawer() {
+    btnAddSlot.className = showNewSlotDrawer ? 'btn sm' : 'btn primary sm';
+    btnAddSlot.textContent = showNewSlotDrawer ? '收起新建面板' : '+ 新增插槽';
+    if (!showNewSlotDrawer) {
+      newDrawerHost.replaceChildren();
+      newDrawerHost.hidden = true;
+      return;
+    }
+    newDrawerHost.hidden = false;
+    const editor = buildSlotEditorControls({
+      id: '',
+      label: '',
+      enabled: true,
+      kernel: { type: 'builtin', workspaceRoot: st.workspaceRoot || '', mode: 'readonly' },
+    }, ctx, { includeId: true });
+    const newProbeBox = el('div', { hidden: true });
+
+    const presetRow = el('div', { className: 'btn-row' },
+      el('span', { className: 'muted-sm', text: '快速模板：' }),
+      el('button', {
+        className: 'btn sm',
+        type: 'button',
+        text: '本地目录',
+        onClick: () => {
+          editor.fields.typeSelect.value = 'builtin';
+          if (!editor.fields.idInput.value.trim()) editor.fields.idInput.value = 'project-2';
+          if (!editor.fields.labelInput.value.trim()) editor.fields.labelInput.value = '第二工作区';
+          editor.syncVisible();
+        },
+      }),
+      el('button', {
+        className: 'btn sm',
+        type: 'button',
+        text: '本机 DSH 桥接（自动导入）',
+        onClick: async () => {
+          editor.fields.typeSelect.value = 'http';
+          editor.fields.idInput.value = editor.fields.idInput.value.trim() || 'dsh';
+          editor.fields.labelInput.value = editor.fields.labelInput.value.trim() || 'DSH 会话桥接';
+          editor.syncVisible();
+          try {
+            const info = await ctx.api('GET', '/api/dsh/detect');
+            editor.fields.httpUrlInput.value = info.mcpUrl || 'http://127.0.0.1:19876/mcp';
+            if (info.token) editor.fields.httpTokenInput.value = info.token;
+            editor.fields.httpTimeoutInput.value = '180000';
+            ctx.toast(info.token ? '已自动读取本机 DSH 桥接地址与 Token' : '已填入 DSH 默认地址 127.0.0.1:19876/mcp', info.token ? 'ok' : 'warn');
+          } catch (err) {
+            editor.fields.httpUrlInput.value = 'http://127.0.0.1:19876/mcp';
+            ctx.toast(err.message, 'err');
+          }
+        },
+      }),
+      el('button', {
+        className: 'btn sm',
+        type: 'button',
+        text: 'DSH 自动电脑操作（CUA）',
+        onClick: () => {
+          editor.fields.typeSelect.value = 'stdio';
+          editor.fields.idInput.value = editor.fields.idInput.value.trim() || 'cua';
+          editor.fields.labelInput.value = editor.fields.labelInput.value.trim() || 'DSH CUA';
+          editor.fields.stdioCmdInput.value = 'dsh';
+          editor.fields.stdioArgsInput.value = '--profile\ncua-mcp';
+          editor.fields.stdioEnvInput.value = 'DSH_CUA_CONSENT=elicit';
+          editor.fields.stdioTimeoutInput.value = '180000';
+          editor.syncVisible();
+          ctx.toast('已填入 DSH CUA Stdio 模板', 'ok');
+        },
+      })
+    );
+
+    const btnTestNew = el('button', {
+      className: 'btn sm',
+      type: 'button',
+      text: '测试上游连接',
+      onClick: async () => {
+        const slot = editor.collectSlot('');
+        if (slot.kernel.type === 'builtin') {
+          ctx.toast('本地目录插槽无需连接测试，直接创建即可热生效', 'ok');
+          return;
+        }
+        btnTestNew.disabled = true;
+        newProbeBox.hidden = false;
+        newProbeBox.replaceChildren(el('div', { className: 'muted-sm', text: '正在探测上游 MCP…' }));
+        try {
+          const report = await ctx.api('POST', '/api/kernel/test', { kernel: slot.kernel });
+          newProbeBox.replaceChildren(
+            el('div', { className: `banner ${report.ok ? 'info' : 'danger'} banner-inline` },
+              el('div', { className: 'banner-body' },
+                el('strong', { text: report.ok ? `连接成功（${report.latencyMs}ms，${report.toolCount} 工具）` : `连接失败（${report.latencyMs}ms）` }),
+                el('span', { text: report.ok ? ((report.serverInfo && report.serverInfo.name) || report.endpoint) : (report.error || '无法连接') })
+              ))
+          );
+        } catch (err) {
+          newProbeBox.replaceChildren(el('div', { className: 'banner danger banner-inline' }, el('div', { className: 'banner-body' }, el('span', { text: err.message }))));
+        } finally {
+          btnTestNew.disabled = false;
+        }
+      },
+    });
+
+    const btnCreateSlot = el('button', {
+      className: 'btn primary sm',
+      type: 'button',
+      text: '创建并热生效',
+      onClick: async () => {
+        const nextSlot = editor.collectSlot('');
+        if (!nextSlot.id || !SLOT_ID_RE.test(nextSlot.id)) {
+          ctx.toast('请填写合法的插槽路由 ID（仅字母、数字、下划线或短横线，如 docs、cua）', 'warn');
+          return;
+        }
+        if (configuredSlots.some((s) => s.id === nextSlot.id)) {
+          ctx.toast(`插槽 ID "${nextSlot.id}" 已存在`, 'warn');
+          return;
+        }
+        if (nextSlot.kernel.type === 'http' && !nextSlot.kernel.http.url) {
+          ctx.toast('请先填写上游 HTTP MCP 地址', 'warn');
+          return;
+        }
+        if (nextSlot.kernel.type === 'stdio' && !nextSlot.kernel.stdio.command) {
+          ctx.toast('请先填写 Stdio 启动命令', 'warn');
+          return;
+        }
+        try {
+          showNewSlotDrawer = false;
+          await persistSlots([...configuredSlots, nextSlot], `插槽 /r/${nextSlot.id}/mcp 已创建并热生效`);
+        } catch (err) {
+          showNewSlotDrawer = true;
+          ctx.toast(err.message, 'err');
+        }
+      },
+    });
+
+    const newSlotDrawer = el('div', { className: 'slot-new-drawer' },
+      presetRow,
+      editor.container,
+      newProbeBox,
+      el('div', { className: 'slot-body-foot' },
+        el('span', { className: 'muted-sm', text: '创建后自动挂载到同一条公网隧道，支持路径级 OAuth 发现，无需重启 MCP。' }),
+        el('div', { className: 'btn-row' },
+          el('button', {
+            className: 'btn sm',
+            type: 'button',
+            text: '取消',
+            onClick: () => { showNewSlotDrawer = false; renderNewDrawer(); },
+          }),
+          btnTestNew,
+          btnCreateSlot
+        )
+      )
+    );
+    newDrawerHost.replaceChildren(newSlotDrawer);
+  }
+  btnAddSlot.addEventListener('click', () => {
+    showNewSlotDrawer = !showNewSlotDrawer;
+    renderNewDrawer();
+  });
+  renderNewDrawer();
+
+  let slotsBody;
+  if (!configuredSlots.length) {
+    slotsBody = el('div', {
+      className: 'empty-state',
+      text: '尚未添加并行路由插槽。默认主内核服务于 /mcp；如需通过同一条隧道额外暴露其他本地目录、CUA 电脑操作或第三方 MCP，点击右上角「+ 新增插槽」即可热挂载。',
+    });
+  } else {
+    slotsBody = el('div', { className: 'slot-list' },
+      configuredSlots.map((slot) => {
+        const rt = runtimeSlots.get(slot.id) || {};
+        const isExpanded = expandedSlotIds.has(slot.id);
+        const enabled = slot.enabled !== false;
+        const slotPublicUrl = rt.publicMcpUrl || (pubOrigin ? `${pubOrigin}/r/${slot.id}/mcp` : '');
+        const slotLocalUrl = rt.localMcpUrl || (st.mcp && st.mcp.baseUrl ? `${st.mcp.baseUrl.replace(/\/+$/, '')}/r/${slot.id}/mcp` : '');
+        const bestUrl = slotPublicUrl || slotLocalUrl || `/r/${slot.id}/mcp`;
+
+        let dotCls = 'slot-dot';
+        let statusPill;
+        if (!enabled) {
+          statusPill = el('span', { className: 'pill', text: '已停用' });
+        } else if (!mcpRunning) {
+          statusPill = el('span', { className: 'pill', text: '待启动 MCP' });
+        } else if (rt.connected) {
+          dotCls = 'slot-dot ok';
+          statusPill = el('span', { className: 'pill ok', text: `${rt.activeToolCount ?? rt.toolCount ?? 0} 工具` });
+        } else {
+          dotCls = 'slot-dot warn';
+          statusPill = el('span', { className: 'pill warn', text: '未连通' });
+        }
+
+        const endpointSummary = rt.endpoint
+          || (slot.kernel.type === 'builtin'
+            ? slot.kernel.workspaceRoot
+            : (slot.kernel.type === 'http'
+              ? (slot.kernel.http && slot.kernel.http.url)
+              : [slot.kernel.stdio && slot.kernel.stdio.command, ...((slot.kernel.stdio && slot.kernel.stdio.args) || [])].filter(Boolean).join(' ')))
+          || '—';
+
+        const enableToggle = createToggle({
+          checked: enabled,
+          label: enabled ? '停用此插槽' : '启用此插槽',
+          onChange: async () => {
+            const next = configuredSlots.map((item) => item.id === slot.id ? { ...item, enabled: enableToggle.input.checked } : item);
+            try {
+              await persistSlots(next, `插槽 ${slot.label} 已${enableToggle.input.checked ? '启用并热挂载' : '停用'}`);
+            } catch (err) {
+              ctx.toast(err.message, 'err');
+              await ctx.refresh();
+            }
+          },
+        });
+
+        const copyIcon = createIcon('copy');
+        const copyBtn = el('button', {
+          className: 'icon-action-btn',
+          type: 'button',
+          title: slotPublicUrl ? `复制公网地址：${slotPublicUrl}` : `复制地址：${bestUrl}`,
+          'aria-label': `复制插槽 ${slot.label} 地址`,
+          onClick: () => copyText(bestUrl, ctx.toast, `已复制插槽地址：${bestUrl}`),
+        }, copyIcon);
+
+        const chevronBtn = createChevronButton({
+          expanded: isExpanded,
+          label: isExpanded ? '收起插槽详情' : '展开插槽详情',
+        });
+
+        const bodyHost = el('div', { hidden: !isExpanded });
+        let bodyBuilt = false;
+
+        function ensureBodyBuilt() {
+          if (bodyBuilt) return;
+          bodyBuilt = true;
+          let syncSlotDirty = null;
+          const editor = buildSlotEditorControls(slot, ctx, {
+            includeId: false,
+            onDirtyChange: () => { if (syncSlotDirty) syncSlotDirty(); },
+          });
+          const slotProbeBox = el('div', { hidden: true });
+
+          const urlBar = el('div', { className: 'field' },
+            el('label', { text: slotPublicUrl ? '公网 MCP 接入地址（支持 RFC 9728 路径级 OAuth）' : '本机 MCP 接入地址' }),
+            el('div', { className: 'input-group' },
+              el('input', { type: 'text', className: 'mono', readOnly: true, value: bestUrl }),
+              el('button', {
+                className: 'btn sm',
+                type: 'button',
+                text: '复制地址',
+                onClick: () => copyText(bestUrl, ctx.toast, `已复制 ${bestUrl}`),
+              }),
+              ...(slot.kernel.type !== 'builtin' && mcpRunning && enabled
+                ? [el('button', {
+                    className: 'btn sm',
+                    type: 'button',
+                    text: '刷新工具',
+                    onClick: async () => {
+                      try {
+                        await ctx.api('POST', '/api/slots/refresh', { slotId: slot.id });
+                        ctx.toast(`插槽 ${slot.label} 工具清单已同步`, 'ok');
+                        await ctx.refresh();
+                      } catch (err) {
+                        ctx.toast(err.message, 'err');
+                      }
+                    },
+                  })]
+                : [])
+            )
+          );
+
+          const errBanner = (enabled && mcpRunning && rt.lastError)
+            ? el('div', { className: 'banner warn banner-inline' },
+                el('div', { className: 'banner-body' },
+                  el('strong', { text: '上游状态：' }),
+                  el('span', { text: rt.lastError })
+                ))
+            : null;
+
+          const btnTestSlot = el('button', {
+            className: 'btn sm',
+            type: 'button',
+            text: '测试连接',
+            onClick: async () => {
+              const draft = editor.collectSlot(slot.id);
+              if (draft.kernel.type === 'builtin') {
+                ctx.toast('本地目录插槽无需外部连接测试', 'ok');
+                return;
+              }
+              btnTestSlot.disabled = true;
+              slotProbeBox.hidden = false;
+              slotProbeBox.replaceChildren(el('div', { className: 'muted-sm', text: '正在测试上游连接…' }));
+              try {
+                const report = await ctx.api('POST', '/api/kernel/test', { kernel: draft.kernel });
+                slotProbeBox.replaceChildren(
+                  el('div', { className: `banner ${report.ok ? 'info' : 'danger'} banner-inline` },
+                    el('div', { className: 'banner-body' },
+                      el('strong', { text: report.ok ? `连接成功（${report.latencyMs}ms，${report.toolCount} 工具）` : `连接失败（${report.latencyMs}ms）` }),
+                      el('span', { text: report.ok ? ((report.serverInfo && report.serverInfo.name) || report.endpoint) : (report.error || '无法连接') })
+                    ))
+                );
+              } catch (err) {
+                slotProbeBox.replaceChildren(el('div', { className: 'banner danger banner-inline' }, el('div', { className: 'banner-body' }, el('span', { text: err.message }))));
+              } finally {
+                btnTestSlot.disabled = false;
+              }
+            },
+          });
+
+          const btnSaveSlot = el('button', {
+            className: 'btn primary sm',
+            type: 'button',
+            text: '保存修改（热生效）',
+            onClick: async () => {
+              const updated = editor.collectSlot(slot.id);
+              if (updated.kernel.type === 'http' && !updated.kernel.http.url) {
+                ctx.toast('请先填写上游 HTTP MCP 地址', 'warn');
+                return;
+              }
+              if (updated.kernel.type === 'stdio' && !updated.kernel.stdio.command) {
+                ctx.toast('请先填写 Stdio 启动命令', 'warn');
+                return;
+              }
+              updated.enabled = enabled;
+              const next = configuredSlots.map((item) => item.id === slot.id ? updated : item);
+              try {
+                await persistSlots(next, `插槽 ${updated.label} 已保存并热更新`);
+              } catch (err) {
+                ctx.toast(err.message, 'err');
+              }
+            },
+          });
+          const slotDirtyHint = el('span', { className: 'muted-sm' });
+          const slotDirty = bindDirtyForm({
+            controls: [
+              editor.fields.labelInput,
+              editor.fields.typeSelect,
+              editor.fields.wsRootInput,
+              editor.fields.modeSelect,
+              editor.fields.httpUrlInput,
+              editor.fields.httpTokenInput,
+              editor.fields.httpTimeoutInput,
+              editor.fields.httpHeadersInput,
+              editor.fields.stdioCmdInput,
+              editor.fields.stdioArgsInput,
+              editor.fields.stdioCwdInput,
+              editor.fields.stdioEnvInput,
+              editor.fields.stdioTimeoutInput,
+              editor.fields.roCheck.input,
+              editor.fields.approvalSelect,
+            ],
+            getSnapshot: () => editor.collectSlot(slot.id),
+            buttons: [btnSaveSlot],
+            hintEl: slotDirtyHint,
+            cleanText: '修改后保存将立即热生效，无需重启 MCP。',
+            dirtyText: '插槽配置已修改，点击保存后立即热生效',
+          });
+          syncSlotDirty = () => slotDirty.sync();
+
+          bodyHost.replaceChildren(
+            el('div', { className: 'slot-body' },
+              urlBar,
+              errBanner,
+              editor.container,
+              slotProbeBox,
+              el('div', { className: 'slot-body-foot' },
+                el('div', { className: 'btn-row' },
+                  el('button', {
+                    className: 'btn danger-ghost sm',
+                    type: 'button',
+                    text: '删除插槽',
+                    onClick: async () => {
+                      const ok = await ctx.confirm(`删除插槽「${slot.label}」？`, `路由 /r/${slot.id}/mcp 将立即卸载并停止服务，不会影响默认 /mcp 主内核。`);
+                      if (!ok) return;
+                      const next = configuredSlots.filter((item) => item.id !== slot.id);
+                      try {
+                        await persistSlots(next, `已删除插槽 /r/${slot.id}/mcp`);
+                        expandedSlotIds.delete(slot.id);
+                      } catch (err) {
+                        ctx.toast(err.message, 'err');
+                      }
+                    },
+                  }),
+                  slotDirtyHint
+                ),
+                el('div', { className: 'btn-row' },
+                  btnTestSlot,
+                  btnSaveSlot
+                )
+              )
+            )
+          );
+        }
+        if (isExpanded) ensureBodyBuilt();
+
+        const toggleExpand = () => {
+          const nextOpen = !expandedSlotIds.has(slot.id);
+          if (nextOpen) {
+            expandedSlotIds.add(slot.id);
+            ensureBodyBuilt();
+          } else {
+            expandedSlotIds.delete(slot.id);
+          }
+          bodyHost.hidden = !nextOpen;
+          chevronBtn.classList.toggle('is-open', nextOpen);
+          chevronBtn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+          const nextLabel = nextOpen ? '收起插槽详情' : '展开插槽详情';
+          chevronBtn.title = nextLabel;
+          chevronBtn.setAttribute('aria-label', nextLabel);
+        };
+        chevronBtn.addEventListener('click', toggleExpand);
+
+        const head = el('div', { className: 'slot-head', onClick: toggleExpand },
+          el('div', { className: 'slot-main' },
+            el('span', { className: dotCls }),
+            el('div', { className: 'slot-info' },
+              el('div', { className: 'slot-title-row' },
+                el('span', { className: 'slot-label', text: slot.label }),
+                el('span', { className: 'slot-route-chip', text: `/r/${slot.id}/mcp` }),
+                el('span', { className: 'pill', text: slotTypeLabel(slot.kernel.type) }),
+                statusPill
+              ),
+              el('div', { className: 'slot-sub mono', title: endpointSummary, text: endpointSummary })
+            )
+          ),
+          el('div', {
+            className: 'slot-actions',
+            onClick: (e) => e.stopPropagation(),
+          },
+            copyBtn,
+            enableToggle.wrapper,
+            chevronBtn
+          )
+        );
+
+        return el('div', { className: 'slot-item' }, head, bodyHost);
+      })
+    );
+  }
+
+  return el('section', { className: 'card' },
+    el('div', { className: 'card-head' },
+      el('div', { className: 'card-head-main' },
+        el('div', { className: 'title-row' },
+          el('h2', { className: 'card-title', text: '并行路由插槽（/r/<slot>/mcp）' }),
+          createEffectBadge('instant')
+        ),
+        el('p', {
+          className: 'card-desc',
+          text: '保留默认 /mcp 主内核的同时，按路径挂载额外目录或外部 MCP，共用同一条公网隧道与 OAuth 鉴权；增删改立即热生效，无需重启 MCP。',
+        })
+      ),
+      el('div', { className: 'card-head-actions' }, btnAddSlot)
+    ),
+    el('div', { className: 'stack' }, newDrawerHost, slotsBody)
+  );
 }

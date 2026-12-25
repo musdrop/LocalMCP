@@ -33,6 +33,8 @@ export const SERVER_INFO = {
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4MB
 const MAX_SESSIONS = 500;
 const SECRET_MCP_PATH_RE = /^\/s\/([^/]+)\/mcp\/?$/;
+const SLOT_MCP_PATH_RE = /^\/r\/([^/]+)\/mcp\/?$/;
+const SECRET_SLOT_MCP_PATH_RE = /^\/s\/([^/]+)\/r\/([^/]+)\/mcp\/?$/;
 
 export function defaultStateDir() {
   return process.env.LOCALMCP_HOME
@@ -170,7 +172,7 @@ function buildServerInstructions(tools, caller = null) {
     ? 'Windows (win32; run_command executes via cmd.exe)'
     : (process.platform === 'darwin' ? 'macOS (darwin; run_command executes via sh)' : 'Linux (run_command executes via sh)');
   const lines = [
-    `LocalMCP server connected to "${path.basename(root) || root}" (${plat}).`,
+    `LocalMCP server connected to "${path.basename(root) || root}" (workspace root: ${root}; ${plat}).`,
     `Current mode: ${tools.mode}. Active tools (${effTools.length}): ${effTools.join(', ')}.`,
     'Best practices for Web AI:',
     '- Use read_many_files to read multiple files in one round-trip instead of repeated read_file calls.',
@@ -223,6 +225,8 @@ export function createWorkspaceServer(options = {}) {
     stateDir,
     log: options.log || (() => {}),
   });
+  const resolveSlotTools = typeof options.resolveSlotTools === 'function' ? options.resolveSlotTools : null;
+  const getSlotCount = typeof options.getSlotCount === 'function' ? options.getSlotCount : () => 0;
   const admin = options.admin || null;
 
   const oauth = createOAuthManager({
@@ -244,21 +248,21 @@ export function createWorkspaceServer(options = {}) {
   const lastSeenEpochByCaller = new Map();
   let paused = options.paused === true;
 
-  function resolveServerInfo() {
-    if (typeof tools.getServerInfo === 'function') {
-      const info = tools.getServerInfo();
+  function resolveServerInfo(targetTools = tools) {
+    if (targetTools && typeof targetTools.getServerInfo === 'function') {
+      const info = targetTools.getServerInfo();
       if (info && info.name) return info;
     }
     return SERVER_INFO;
   }
 
-  function createSession() {
+  function createSession(targetTools = tools, slotId = null) {
     if (sessions.size >= maxSessions) {
       const oldestKey = sessions.keys().next().value;
       if (oldestKey) sessions.delete(oldestKey);
     }
     const id = crypto.randomUUID();
-    sessions.set(id, { createdAt: Date.now(), workspaceEpoch: tools.workspaceEpoch || 1 });
+    sessions.set(id, { createdAt: Date.now(), slotId: slotId || null, workspaceEpoch: (targetTools && targetTools.workspaceEpoch) || 1 });
     return id;
   }
 
@@ -298,6 +302,8 @@ export function createWorkspaceServer(options = {}) {
   }
 
   async function processRpcMessage(msg, transport = {}) {
+    const activeTools = transport.tools || tools;
+    const activeSlotId = transport.slotId || null;
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
       return {
         response: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
@@ -333,7 +339,7 @@ export function createWorkspaceServer(options = {}) {
       || transport.protocolVersion === MODERN_PROTOCOL_VERSION;
 
     if (method === 'server/discover') {
-      const srvInfo = resolveServerInfo();
+      const srvInfo = resolveServerInfo(activeTools);
       return {
         statusCode: 200,
         response: {
@@ -350,7 +356,7 @@ export function createWorkspaceServer(options = {}) {
                 version: srvInfo.version || VERSION,
               },
             },
-            instructions: buildServerInstructions(tools, transport.auth || null),
+            instructions: buildServerInstructions(activeTools, transport.auth || null),
             ttlMs: 3600000,
             cacheScope: 'private',
           },
@@ -359,8 +365,8 @@ export function createWorkspaceServer(options = {}) {
     }
 
     if (method === 'initialize') {
-      const sessionId = createSession();
-      const srvInfo = resolveServerInfo();
+      const sessionId = createSession(activeTools, activeSlotId);
+      const srvInfo = resolveServerInfo(activeTools);
       return {
         sessionId,
         statusCode: 200,
@@ -371,7 +377,7 @@ export function createWorkspaceServer(options = {}) {
             protocolVersion: PROTOCOL_VERSION,
             capabilities: { tools: {} },
             serverInfo: srvInfo,
-            instructions: buildServerInstructions(tools, transport.auth || null),
+            instructions: buildServerInstructions(activeTools, transport.auth || null),
             ...(modern ? { resultType: 'complete' } : {}),
           },
         },
@@ -383,9 +389,9 @@ export function createWorkspaceServer(options = {}) {
     }
 
     if (method === 'tools/list') {
-      const listedTools = typeof tools.ensureToolsLoaded === 'function'
-        ? await tools.ensureToolsLoaded(transport.auth || null)
-        : tools.listTools(transport.auth || null);
+      const listedTools = typeof activeTools.ensureToolsLoaded === 'function'
+        ? await activeTools.ensureToolsLoaded(transport.auth || null)
+        : activeTools.listTools(transport.auth || null);
       return {
         statusCode: 200,
         response: {
@@ -431,28 +437,28 @@ export function createWorkspaceServer(options = {}) {
         };
       }
       // Detect workspace root hot-switch since this session/caller last interacted.
-      const isBuiltinKernel = !tools.kernelType || tools.kernelType === 'builtin';
-      const curEpoch = tools.workspaceEpoch || 1;
+      const isBuiltinKernel = !activeTools.kernelType || activeTools.kernelType === 'builtin';
+      const curEpoch = activeTools.workspaceEpoch || 1;
       let workspaceSwitchNotice = '';
-      if (isBuiltinKernel && tools.root) {
+      if (isBuiltinKernel && activeTools.root) {
         const sid = transport.sessionId || '';
         if (sid && sessions.has(sid)) {
           const sess = sessions.get(sid);
           if (sess.workspaceEpoch && sess.workspaceEpoch !== curEpoch) {
-            workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
+            workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${activeTools.root}". Verify file paths before making edits.]`;
           }
           sess.workspaceEpoch = curEpoch;
         } else {
-          const callerKey = (transport.auth && transport.auth.clientId) || 'default';
+          const callerKey = `${activeSlotId || 'default'}:${(transport.auth && transport.auth.clientId) || 'default'}`;
           const prevEpoch = lastSeenEpochByCaller.get(callerKey);
           if (prevEpoch && prevEpoch !== curEpoch) {
-            workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${tools.root}". Verify file paths before making edits.]`;
+            workspaceSwitchNotice = `[Notice: LocalMCP workspace root was switched by the owner to "${activeTools.root}". Verify file paths before making edits.]`;
           }
           lastSeenEpochByCaller.set(callerKey, curEpoch);
         }
       }
       try {
-        const execRes = await tools.execute(toolName, params.arguments, { caller: transport.auth || null });
+        const execRes = await activeTools.execute(toolName, params.arguments, { caller: transport.auth || null });
         let mcpRes;
         if (execRes && execRes.mcpResult) {
           mcpRes = {
@@ -541,6 +547,7 @@ export function createWorkspaceServer(options = {}) {
         allowWrite: tools.allowWrite,
         allowShell: tools.allowShell,
         tools: tools.listTools().map((t) => t.name),
+        slotCount: getSlotCount(),
         ...(typeof tools.getUpstreamSummary === 'function' ? { upstream: tools.getUpstreamSummary() } : {}),
         ...(authed && tools.root ? { workspaceRoot: tools.root } : {}),
       });
@@ -553,6 +560,7 @@ export function createWorkspaceServer(options = {}) {
     // 3. Match MCP endpoints.
     let routeType = null;
     let pathToken = '';
+    let slotId = null;
     if (pathname === '/mcp' || pathname === '/mcp/') {
       routeType = 'standard';
     } else {
@@ -560,6 +568,19 @@ export function createWorkspaceServer(options = {}) {
       if (m) {
         routeType = 'secret';
         try { pathToken = decodeURIComponent(m[1]); } catch (_) { pathToken = m[1]; }
+      } else {
+        const sm = pathname.match(SLOT_MCP_PATH_RE);
+        if (sm) {
+          routeType = 'standard';
+          try { slotId = decodeURIComponent(sm[1]).trim().toLowerCase(); } catch (_) { slotId = sm[1].trim().toLowerCase(); }
+        } else {
+          const ssm = pathname.match(SECRET_SLOT_MCP_PATH_RE);
+          if (ssm) {
+            routeType = 'secret';
+            try { pathToken = decodeURIComponent(ssm[1]); } catch (_) { pathToken = ssm[1]; }
+            try { slotId = decodeURIComponent(ssm[2]).trim().toLowerCase(); } catch (_) { slotId = ssm[2].trim().toLowerCase(); }
+          }
+        }
       }
     }
 
@@ -577,12 +598,21 @@ export function createWorkspaceServer(options = {}) {
     const auth = resolveAuth(req, urlObj, routeType, pathToken);
     if (!auth.ok) {
       const origin = oauth.getOrigin(req);
+      const metaPath = slotId
+        ? `/.well-known/oauth-protected-resource/r/${encodeURIComponent(slotId)}/mcp`
+        : '/.well-known/oauth-protected-resource';
       writeJson(
         res,
         401,
         { ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid or missing LocalMCP token' } },
-        { 'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` }
+        { 'WWW-Authenticate': `Bearer resource_metadata="${origin}${metaPath}"` }
       );
+      return;
+    }
+
+    const activeTools = slotId ? (resolveSlotTools ? resolveSlotTools(slotId) : null) : tools;
+    if (slotId && !activeTools) {
+      writeJson(res, 404, { ok: false, error: { code: 'SLOT_NOT_FOUND', message: `Slot "${slotId}" is not configured or disabled` } });
       return;
     }
 
@@ -606,7 +636,8 @@ export function createWorkspaceServer(options = {}) {
         ok: true,
         transport: 'streamable-http',
         protocolVersion: PROTOCOL_VERSION,
-        serverInfo: resolveServerInfo(),
+        ...(slotId ? { slotId } : {}),
+        serverInfo: resolveServerInfo(activeTools),
       });
       return;
     }
@@ -636,7 +667,7 @@ export function createWorkspaceServer(options = {}) {
     const protocolVersionHeader = typeof req.headers['mcp-protocol-version'] === 'string'
       ? req.headers['mcp-protocol-version'].trim()
       : '';
-    const transport = { protocolVersion: protocolVersionHeader, auth, sessionId: reqSessionId };
+    const transport = { protocolVersion: protocolVersionHeader, auth, sessionId: reqSessionId, tools: activeTools, slotId };
 
     if (Array.isArray(parsed)) {
       if (parsed.length === 0) {

@@ -1,20 +1,25 @@
 # LocalMCP 会话桥接（DSH Session Bridge）
 
-将任意一个运行中的 DSH 会话的工具环境暴露为本机回环地址的 Streamable HTTP MCP 服务（默认 `http://127.0.0.1:19876/mcp`，附带持久化 Bearer Token）。
+通过**单一**本机回环 Streamable HTTP MCP 端点（默认 `http://127.0.0.1:19876/mcp`，附带持久化 Bearer Token），将一个或多个运行中的 DSH 会话共享给 LocalMCP 网关与外部网页 AI，无需每个会话重复配置连接器。
 
 ## 工作方式
 
 1. 本插件仅监听本机回环地址 `127.0.0.1`，不直接对外网暴露。
-2. 在 **LocalMCP** 管理后台的「内核与工具」中，将 MCP 内核切换为 **外部 HTTP MCP 内核**，点击快捷预设填入 `http://127.0.0.1:19876/mcp` 并粘贴本插件生成的 Bearer Token。
-3. LocalMCP 负责提供公网 HTTPS 穿透（Cloudflare / Tailscale / FRP / SSH）、OAuth 2.0 认证、审计与紧急熔断；网页端 Gemini / ChatGPT / Claude 发起的工具调用会实时落入当前绑定的 DSH 会话执行。
-4. 在 DSH 的不同会话中，点击输入框上方状态条中的 **「绑定本会话」** 或输入 `/localmcp bind`，即可无需重新配置网页端连接器，热切换外部 AI 接管的 DSH 会话环境。
+2. 在 **LocalMCP** 管理后台的「内核与工具」中，将 MCP 内核切换为 **外部 HTTP MCP 内核**（或在「并行路由插槽」中挂载），点击 **「自动读取本机 DSH 桥接凭据」** 即可一键自动填入地址与 Bearer Token。
+3. 在任意 DSH 会话输入框上方的 **LocalMCP** 状态条点击 **「接入本会话」**（或展开面板一键接入其他运行中的会话），即可把多个会话加入同一个共享池；点 **「设为默认」** 可指定缺省目标会话。
+4. 外部 AI 仅需连接**一个** MCP：
+   - 内置只读工具 `session_workspace_info` 可随时查询所有已共享会话的别名、真实工作区目录与 SSH 远程主机；
+   - 每个代理工具自动附带可选 `dsh_session` 参数（省略走默认会话，填写别名或会话 ID 即可跨会话并行操作，互不串台）；
+   - 首次调用或切换会话/目录时，工具结果顶部自动附带极简工作区提示。
 
 ## 可用命令
 
-- `/localmcp` 或 `/localmcp status`：查看本机 MCP 地址、绑定模式、当前会话与可用工具数
-- `/localmcp bind`：将外部 MCP 锁定绑定到当前 DSH 会话
-- `/localmcp auto`：切换为自动跟随最近活跃的 DSH 会话
-- `/localmcp unbind`：暂停/解绑外部暴露（`tools/list` 返回空）
+- `/localmcp` 或 `/localmcp status`：查看本机 MCP 地址、已接入共享的会话清单与工具数
+- `/localmcp bind [别名]`：将当前 DSH 会话接入共享池并设为默认
+- `/localmcp add [别名]`：将当前 DSH 会话加入共享池（保留现有默认会话）
+- `/localmcp default`：将当前 DSH 会话设为默认目标会话
+- `/localmcp unbind`：将当前会话移出共享池
+- `/localmcp clear`：清空所有已共享会话并暂停对外暴露
 - `/localmcp token`：查看用于填入 LocalMCP 的 Bearer Token
 - `/localmcp rotate`：立即轮换 Bearer Token
 

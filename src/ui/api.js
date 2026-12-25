@@ -29,6 +29,20 @@ const ICON_PATHS = {
   sliders: [
     ['path', { d: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4' }],
   ],
+  chevron: [
+    ['path', { d: 'M6 9l6 6 6-6' }],
+  ],
+  copy: [
+    ['rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' }],
+    ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
+  ],
+  plus: [
+    ['path', { d: 'M12 5v14M5 12h14' }],
+  ],
+  refresh: [
+    ['path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' }],
+    ['path', { d: 'M21 3v6h-6' }],
+  ],
 };
 
 export function createIcon(name) {
@@ -132,9 +146,15 @@ export function el(tag, props = null, ...children) {
 /**
  * Renders a sleek pill toggle switch returning { wrapper, input }.
  */
-export function createToggle({ id, checked = false, onChange } = {}) {
-  const input = el('input', { id, type: 'checkbox', checked, onChange });
-  const wrapper = el('span', { className: 'toggle' },
+export function createToggle({ id, checked = false, label = '', onChange } = {}) {
+  const input = el('input', {
+    id,
+    type: 'checkbox',
+    checked,
+    'aria-label': label || undefined,
+    onChange,
+  });
+  const wrapper = el('span', { className: 'toggle', title: label || undefined },
     input,
     el('span', { className: 'toggle-track', 'aria-hidden': 'true' })
   );
@@ -166,6 +186,23 @@ const EFFECT_BADGE_MAP = {
 export function createEffectBadge(kind, customText) {
   const def = EFFECT_BADGE_MAP[kind] || { cls: 'pill', text: customText || '' };
   return el('span', { className: def.cls, text: customText || def.text });
+}
+
+/**
+ * Minimalist thin-line rotating chevron button for expanding/collapsing drawers & slot details.
+ */
+export function createChevronButton({ expanded = false, label = '展开或收起详情', onClick = null } = {}) {
+  const icon = createIcon('chevron');
+  icon.classList.add('chevron-svg');
+  const btn = el('button', {
+    className: `chevron-btn${expanded ? ' is-open' : ''}`,
+    type: 'button',
+    title: label,
+    'aria-label': label,
+    'aria-expanded': expanded ? 'true' : 'false',
+    onClick: onClick || undefined,
+  }, icon);
+  return btn;
 }
 
 const PENDING_FIELD_LABELS = {

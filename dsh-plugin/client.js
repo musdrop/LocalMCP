@@ -1,15 +1,16 @@
-// DeepSeek Harness Client UI plugin: LocalMCP Session Bridge dock widget.
+// DeepSeek Harness Client UI plugin: LocalMCP Session Bridge dock widget (v0.2 — Plan B).
 // Zero-build ESM browser module using React from DSH's browser module table and official --dsw-alias-* theme tokens.
 
 window.__ModuleLoader__.load({
   id: 'localmcp-dsh-session-bridge',
   factory(require) {
     const React = require('react');
-    const { useState, useEffect, useCallback } = React;
+    const { useState, useEffect, useCallback, useRef } = React;
     const h = React.createElement;
 
     const PACKAGE_NAME = 'localmcp-dsh-session-bridge';
     const REMOTE_SERVICE_NAME = 'localmcpBridge';
+    const STYLE_EL_ID = 'localmcp-bridge-dock-css';
 
     function strictCodec(typeSymbol, parse) {
       const schema = { parse };
@@ -38,8 +39,12 @@ window.__ModuleLoader__.load({
     const DESCRIPTORS = [
       makeUnary('getState', false),
       makeUnary('getToken', false),
+      makeUnary('exposeSession', true),
+      makeUnary('removeSession', true),
+      makeUnary('setDefaultSession', true),
+      makeUnary('renameSessionAlias', true),
+      makeUnary('clearExposed', false),
       makeUnary('bindSession', true),
-      makeUnary('setAutoMode', false),
       makeUnary('unbind', false),
       makeUnary('rotateToken', false),
       makeUnary('clearRecentCalls', false),
@@ -71,6 +76,25 @@ window.__ModuleLoader__.load({
       ta.select();
       document.execCommand('copy');
       ta.remove();
+    }
+
+    function renderChevronIcon(expanded) {
+      return h('svg', {
+        className: `lmcp-chevron-svg${expanded ? ' is-open' : ''}`,
+        viewBox: '0 0 16 16',
+        width: 16,
+        height: 16,
+        fill: 'none',
+        'aria-hidden': true,
+      },
+        h('path', {
+          d: 'M4.5 6.25L8 9.75L11.5 6.25',
+          stroke: 'currentColor',
+          strokeWidth: '1.5',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        })
+      );
     }
 
     const WIDGET_CSS = `
@@ -113,7 +137,7 @@ window.__ModuleLoader__.load({
   justify-content: space-between;
   gap: 10px;
   min-height: 36px;
-  padding: 4px 8px 4px 12px;
+  padding: 4px 6px 4px 12px;
   cursor: pointer;
   user-select: none;
 }
@@ -142,8 +166,15 @@ window.__ModuleLoader__.load({
 .lmcp-dock-left, .lmcp-dock-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+}
+.lmcp-dock-left {
+  gap: 8px;
+  flex: 1 1 auto;
+}
+.lmcp-dock-right {
+  flex: none;
 }
 .lmcp-dot {
   width: 7px;
@@ -153,6 +184,7 @@ window.__ModuleLoader__.load({
   background: var(--dsw-alias-state-idle-primary, #888);
 }
 .lmcp-dot.ok { background: var(--dsw-alias-state-success-primary, #16a34a); }
+.lmcp-dot.accent { background: var(--dsw-alias-link, #2563eb); }
 .lmcp-dot.warn { background: var(--dsw-alias-state-warn-primary, #d97706); }
 .lmcp-dot.err { background: var(--dsw-alias-state-error-primary, #dc2626); }
 .lmcp-title {
@@ -167,7 +199,7 @@ window.__ModuleLoader__.load({
   text-overflow: ellipsis;
 }
 .lmcp-btn {
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.32));
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.3));
   background: var(--dsw-alias-bg-layer-2, transparent);
   color: var(--dsw-alias-label-primary, inherit);
   border-radius: 8px;
@@ -176,7 +208,7 @@ window.__ModuleLoader__.load({
   line-height: 1.5;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 @media (hover: hover) {
   .lmcp-btn:hover:not(:disabled) {
@@ -186,14 +218,39 @@ window.__ModuleLoader__.load({
 .lmcp-btn:active:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.16));
 }
-.lmcp-dock-wrap button:focus-visible {
-  outline: 2px solid var(--dsw-alias-link, #2563eb);
-  outline-offset: 2px;
+.lmcp-btn.ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #777);
+  padding: 2px 7px;
+}
+@media (hover: hover) {
+  .lmcp-btn.ghost:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+    color: var(--dsw-alias-label-primary, inherit);
+  }
+}
+.lmcp-btn.danger-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #888);
+  padding: 2px 7px;
+}
+@media (hover: hover) {
+  .lmcp-btn.danger-ghost:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 11%, transparent);
+    color: var(--dsw-alias-state-error-primary, #dc2626);
+  }
+}
+.lmcp-btn.danger-confirm {
+  border-color: var(--dsw-alias-state-error-primary, #dc2626);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 12%, transparent);
+  color: var(--dsw-alias-state-error-primary, #dc2626);
 }
 .lmcp-btn.primary {
   background: var(--dsw-alias-brand-primary, #2563eb);
   border-color: var(--dsw-alias-brand-primary, #2563eb);
-  color: #fff;
+  color: var(--dsw-alias-label-primary-inverted, #fff);
 }
 @media (hover: hover) {
   .lmcp-btn.primary:hover:not(:disabled) {
@@ -206,15 +263,170 @@ window.__ModuleLoader__.load({
   opacity: 0.82;
 }
 .lmcp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.lmcp-chevron-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #888);
+  cursor: pointer;
+  flex: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+@media (hover: hover) {
+  .lmcp-chevron-btn:hover {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+    color: var(--dsw-alias-label-primary, inherit);
+  }
+}
+.lmcp-chevron-btn:active {
+  background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.16));
+}
+.lmcp-chevron-svg {
+  display: block;
+  transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.lmcp-chevron-svg.is-open {
+  transform: rotate(180deg);
+}
+.lmcp-dock-wrap button:focus-visible {
+  outline: 2px solid var(--dsw-alias-link, #2563eb);
+  outline-offset: 2px;
+}
 @media (prefers-reduced-motion: reduce) {
-  .lmcp-dock-highlight, .lmcp-btn { transition: none !important; }
+  .lmcp-dock-highlight, .lmcp-btn, .lmcp-chevron-btn, .lmcp-chevron-svg { transition: none !important; }
 }
 .lmcp-panel {
-  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.2));
-  padding: 8px 12px 10px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
+  padding: 10px 12px 11px;
   display: flex;
   flex-direction: column;
+  gap: 10px;
+}
+.lmcp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lmcp-section + .lmcp-section {
+  padding-top: 9px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14));
+}
+.lmcp-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+}
+.lmcp-section-title {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--dsw-alias-label-secondary, #888);
+}
+.lmcp-sess-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lmcp-sess-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.16));
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.03));
+}
+.lmcp-sess-item.is-current {
+  border-color: color-mix(in srgb, var(--dsw-alias-link, #2563eb) 36%, var(--dsw-alias-border-l1, rgba(128,128,128,0.2)));
+}
+.lmcp-sess-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.lmcp-sess-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.lmcp-sess-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.lmcp-alias-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.lmcp-badge {
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12));
+  color: var(--dsw-alias-label-secondary, #777);
+  white-space: nowrap;
+}
+.lmcp-badge.accent {
+  background: color-mix(in srgb, var(--dsw-alias-link, #2563eb) 14%, transparent);
+  color: var(--dsw-alias-link, #2563eb);
+}
+.lmcp-badge.ok {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 14%, transparent);
+  color: var(--dsw-alias-state-success-primary, #16a34a);
+}
+.lmcp-sess-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #888);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lmcp-quick-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+.lmcp-add-chip {
+  border: 1px dashed var(--dsw-alias-border-l2, rgba(128,128,128,0.3));
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #777);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+@media (hover: hover) {
+  .lmcp-add-chip:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+    color: var(--dsw-alias-label-primary, inherit);
+    border-style: solid;
+  }
 }
 .lmcp-row {
   display: flex;
@@ -225,16 +437,20 @@ window.__ModuleLoader__.load({
 }
 .lmcp-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-primary, inherit);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 180px;
 }
 .lmcp-calls {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 140px;
+  max-height: 120px;
   overflow-y: auto;
-  padding-top: 4px;
-  border-top: 1px dashed var(--dsw-alias-border-l1, rgba(128,128,128,0.2));
 }
 .lmcp-call-item {
   display: flex;
@@ -243,15 +459,43 @@ window.__ModuleLoader__.load({
   gap: 8px;
   font-size: 11px;
 }
+.lmcp-call-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
 .lmcp-notice {
-  font-size: 11px;
-  color: var(--dsw-alias-brand-primary, #2563eb);
+  font-size: 11.5px;
+  color: var(--dsw-alias-link, #2563eb);
+  white-space: nowrap;
+}
+.lmcp-tip {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, #888);
+  line-height: 1.5;
 }
 `;
 
     return {
       inject: ['slots'],
       apply(ctx) {
+        ctx.effect(() => {
+          if (typeof document === 'undefined' || !document.head) return () => {};
+          let styleEl = document.getElementById(STYLE_EL_ID);
+          if (!styleEl) {
+            styleEl = document.createElement('style');
+            styleEl.id = STYLE_EL_ID;
+            document.head.appendChild(styleEl);
+          }
+          styleEl.textContent = WIDGET_CSS;
+          return () => {
+            const el = document.getElementById(STYLE_EL_ID);
+            if (el) el.remove();
+          };
+        }, 'localmcp-bridge: dock-style');
+
         const mountListeners = new Set();
         const notifyMounted = () => {
           for (const fn of mountListeners) {
@@ -291,11 +535,39 @@ window.__ModuleLoader__.load({
           const [state, setState] = useState(null);
           const [busy, setBusy] = useState(false);
           const [notice, setNotice] = useState('');
+          const [confirmAction, setConfirmAction] = useState(null); // 'clear' | 'rotate' | null
+          const noticeTimerRef = useRef(null);
+          const confirmTimerRef = useRef(null);
+
+          useEffect(() => () => {
+            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+            if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+          }, []);
 
           const showNotice = useCallback((msg) => {
             setNotice(msg);
-            setTimeout(() => { setNotice((prev) => (prev === msg ? '' : prev)); }, 2600);
+            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+            noticeTimerRef.current = setTimeout(() => {
+              setNotice('');
+              noticeTimerRef.current = null;
+            }, 3000);
           }, []);
+
+          const armOrRunConfirm = useCallback((kind, onConfirmed) => {
+            if (confirmAction === kind) {
+              if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+              confirmTimerRef.current = null;
+              setConfirmAction(null);
+              onConfirmed();
+              return;
+            }
+            setConfirmAction(kind);
+            if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+            confirmTimerRef.current = setTimeout(() => {
+              setConfirmAction((prev) => (prev === kind ? null : prev));
+              confirmTimerRef.current = null;
+            }, 4000);
+          }, [confirmAction]);
 
           const refresh = useCallback(async () => {
             const face = readFace(ctx);
@@ -325,7 +597,7 @@ window.__ModuleLoader__.load({
             setBusy(true);
             try {
               const res = unwrapRemote(await fn(face));
-              if (res && typeof res === 'object' && 'bindingMode' in res) setState(res);
+              if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) setState(res);
               else await refresh();
               if (okMsg) showNotice(okMsg);
             } catch (err) {
@@ -335,148 +607,277 @@ window.__ModuleLoader__.load({
             }
           }, [refresh, showNotice]);
 
-          const isBoundHere = Boolean(state && currentSessionId && state.activeSessionId === currentSessionId);
-          const isPinnedHere = Boolean(state && state.bindingMode === 'pinned' && currentSessionId && state.pinnedSessionId === currentSessionId);
+          const exposedSessions = (state && Array.isArray(state.exposedSessions)) ? state.exposedSessions : [];
+          const exposedCount = exposedSessions.length;
+          const myExposed = currentSessionId
+            ? exposedSessions.find((s) => s.sessionId === currentSessionId) || null
+            : null;
+          const isExposedHere = Boolean(myExposed);
+          const isDefaultHere = Boolean(myExposed && myExposed.isDefault);
+          const otherUnexposed = (state && Array.isArray(state.sessions))
+            ? state.sessions.filter((s) => s.isRoot && !s.exposed && s.id !== currentSessionId)
+            : [];
 
           let dotCls = 'lmcp-dot';
-          let statusLabel = 'LocalMCP 桥接未就绪';
+          let statusLabel = '桥接未就绪';
           if (state) {
             if (!state.listening) {
               dotCls = 'lmcp-dot err';
               statusLabel = `监听失败 :${state.port}`;
-            } else if (state.bindingMode === 'unbound') {
-              dotCls = 'lmcp-dot';
-              statusLabel = `已解绑暂停 · :${state.port}`;
-            } else if (isBoundHere) {
+            } else if (isExposedHere) {
               dotCls = 'lmcp-dot ok';
-              statusLabel = `${isPinnedHere ? '已锁定本会话' : '自动绑定本会话'} · ${state.toolCount} 工具`;
-            } else if (state.activeSessionId) {
-              dotCls = 'lmcp-dot warn';
-              statusLabel = `当前绑定其他会话 (${state.activeSessionId.slice(0, 8)})`;
+              if (exposedCount === 1) {
+                statusLabel = `已接入 · ${myExposed.alias} · ${state.toolCount} 工具`;
+              } else {
+                statusLabel = `已接入${isDefaultHere ? '（默认）' : ''} · ${myExposed.alias} · 共 ${exposedCount} 会话`;
+              }
+            } else if (exposedCount > 0) {
+              dotCls = 'lmcp-dot accent';
+              statusLabel = `未接入本会话 · 已共享 ${exposedCount} 个其他会话`;
             } else {
-              dotCls = 'lmcp-dot warn';
-              statusLabel = `等待绑定会话 · :${state.port}`;
+              dotCls = 'lmcp-dot';
+              statusLabel = `未接入会话 · :${state.port}`;
             }
           }
 
-          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': 'LocalMCP 桥接' },
-            h('style', null, WIDGET_CSS),
+          const lmcp = (state && state.localmcp) || {};
+
+          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': 'LocalMCP 会话桥接' },
             h('div', { className: 'lmcp-dock-card' },
-            h('div', {
-              className: 'lmcp-dock-bar',
-              onClick: () => setExpanded((v) => !v),
-            },
-              h('span', { className: 'lmcp-dock-highlight', 'aria-hidden': true }),
-              h('div', { className: 'lmcp-dock-left' },
-                h('span', { className: dotCls }),
-                h('span', { className: 'lmcp-title' }, 'LocalMCP 桥接'),
-                h('span', { className: 'lmcp-meta' }, statusLabel),
-                notice ? h('span', { className: 'lmcp-notice' }, `· ${notice}`) : null
-              ),
               h('div', {
-                className: 'lmcp-dock-right',
-                onClick: (e) => e.stopPropagation(),
+                className: 'lmcp-dock-bar',
+                onClick: () => setExpanded((v) => !v),
               },
-                currentSessionId && !isPinnedHere
-                  ? h('button', {
-                      className: 'lmcp-btn primary',
-                      type: 'button',
-                      disabled: busy,
-                      onClick: () => runAction((f) => f.bindSession({ sessionId: currentSessionId }), '已绑定到本会话'),
-                    }, '绑定本会话')
-                  : null,
-                isPinnedHere
-                  ? h('button', {
-                      className: 'lmcp-btn',
-                      type: 'button',
-                      disabled: busy,
-                      onClick: () => runAction((f) => f.unbind(), '已解绑暂停'),
-                    }, '解绑暂停')
-                  : null,
-                h('button', {
-                  className: 'lmcp-btn',
-                  type: 'button',
-                  onClick: () => setExpanded((v) => !v),
-                }, expanded ? '收起' : '详情')
-              )
-            ),
-            expanded && state
-              ? h('div', { className: 'lmcp-panel' },
-                  h('div', { className: 'lmcp-row' },
-                    h('span', { className: 'lmcp-mono' }, `上游 MCP: ${state.url}`),
-                    h('div', { className: 'lmcp-dock-right' },
-                      h('button', {
-                        className: 'lmcp-btn',
+                h('span', { className: 'lmcp-dock-highlight', 'aria-hidden': true }),
+                h('div', { className: 'lmcp-dock-left' },
+                  h('span', { className: dotCls }),
+                  h('span', { className: 'lmcp-title' }, 'LocalMCP'),
+                  h('span', { className: 'lmcp-meta' }, statusLabel),
+                  notice ? h('span', { className: 'lmcp-notice' }, `· ${notice}`) : null
+                ),
+                h('div', {
+                  className: 'lmcp-dock-right',
+                  onClick: (e) => e.stopPropagation(),
+                },
+                  currentSessionId && !isExposedHere
+                    ? h('button', {
+                        className: 'lmcp-btn primary',
                         type: 'button',
-                        onClick: async () => {
-                          try {
-                            await copyToClipboard(state.url);
-                            showNotice('已复制上游 URL');
-                          } catch (_) { showNotice('复制失败'); }
-                        },
-                      }, '复制地址'),
-                      h('button', {
+                        disabled: busy,
+                        onClick: () => runAction(
+                          (f) => f.exposeSession({ sessionId: currentSessionId, makeDefault: exposedCount === 0 }),
+                          exposedCount === 0 ? '已接入本会话' : '已加入共享池'
+                        ),
+                      }, '接入本会话')
+                    : null,
+                  currentSessionId && isExposedHere && !isDefaultHere
+                    ? h('button', {
                         className: 'lmcp-btn',
                         type: 'button',
                         disabled: busy,
-                        onClick: async () => {
-                          const face = readFace(ctx);
-                          if (!face) return;
-                          try {
-                            const data = unwrapRemote(await face.getToken());
-                            await copyToClipboard(data.token);
-                            showNotice('已复制 Bearer Token');
-                          } catch (_) { showNotice('复制 Token 失败'); }
-                        },
-                      }, '复制 Token'),
-                      h('button', {
+                        onClick: () => runAction((f) => f.setDefaultSession({ sessionId: currentSessionId }), '已设为默认会话'),
+                      }, '设为默认')
+                    : null,
+                  currentSessionId && isExposedHere
+                    ? h('button', {
                         className: 'lmcp-btn',
                         type: 'button',
                         disabled: busy,
-                        onClick: () => runAction((f) => f.rotateToken(), '已轮换 Token'),
-                      }, '轮换 Token')
-                    )
-                  ),
-                  h('div', { className: 'lmcp-row' },
-                    h('span', { className: 'lmcp-meta' },
-                      `模式：${state.bindingMode === 'pinned' ? '锁定指定会话' : (state.bindingMode === 'auto' ? '自动跟随最新会话' : '已暂停')}` +
-                      (state.activeCwd ? ` · 目录：${state.activeCwd}` : '')
-                    ),
-                    h('div', { className: 'lmcp-dock-right' },
-                      state.bindingMode !== 'auto'
-                        ? h('button', {
-                            className: 'lmcp-btn',
-                            type: 'button',
-                            disabled: busy,
-                            onClick: () => runAction((f) => f.setAutoMode(), '已切为自动跟随'),
-                          }, '自动跟随')
-                        : null,
-                      state.bindingMode !== 'unbound' && !isPinnedHere
-                        ? h('button', {
-                            className: 'lmcp-btn',
-                            type: 'button',
-                            disabled: busy,
-                            onClick: () => runAction((f) => f.unbind(), '已暂停暴露'),
-                          }, '解绑暂停')
-                        : null,
-                      h('button', {
-                        className: 'lmcp-btn',
-                        type: 'button',
-                        disabled: busy,
-                        onClick: () => refresh(),
-                      }, '刷新')
-                    )
-                  ),
-                  h('div', { className: 'lmcp-calls' },
-                    (state.recentCalls && state.recentCalls.length > 0)
-                      ? state.recentCalls.slice(0, 8).map((c) => h('div', { key: c.id, className: 'lmcp-call-item' },
-                          h('span', { className: 'lmcp-mono' }, `${c.tool} ${c.argsSummary}`),
-                          h('span', { className: 'lmcp-meta' }, `${c.status === 'running' ? '执行中…' : `${c.durationMs}ms · ${c.status}`}`)
-                        ))
-                      : h('div', { className: 'lmcp-meta' }, '暂无外部 MCP 工具调用记录。请在 LocalMCP 管理后台「内核与工具」中接入上述地址。')
-                  )
+                        onClick: () => runAction((f) => f.removeSession({ sessionId: currentSessionId }), '已移出共享'),
+                      }, '移出共享')
+                    : null,
+                  h('button', {
+                    className: 'lmcp-chevron-btn',
+                    type: 'button',
+                    title: expanded ? '收起详情' : '展开详情',
+                    'aria-label': expanded ? '收起详情' : '展开详情',
+                    'aria-expanded': expanded ? 'true' : 'false',
+                    onClick: () => setExpanded((v) => !v),
+                  }, renderChevronIcon(expanded))
                 )
-              : null
+              ),
+              expanded && state
+                ? h('div', { className: 'lmcp-panel' },
+                    // Section 1: Multi-Session Shared Pool
+                    h('div', { className: 'lmcp-section' },
+                      h('div', { className: 'lmcp-section-head' },
+                        h('span', { className: 'lmcp-section-title' }, `已接入共享会话（${exposedCount}）`),
+                        h('div', { className: 'lmcp-dock-right' },
+                          exposedCount > 1
+                            ? h('button', {
+                                className: `lmcp-btn ${confirmAction === 'clear' ? 'danger-confirm' : 'danger-ghost'}`,
+                                type: 'button',
+                                disabled: busy,
+                                onClick: () => armOrRunConfirm('clear', () => runAction((f) => f.clearExposed(), '已清空共享池')),
+                              }, confirmAction === 'clear' ? '确认清空？' : '清空全部')
+                            : null,
+                          h('button', {
+                            className: 'lmcp-btn ghost',
+                            type: 'button',
+                            disabled: busy,
+                            onClick: () => refresh(),
+                          }, '刷新')
+                        )
+                      ),
+                      exposedCount > 0
+                        ? h('div', { className: 'lmcp-sess-list' },
+                            exposedSessions.map((s) => {
+                              const isHere = s.sessionId === currentSessionId;
+                              return h('div', {
+                                key: s.sessionId,
+                                className: `lmcp-sess-item${isHere ? ' is-current' : ''}`,
+                              },
+                                h('div', { className: 'lmcp-sess-main' },
+                                  h('span', { className: 'lmcp-dot ok' }),
+                                  h('div', { className: 'lmcp-sess-text' },
+                                    h('div', { className: 'lmcp-sess-top' },
+                                      h('span', { className: 'lmcp-alias-chip' }, s.alias),
+                                      s.isDefault ? h('span', { className: 'lmcp-badge accent' }, '默认') : null,
+                                      isHere ? h('span', { className: 'lmcp-badge ok' }, '当前对话') : null,
+                                      s.remoteHost ? h('span', { className: 'lmcp-badge' }, `远程:${s.remoteHost}`) : null,
+                                      s.title ? h('span', { className: 'lmcp-meta', title: s.title }, s.title) : null
+                                    ),
+                                    h('div', {
+                                      className: 'lmcp-sess-path',
+                                      title: s.cwd || s.sessionId,
+                                    }, `${s.cwd || '(未知目录)'} · ${s.toolCount} 工具`)
+                                  )
+                                ),
+                                h('div', { className: 'lmcp-dock-right' },
+                                  !s.isDefault
+                                    ? h('button', {
+                                        className: 'lmcp-btn ghost',
+                                        type: 'button',
+                                        disabled: busy,
+                                        onClick: () => runAction((f) => f.setDefaultSession({ sessionId: s.sessionId }), `已设 ${s.alias} 为默认`),
+                                      }, '设为默认')
+                                    : null,
+                                  h('button', {
+                                    className: 'lmcp-btn danger-ghost',
+                                    type: 'button',
+                                    disabled: busy,
+                                    onClick: () => runAction((f) => f.removeSession({ sessionId: s.sessionId }), `已移出 ${s.alias}`),
+                                  }, '移出')
+                                )
+                              );
+                            })
+                          )
+                        : h('div', { className: 'lmcp-tip' }, '暂无已接入会话。点击右上角「接入本会话」，即可把当前对话的工作区与工具共享给外部 AI；支持同时接入多个会话，共用一个 MCP 连接。'),
+                      otherUnexposed.length > 0
+                        ? h('div', { className: 'lmcp-quick-add' },
+                            h('span', { className: 'lmcp-meta' }, '快速接入其他会话：'),
+                            otherUnexposed.slice(0, 6).map((s) => {
+                              const label = s.dirName || s.title || s.id.slice(0, 8);
+                              return h('button', {
+                                key: s.id,
+                                className: 'lmcp-add-chip',
+                                type: 'button',
+                                disabled: busy,
+                                title: `${s.title ? `${s.title} · ` : ''}${s.cwd || s.id}`,
+                                onClick: () => runAction((f) => f.exposeSession({ sessionId: s.id, makeDefault: false }), `已接入 ${label}`),
+                              }, `+ ${label}`);
+                            }),
+                            otherUnexposed.length > 6
+                              ? h('span', { className: 'lmcp-meta' }, `+${otherUnexposed.length - 6} 更多`)
+                              : null
+                          )
+                        : null,
+                      exposedCount > 1
+                        ? h('div', { className: 'lmcp-tip' }, '外部 AI 共用同一个 MCP 连接，调用任意工具时传入 dsh_session="<别名>" 即可定向操作对应会话，省略则发往「默认」会话。')
+                        : null
+                    ),
+
+                    // Section 2: Connection Info & LocalMCP Gateway Auto-Discovery
+                    h('div', { className: 'lmcp-section' },
+                      h('div', { className: 'lmcp-row' },
+                        h('span', { className: 'lmcp-mono', title: state.url }, `MCP 地址: ${state.url}`),
+                        h('div', { className: 'lmcp-dock-right' },
+                          h('button', {
+                            className: 'lmcp-btn',
+                            type: 'button',
+                            onClick: async () => {
+                              try {
+                                await copyToClipboard(state.url);
+                                showNotice('已复制 MCP 地址');
+                              } catch (_) { showNotice('复制失败'); }
+                            },
+                          }, '复制地址'),
+                          h('button', {
+                            className: 'lmcp-btn',
+                            type: 'button',
+                            disabled: busy,
+                            onClick: async () => {
+                              const face = readFace(ctx);
+                              if (!face) return;
+                              try {
+                                const data = unwrapRemote(await face.getToken());
+                                await copyToClipboard(data.token);
+                                showNotice('已复制 Bearer Token');
+                              } catch (_) { showNotice('复制 Token 失败'); }
+                            },
+                          }, '复制 Token'),
+                          h('button', {
+                            className: `lmcp-btn ${confirmAction === 'rotate' ? 'danger-confirm' : 'ghost'}`,
+                            type: 'button',
+                            disabled: busy,
+                            onClick: () => armOrRunConfirm('rotate', () => runAction((f) => f.rotateToken(), '已轮换 Token，请在 LocalMCP 重新自动读取')),
+                          }, confirmAction === 'rotate' ? '确认轮换？' : '轮换')
+                        )
+                      ),
+                      lmcp.detected
+                        ? h('div', { className: 'lmcp-row' },
+                            h('div', { className: 'lmcp-dock-left' },
+                              h('span', { className: `lmcp-badge${lmcp.alive && lmcp.mcpRunning ? ' ok' : ''}` },
+                                !lmcp.alive ? 'LocalMCP 离线' : (lmcp.mcpRunning ? (lmcp.linkedToBridge ? 'LocalMCP 已联动' : 'LocalMCP 运行中') : 'LocalMCP 待启动')
+                              ),
+                              h('span', {
+                                className: 'lmcp-mono',
+                                title: lmcp.publicMcpUrl || lmcp.panelUrl,
+                              }, lmcp.publicMcpUrl ? `公网: ${lmcp.publicMcpUrl}` : `后台: ${lmcp.panelUrl}`)
+                            ),
+                            lmcp.publicMcpUrl
+                              ? h('button', {
+                                  className: 'lmcp-btn',
+                                  type: 'button',
+                                  onClick: async () => {
+                                    try {
+                                      await copyToClipboard(lmcp.publicMcpUrl);
+                                      showNotice('已复制公网 MCP 地址');
+                                    } catch (_) { showNotice('复制失败'); }
+                                  },
+                                }, '复制公网地址')
+                              : null
+                          )
+                        : null
+                    ),
+
+                    // Section 3: Recent Calls
+                    h('div', { className: 'lmcp-section' },
+                      h('div', { className: 'lmcp-section-head' },
+                        h('span', { className: 'lmcp-section-title' }, '近期外部调用'),
+                        state.recentCalls && state.recentCalls.length > 0
+                          ? h('button', {
+                              className: 'lmcp-btn ghost',
+                              type: 'button',
+                              disabled: busy,
+                              onClick: () => runAction((f) => f.clearRecentCalls(), '已清空记录'),
+                            }, '清空')
+                          : null
+                      ),
+                      h('div', { className: 'lmcp-calls' },
+                        (state.recentCalls && state.recentCalls.length > 0)
+                          ? state.recentCalls.slice(0, 8).map((c) => h('div', { key: c.id, className: 'lmcp-call-item' },
+                              h('div', { className: 'lmcp-call-left' },
+                                c.sessionAlias ? h('span', { className: 'lmcp-alias-chip' }, c.sessionAlias) : null,
+                                h('span', { className: 'lmcp-mono', title: `${c.tool} ${c.argsSummary}` }, `${c.tool} ${c.argsSummary}`)
+                              ),
+                              h('span', { className: 'lmcp-meta' }, `${c.status === 'running' ? '执行中…' : `${c.durationMs}ms · ${c.status}`}`)
+                            ))
+                          : h('div', { className: 'lmcp-meta' }, '暂无外部 MCP 工具调用记录。在 LocalMCP 管理后台点击「自动读取本机 DSH 桥接凭据」即可一键接入。')
+                      )
+                    )
+                  )
+                : null
             )
           );
         }

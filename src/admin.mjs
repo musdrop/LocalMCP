@@ -264,6 +264,8 @@ export function createAdminPanel(options = {}) {
     '/api/mcp/kill-switch',
     '/api/kernel/test',
     '/api/kernel/refresh',
+    '/api/slots/refresh',
+    '/api/dsh/detect',
     '/api/activity/abort',
     '/api/events',
     '/api/approvals',
@@ -605,6 +607,30 @@ export function createAdminPanel(options = {}) {
         writeJson(res, 200, { ok: true, data: result });
       } catch (err) {
         writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'KERNEL_REFRESH_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/slots/refresh') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      try {
+        const result = await hostController.refreshSlotTools(body.slotId);
+        writeJson(res, 200, { ok: true, data: result });
+      } catch (err) {
+        writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'SLOT_REFRESH_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/dsh/detect') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      try {
+        const report = await hostController.detectDshBridge();
+        writeJson(res, 200, { ok: true, data: report });
+      } catch (err) {
+        writeJson(res, 500, { ok: false, error: { code: 'DSH_DETECT_FAILED', message: (err && err.message) || String(err) } });
       }
       return true;
     }

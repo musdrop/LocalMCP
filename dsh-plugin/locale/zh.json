@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "LocalMCP 会话桥接",
-    "description": "将当前 DSH 会话的完整工具执行环境（文件、终端、Timeline、CUA、SSH 远程工作区与已装插件）暴露为本机 Streamable HTTP MCP 端点，配合 LocalMCP 网关安全交给 Gemini / ChatGPT / Claude 网页端使用。",
+    "description": "通过单一本机 Streamable HTTP MCP 端点共享一个或多个 DSH 会话的真实工具环境（本地目录、SSH 远程工作区、终端、Timeline、CUA 与已装插件），配合 LocalMCP 网关安全交给 Gemini / ChatGPT / Claude 网页端并行使用。",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -32,8 +32,8 @@
 - **默认安全、按需放权**：默认 `readonly` 只读模式 + 「工作区路径沙箱」+ 「敏感路径过滤」（自动屏蔽 `.env*`、私钥、`.git`、云凭据与状态目录）；随时可在本地后台一键切换 `readonly` / `write` / `full` 权限，且高风险开关不持久化。
 - **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 独立监听（默认 `127.0.0.1:8766`）；公网仅转发 MCP 端口，管理面板永不暴露公网，启停或重启 MCP 时后台不断线。
 - **7 视图本地 Web 管理后台**：覆盖总览、网络与公网发布、工作区与工具、安全与防护、OAuth 与凭证、日志与审计、系统与配置；所有配置自动持久化到 `~/.localmcp/config.json`。
-- **可插拔 MCP 内核与分层治理**：默认开箱即用内置 14 个本地工作区工具；也支持在管理后台无缝切换为**外部 Streamable HTTP / Stdio MCP 内核**（复用 LocalMCP 的公网穿透、OAuth 2.0、协议级只读护栏、单工具开关、可选网关审批、统一审计与紧急熔断），安全视图按当前内核自动分层呈现。
-- **附带 DeepSeek Harness（DSH）会话桥接插件（`dsh-plugin/`）**：可直接在 DSH 中安装，将任意运行中的 DSH 会话（文件、Shell、可见终端、Timeline、CUA 自动电脑操作、SSH 远程工作区及全部插件工具）暴露为本机 MCP，配合 LocalMCP 交给网页端 Gemini 使用，并支持在 DSH 会话间一键热切换绑定目标。
+- **可插拔 MCP 内核与多槽位并行路由**：默认开箱即用内置 14 个本地工作区工具；支持切换为**外部 Streamable HTTP / Stdio MCP 内核**，并支持通过**并行路由插槽（`/r/<slot>/mcp` + RFC 9728 路径级 OAuth）**在同一条隧道下热挂载多个本地目录或外部 MCP，复用统一公网穿透、OAuth 2.0、协议级只读护栏、单工具开关、审计与熔断。
+- **附带 DeepSeek Harness（DSH）会话桥接插件（`dsh-plugin/`）**：采用单 MCP 多会话共享池架构，通过一个本机端点即可同时共享多个 DSH 会话（本地/SSH 远程工作区、终端、Timeline、CUA 及插件工具），内置 `session_workspace_info` 与透明 `dsh_session` 路由参数，并支持一键自动导入本机 DSH 凭据。
 - **灵活的公网发布**：默认零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），一等支持 **Tailscale Funnel（免费永久固定 `.ts.net` HTTPS 域名）** 与自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
 - **专为网页端 AI 优化的工具集**：14 个高复用工作区工具——新增批量读取 `read_many_files`、多模态看图 `read_media`、只读安全审查 `git_inspect`、长命令日志续读 `read_command_output`，并增强单文件多块编辑、`apply_patch` 移动重命名与搜索上下文行；内置严格 UTF-8 校验、raw-byte SHA-256 乐观锁、原子写、**写前自动快照与一键回滚**，以及可选的**本地面板实时人工审批**。
 - **标准 MCP + OAuth 2.0**：内置完整 OAuth 2.0（动态客户端注册、PKCE、中英双语同意页、**本地管理后台一键批准免复制令牌**、按客户端独立最高权限上限与单独/全量吊销），兼容 MCP `2024-11-05` 及 `2026-07-28` 最小特性集。
@@ -198,17 +198,17 @@ node src/cli.mjs mcp start
 
 1. **接入附带的 DSH 会话桥接插件（推荐）**：
    - 在 DeepSeek Harness 中打开 **插件 → 添加插件**，直接选择仓库内的 `dsh-plugin` 目录安装；
-   - 在 DSH 任意会话输入框上方展开 **「LocalMCP 桥接」** 状态条（或输入 `/localmcp status` / `/localmcp token`），复制地址与 Bearer Token；
-   - 在 LocalMCP 管理后台 **「内核与工具」** 选择 **「外部 HTTP MCP 内核」** → 点击快捷预设填入 `http://127.0.0.1:19876/mcp` → 粘贴 Token → 测试连接并重启 MCP；
+   - 在 DSH 任意会话输入框上方点击 **「接入本会话」**（支持将多个会话同时加入共享池，展开状态条可快速接入其他对话或切换默认会话）；
+   - 在 LocalMCP 管理后台 **「内核与工具」** 选择 **「外部 HTTP MCP 内核」** → 点击 **「自动读取本机 DSH 桥接凭据」** 一键填入地址与 Token → 测试连接并重启 MCP；
    - 在 LocalMCP **「安全与防护」** 保持 **「委派上游内核审批」**，避免与 DSH 原生审批弹窗重复；
-   - 后续在 DSH 切换项目会话时，点一下新会话里的 **「绑定本会话」**（或 `/localmcp bind`）即可热切换网页端 Gemini 接管的环境，无需重配网页端连接器。
-2. **接入任意第三方 Stdio / HTTP MCP**（例如 `dsh --profile cua-mcp`、Playwright MCP、数据库 MCP）：
-   - 在 **「内核与工具」** 切换为外部 HTTP 或 Stdio 内核并填写连接参数，即可享有公网穿透、OAuth 2.0 认证、协议级只读护栏（`readOnlyHint`）、单工具开关、可选网关审批与一键熔断。
+   - 外部网页 AI 仅需连接**一个** MCP：通过 `session_workspace_info` 查看全部已共享会话与真实工作区路径，多会话并行时在工具参数中附带 `dsh_session="<别名>"` 即可精准定向，无需反复切换连接器。
+2. **多槽位并行路由（`/r/<slot>/mcp`）与第三方 Stdio / HTTP MCP**：
+   - 在 **「内核与工具 → 并行路由插槽」** 中，可保留默认 `/mcp` 主内核的同时，按需热挂载额外本地目录、`dsh --profile cua-mcp`、Playwright 或数据库 MCP，共用同一条公网隧道与 RFC 9728 路径级 OAuth 发现，修改即刻热生效。
 
 ## 测试与验证
 
 ```bash
-# 运行 83 项离线自动化测试（Windows：82 通过 + 1 项 POSIX 专属跳过）
+# 运行 85 项离线自动化测试（Windows：84 通过 + 1 项 POSIX 专属跳过）
 npm test
 
 # 真实公网隧道端到端冒烟测试（需联网，不随 npm test 运行）

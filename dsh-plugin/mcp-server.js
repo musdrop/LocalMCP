@@ -4,7 +4,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-export const BRIDGE_VERSION = '0.1.0';
+export const BRIDGE_VERSION = '0.2.0';
 const PROTOCOL_VERSION = '2025-06-18';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -95,6 +95,7 @@ export function createSessionMcpHttpServer(options = {}) {
     : () => 1;
 
   const sessions = new Map();
+  const statelessSession = { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '' };
   let server = null;
   let activePort = 0;
 
@@ -127,7 +128,7 @@ export function createSessionMcpHttpServer(options = {}) {
 
     if (method === 'initialize') {
       const sid = reqSessionId || crypto.randomUUID();
-      sessions.set(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch() });
+      sessions.set(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '' });
       const reqVersion = typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
         ? params.protocolVersion.trim()
         : PROTOCOL_VERSION;
@@ -178,7 +179,18 @@ export function createSessionMcpHttpServer(options = {}) {
       res.once('close', onClose);
 
       try {
-        const result = await executeTool(toolName, toolArgs, { signal: ac.signal, sessionId: reqSessionId });
+        let sessObj = statelessSession;
+        if (reqSessionId) {
+          if (!sessions.has(reqSessionId)) {
+            sessions.set(reqSessionId, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '' });
+          }
+          sessObj = sessions.get(reqSessionId);
+        }
+        const result = await executeTool(toolName, toolArgs, {
+          signal: ac.signal,
+          sessionId: reqSessionId,
+          sessionState: sessObj,
+        });
         if (res.writableEnded || res.destroyed) return;
 
         const curEpoch = getCatalogEpoch();

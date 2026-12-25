@@ -182,6 +182,7 @@ export async function startLocalMcpHost(options = {}) {
   let mcpServer = null;
   let mcpInfo = null;
   let mcpTools = null;
+  const slotRuntimes = new Map(); // slotId -> { sig, slotConfig, tools }
   let supervisor = null;
   let mcpStartedAt = null;
   let mcpLastError = null;
@@ -340,6 +341,7 @@ export async function startLocalMcpHost(options = {}) {
   function syncRuntimeFile() {
     if (!panelPort) return;
     try {
+      const tunnel = buildEffectiveTunnelStatus();
       writeRuntimeState(stateDir, {
         pid: process.pid,
         port: panelPort,
@@ -351,6 +353,10 @@ export async function startLocalMcpHost(options = {}) {
         mcpState,
         mcpPort: mcpInfo ? mcpInfo.port : null,
         mcpBaseUrl: mcpInfo ? mcpInfo.baseUrl : null,
+        publicBaseUrl: tunnel.publicBaseUrl || null,
+        publicMcpUrl: tunnel.publicMcpUrl || null,
+        kernelType: (mcpTools && mcpTools.kernelType) || (config.kernel && config.kernel.type) || 'builtin',
+        slotCount: slotRuntimes.size,
         configPath: configFile,
         startedAt: hostStartedAt,
         version: VERSION,
@@ -461,6 +467,248 @@ export async function startLocalMcpHost(options = {}) {
     return temp.listAllToolCatalog();
   }
 
+  function slotConnectionSig(slotCfg) {
+    const k = slotCfg.kernel || {};
+    return JSON.stringify({
+      type: k.type,
+      workspaceRoot: k.workspaceRoot,
+      http: k.http,
+      stdio: k.stdio,
+      serverName: k.gateway && k.gateway.serverName,
+    });
+  }
+
+  function listAllActiveCalls() {
+    const list = [];
+    if (mcpTools && typeof mcpTools.listActiveCalls === 'function') {
+      list.push(...mcpTools.listActiveCalls());
+    }
+    for (const [slotId, rt] of slotRuntimes.entries()) {
+      if (rt && rt.tools && typeof rt.tools.listActiveCalls === 'function') {
+        for (const c of rt.tools.listActiveCalls()) {
+          list.push({ ...c, slotId, slotLabel: rt.slotConfig.label });
+        }
+      }
+    }
+    return list;
+  }
+
+  function buildKernelForSlot(slotCfg) {
+    const k = slotCfg.kernel || {};
+    const slotId = slotCfg.id;
+    if (k.type === 'builtin') {
+      const wsRoot = resolveWorkspaceDirCheck(k.workspaceRoot || config.workspace.root);
+      return createWorkspaceTools({
+        workspaceDir: wsRoot,
+        mode: k.mode || 'readonly',
+        stateDir,
+        log: (...a) => pushLog(`slot:${slotId}`, 'info', ...a),
+        allowSensitive: !config.workspace.sensitiveFilter,
+        sandbox: config.workspace.sandbox,
+        disabledTools: (k.gateway && k.gateway.disabledTools) || [],
+        skipDirs: config.workspace.skipDirs,
+        extraSensitivePatterns: config.workspace.extraSensitivePatterns,
+        commandTimeoutMs: config.workspace.commandTimeoutMs,
+        auditEnabled: config.logging.auditEnabled,
+        maxAuditLines: config.logging.maxAuditLines,
+        snapshotsEnabled: config.workspace.snapshotsEnabled !== false,
+        maxSnapshots: config.workspace.maxSnapshots || 100,
+        requireApproval: config.workspace.requireApproval || 'off',
+        requestApproval: requestToolApproval,
+        onEvent: (evt) => {
+          if (!evt) return;
+          if (evt.type === 'call_start' || evt.type === 'call_end') {
+            broadcastEvent('activity', listAllActiveCalls());
+            if (evt.type === 'call_end' && evt.entry) {
+              broadcastEvent('audit', evt.entry);
+            }
+          } else if (evt.type === 'workspace_changed' || evt.type === 'mode_changed') {
+            broadcastEvent('status', buildFullStatus());
+          }
+        },
+      });
+    }
+    return createExternalMcpKernel({
+      kernel: k,
+      stateDir,
+      log: (...a) => pushLog(`slot:${slotId}`, 'info', ...a),
+      auditEnabled: config.logging.auditEnabled,
+      maxAuditLines: config.logging.maxAuditLines,
+      requestApproval: requestToolApproval,
+      onEvent: (evt) => {
+        if (!evt) return;
+        if (evt.type === 'call_start' || evt.type === 'call_end') {
+          broadcastEvent('activity', listAllActiveCalls());
+          if (evt.type === 'call_end' && evt.entry) {
+            broadcastEvent('audit', evt.entry);
+          }
+        } else if (evt.type === 'tools_changed' || evt.type === 'upstream_error') {
+          broadcastEvent('status', buildFullStatus());
+        }
+      },
+    });
+  }
+
+  async function closeAllSlotRuntimes() {
+    const entries = Array.from(slotRuntimes.entries());
+    slotRuntimes.clear();
+    for (const [, rt] of entries) {
+      if (!rt || !rt.tools) continue;
+      try { rt.tools.abortAllCalls(); } catch (_) { /* ignore */ }
+      if (typeof rt.tools.close === 'function') {
+        try { await rt.tools.close(); } catch (_) { /* ignore */ }
+      }
+    }
+  }
+
+  async function syncSlotRuntimes({ connectExternal = true } = {}) {
+    if (!mcpServer) return;
+    const configured = Array.isArray(config.slots) ? config.slots : [];
+    const activeMap = new Map();
+    for (const s of configured) {
+      if (s && s.enabled !== false) activeMap.set(s.id, s);
+    }
+
+    for (const [id, rt] of Array.from(slotRuntimes.entries())) {
+      if (!activeMap.has(id)) {
+        slotRuntimes.delete(id);
+        try { rt.tools.abortAllCalls(); } catch (_) { /* ignore */ }
+        if (typeof rt.tools.close === 'function') {
+          try { await rt.tools.close(); } catch (_) { /* ignore */ }
+        }
+      }
+    }
+
+    for (const [id, slotCfg] of activeMap.entries()) {
+      const sig = slotConnectionSig(slotCfg);
+      const existing = slotRuntimes.get(id);
+      if (existing && existing.sig === sig) {
+        existing.slotConfig = slotCfg;
+        const t = existing.tools;
+        if (t.kernelType === 'builtin') {
+          if (slotCfg.kernel.mode && t.mode !== slotCfg.kernel.mode) t.setMode(slotCfg.kernel.mode);
+          t.setDisabledTools((slotCfg.kernel.gateway && slotCfg.kernel.gateway.disabledTools) || []);
+          t.setAuditConfig({ enabled: config.logging.auditEnabled, maxLines: config.logging.maxAuditLines });
+        } else if (typeof t.setGatewayConfig === 'function') {
+          t.setGatewayConfig({
+            readOnlyOnly: Boolean(slotCfg.kernel.gateway && slotCfg.kernel.gateway.readOnlyOnly),
+            disabledTools: (slotCfg.kernel.gateway && slotCfg.kernel.gateway.disabledTools) || [],
+            approvalMode: (slotCfg.kernel.gateway && slotCfg.kernel.gateway.approvalMode) || 'upstream',
+            handler: requestToolApproval,
+          });
+          t.setAuditConfig({ enabled: config.logging.auditEnabled, maxLines: config.logging.maxAuditLines });
+        }
+        continue;
+      }
+
+      if (existing) {
+        slotRuntimes.delete(id);
+        try { existing.tools.abortAllCalls(); } catch (_) { /* ignore */ }
+        if (typeof existing.tools.close === 'function') {
+          try { await existing.tools.close(); } catch (_) { /* ignore */ }
+        }
+      }
+
+      try {
+        const kTools = buildKernelForSlot(slotCfg);
+        slotRuntimes.set(id, { sig, slotConfig: slotCfg, tools: kTools });
+        if (connectExternal && typeof kTools.connect === 'function') {
+          try {
+            await kTools.connect();
+            const sum = kTools.getUpstreamSummary();
+            pushLog(`slot:${id}`, 'info', `槽位 "${slotCfg.label}" (/r/${id}/mcp) 已连接上游（${sum.toolCount} 个工具）`);
+          } catch (err) {
+            pushLog(`slot:${id}`, 'warn', `槽位 "${slotCfg.label}" 暂未连上上游（稍后按需重连）：${err.message}`);
+          }
+        }
+      } catch (err) {
+        pushLog(`slot:${id}`, 'error', `槽位 "${slotCfg.label}" 初始化失败: ${err.message}`);
+      }
+    }
+  }
+
+  async function detectLocalDshBridge() {
+    const dshHome = process.env.DSH_HOME ? path.resolve(process.env.DSH_HOME) : path.join(os.homedir(), '.dsh');
+    const bridgeFile = path.join(dshHome, 'localmcp-session-bridge.json');
+    let token = '';
+    let port = 19876;
+    let fileFound = false;
+    try {
+      if (fs.existsSync(bridgeFile)) {
+        const parsed = JSON.parse(fs.readFileSync(bridgeFile, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.token === 'string' && parsed.token.trim()) {
+            token = parsed.token.trim();
+            fileFound = true;
+          }
+          if (Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535) {
+            port = parsed.port;
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let healthy = false;
+    let health = null;
+    try {
+      const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(1500) });
+      if (res.ok) {
+        health = await res.json().catch(() => null);
+        healthy = Boolean(health && health.ok);
+      }
+    } catch (_) { /* offline */ }
+
+    return {
+      found: fileFound || healthy,
+      healthy,
+      port,
+      baseUrl,
+      mcpUrl: `${baseUrl}/mcp`,
+      token,
+      health,
+    };
+  }
+
+  function buildSlotsStatus(tunnel, mcp) {
+    const list = Array.isArray(config.slots) ? config.slots : [];
+    const pubBase = tunnel && tunnel.publicBaseUrl ? tunnel.publicBaseUrl.replace(/\/+$/, '') : '';
+    const localBase = mcp && mcp.baseUrl ? mcp.baseUrl.replace(/\/+$/, '') : '';
+    return list.map((slot) => {
+      const rt = slotRuntimes.get(slot.id);
+      const k = slot.kernel || {};
+      const toolsObj = rt ? rt.tools : null;
+      const catalog = toolsObj && typeof toolsObj.listAllToolCatalog === 'function' ? toolsObj.listAllToolCatalog() : [];
+      const activeNames = catalog.filter((t) => t.active).map((t) => t.name);
+      const upstream = toolsObj && typeof toolsObj.getUpstreamSummary === 'function' ? toolsObj.getUpstreamSummary() : null;
+      const endpoint = k.type === 'builtin'
+        ? (k.workspaceRoot || config.workspace.root)
+        : (k.type === 'http'
+            ? ((k.http && k.http.url) || '')
+            : [k.stdio && k.stdio.command, ...((k.stdio && k.stdio.args) || [])].filter(Boolean).join(' '));
+      return {
+        id: slot.id,
+        label: slot.label,
+        enabled: slot.enabled !== false,
+        kernelType: k.type || 'http',
+        mode: k.type === 'builtin' ? (toolsObj ? toolsObj.mode : (k.mode || 'readonly')) : (k.gateway && k.gateway.readOnlyOnly ? 'readonly' : 'external'),
+        workspaceRoot: k.type === 'builtin' ? (k.workspaceRoot || config.workspace.root) : '',
+        endpoint,
+        connected: !slot.enabled ? false : (mcpState === 'running' ? (k.type === 'builtin' ? Boolean(toolsObj) : Boolean(upstream && upstream.connected)) : false),
+        serverInfo: upstream ? upstream.serverInfo : (k.type === 'builtin' ? SERVER_INFO : null),
+        toolCount: upstream ? upstream.toolCount : catalog.length,
+        activeToolCount: upstream ? upstream.activeToolCount : activeNames.length,
+        readOnlyOnly: Boolean(k.gateway && k.gateway.readOnlyOnly),
+        approvalMode: (k.gateway && k.gateway.approvalMode) || 'upstream',
+        lastError: upstream ? upstream.lastError : null,
+        routePath: `/r/${slot.id}/mcp`,
+        localMcpUrl: localBase ? `${localBase}/r/${slot.id}/mcp` : null,
+        publicMcpUrl: pubBase ? `${pubBase}/r/${slot.id}/mcp` : null,
+        tools: activeNames,
+      };
+    });
+  }
+
   function applyHotConfigToRunningMcp() {
     if (mcpTools) {
       if (!mcpTools.kernelType || mcpTools.kernelType === 'builtin') {
@@ -512,6 +760,14 @@ export async function startLocalMcpHost(options = {}) {
     };
     offlineOAuth.updateOptions(oauthPatch);
     if (mcpServer) mcpServer.updateOAuthConfig(oauthPatch);
+    if (mcpServer) {
+      syncSlotRuntimes({ connectExternal: true })
+        .then(() => {
+          syncRuntimeFile();
+          broadcastEvent('status', buildFullStatus());
+        })
+        .catch((err) => pushLog('slots', 'warn', `槽位热同步失败: ${err.message}`));
+    }
   }
 
   async function _startMcpInternal() {
@@ -623,6 +879,11 @@ export async function startLocalMcpHost(options = {}) {
         broadcastEvent('oauth_pending', pending);
       },
       tools,
+      resolveSlotTools: (slotId) => {
+        const rt = slotRuntimes.get(slotId);
+        return rt ? rt.tools : null;
+      },
+      getSlotCount: () => slotRuntimes.size,
       // Data plane intentionally NEVER mounts the admin panel!
       admin: null,
     });
@@ -648,6 +909,7 @@ export async function startLocalMcpHost(options = {}) {
     mcpStartedAt = Date.now();
     appliedMcpConfig = startConfigSnapshot;
     mcpState = 'running';
+    await syncSlotRuntimes({ connectExternal: true });
     pushLog('mcp', 'info', kernelType === 'builtin'
       ? `MCP 服务已启动：${info.baseUrl}/mcp (内核=内置工作区, 模式=${tools.mode}, 工作区=${tools.root})`
       : `MCP 服务已启动：${info.baseUrl}/mcp (内核=外部 ${kernelType.toUpperCase()}, 上游=${tools.getUpstreamSummary().endpoint})`);
@@ -667,6 +929,7 @@ export async function startLocalMcpHost(options = {}) {
         tailscaleBin: (pub.tailscale && pub.tailscale.binPath) || undefined,
         onUrlChanged: (change) => {
           lastTunnelUrlChange = change;
+          syncRuntimeFile();
           broadcastEvent('tunnel_url_changed', change);
           broadcastEvent('status', buildFullStatus());
         },
@@ -716,6 +979,7 @@ export async function startLocalMcpHost(options = {}) {
     if (prevTools && typeof prevTools.close === 'function') {
       try { await prevTools.close(); } catch (_) { /* ignore */ }
     }
+    await closeAllSlotRuntimes();
     mcpState = 'stopped';
     pushLog('mcp', 'info', 'MCP 服务已停止');
     syncRuntimeFile();
@@ -1130,7 +1394,8 @@ export async function startLocalMcpHost(options = {}) {
       oauthSummary: oauthInfo.summary,
       pendingOAuth: getActiveOAuth().listPendingAuthorizations(),
       pendingApprovals: listPendingApprovals(),
-      activeCalls: mcpTools ? mcpTools.listActiveCalls() : [],
+      activeCalls: listAllActiveCalls(),
+      slots: buildSlotsStatus(tunnel, mcp),
       elevationExpiresAt,
       workspaceWarning: checkSensitiveWorkspaceRoot(activeRoot, stateDir).reason,
       tailscale: getTailscaleSnapshot(false),
@@ -1175,20 +1440,43 @@ export async function startLocalMcpHost(options = {}) {
         return buildFullStatus();
       },
       killSwitch: () => {
-        const aborted = mcpTools ? mcpTools.abortAllCalls() : 0;
+        let aborted = mcpTools ? mcpTools.abortAllCalls() : 0;
+        for (const rt of slotRuntimes.values()) {
+          if (rt && rt.tools) aborted += rt.tools.abortAllCalls();
+        }
         const denied = denyAllPendingApprovals('Kill Switch activated by owner');
         if (mcpServer) mcpServer.setPaused(true);
         clearElevationTimer();
         const isExt = (mcpTools && mcpTools.kernelType && mcpTools.kernelType !== 'builtin') || (config.kernel && config.kernel.type !== 'builtin');
+        const safeSlots = (config.slots || []).map((s) => ({
+          ...s,
+          kernel: {
+            ...s.kernel,
+            ...(s.kernel.type === 'builtin' ? { mode: 'readonly' } : {}),
+            gateway: { ...(s.kernel.gateway || {}), readOnlyOnly: true },
+          },
+        }));
         if (isExt) {
-          updateConfig({ kernel: { gateway: { readOnlyOnly: true } } }, { persist: true });
+          updateConfig({ kernel: { gateway: { readOnlyOnly: true } }, slots: safeSlots }, { persist: true });
         } else {
-          updateConfig({ workspace: { mode: 'readonly', sandbox: true, sensitiveFilter: true } }, { persist: true });
+          updateConfig({ workspace: { mode: 'readonly', sandbox: true, sensitiveFilter: true }, slots: safeSlots }, { persist: true });
         }
         pushLog('security', 'warn', `已触发紧急熔断：暂停 MCP、中止 ${aborted} 个在途任务、拒绝 ${denied} 个待审批请求并降级至只读安全模式`);
         const st = buildFullStatus();
         broadcastEvent('status', st);
         return { aborted, denied, status: st };
+      },
+      detectDshBridge: () => detectLocalDshBridge(),
+      refreshSlotTools: async (slotId) => {
+        const id = String(slotId || '').trim().toLowerCase();
+        const rt = slotRuntimes.get(id);
+        if (!rt || !rt.tools || typeof rt.tools.refreshTools !== 'function') {
+          throw Object.assign(new Error(`槽位 "${id}" 未运行外部 MCP 内核，无需刷新`), { code: 'SLOT_NOT_EXTERNAL' });
+        }
+        await rt.tools.refreshTools({ forceInit: false });
+        const st = buildFullStatus();
+        broadcastEvent('status', st);
+        return { slots: st.slots };
       },
       testKernel: async (candidateKernel) => {
         const merged = candidateKernel && typeof candidateKernel === 'object'
@@ -1206,10 +1494,15 @@ export async function startLocalMcpHost(options = {}) {
         return { kernel: st.kernel, toolCatalog: st.toolCatalog, tools: st.tools };
       },
       abortCall: (auditId) => {
-        const ok = mcpTools ? mcpTools.abortCall(auditId) : false;
+        let ok = mcpTools ? mcpTools.abortCall(auditId) : false;
+        if (!ok) {
+          for (const rt of slotRuntimes.values()) {
+            if (rt && rt.tools && rt.tools.abortCall(auditId)) { ok = true; break; }
+          }
+        }
         if (ok) {
           pushLog('security', 'warn', `已手动中止在途工具调用 ${auditId}`);
-          broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
+          broadcastEvent('activity', listAllActiveCalls());
         }
         return { aborted: ok, auditId };
       },

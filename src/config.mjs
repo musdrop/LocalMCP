@@ -17,6 +17,9 @@ export const FRP_PROXY_TYPES = ['http', 'https', 'tcp'];
 export const APPROVAL_MODES = ['off', 'shell', 'mutations'];
 export const KERNEL_TYPES = ['builtin', 'http', 'stdio'];
 export const EXTERNAL_APPROVAL_MODES = ['upstream', 'non_readonly', 'all'];
+export const MAX_SLOTS = 12;
+const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const RESERVED_SLOT_IDS = new Set(['default', 'mcp', 'health', 'oauth', 'api', 'ui', 'panel', 'r', 's']);
 export const ALL_TOOL_NAMES = [
   'list_dir',
   'search_files',
@@ -97,6 +100,7 @@ export function createDefaultConfig({ workspaceDir = process.cwd() } = {}) {
         serverName: '',
       },
     },
+    slots: [],
     workspace: {
       root: resolvedWs,
       presets: [],
@@ -362,6 +366,88 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
   const rawStdioCwd = expandHomeDir(kernelStdioIn.cwd);
   const kernelStdioCwd = rawStdioCwd ? path.resolve(rawStdioCwd) : '';
 
+  // Normalize additional named parallel slots (/r/<slotId>/mcp)
+  const normalizedSlots = [];
+  const seenSlotIds = new Set();
+  if (Array.isArray(src.slots)) {
+    for (const rawSlot of src.slots) {
+      if (!rawSlot || typeof rawSlot !== 'object' || Array.isArray(rawSlot)) continue;
+      const rawId = typeof rawSlot.id === 'string' ? rawSlot.id.trim().toLowerCase() : '';
+      if (!rawId || !SLOT_ID_RE.test(rawId) || RESERVED_SLOT_IDS.has(rawId)) {
+        if (strict) throw makeConfigError('INVALID_CONFIG', `槽位 ID "${rawId}" 无效（仅支持字母、数字、下划线和短横线，且不能为保留字）`);
+        continue;
+      }
+      if (seenSlotIds.has(rawId)) {
+        if (strict) throw makeConfigError('INVALID_CONFIG', `槽位 ID "${rawId}" 重复`);
+        continue;
+      }
+      seenSlotIds.add(rawId);
+      const skIn = (rawSlot.kernel && typeof rawSlot.kernel === 'object') ? rawSlot.kernel : {};
+      const skHttpIn = (skIn.http && typeof skIn.http === 'object') ? skIn.http : {};
+      const skStdioIn = (skIn.stdio && typeof skIn.stdio === 'object') ? skIn.stdio : {};
+      const skGwIn = (skIn.gateway && typeof skIn.gateway === 'object') ? skIn.gateway : {};
+
+      const rawSkType = typeof skIn.type === 'string' ? skIn.type.trim().toLowerCase() : 'http';
+      if (!KERNEL_TYPES.includes(rawSkType) && strict) {
+        throw makeConfigError('INVALID_CONFIG', `slots[${rawId}].kernel.type 必须是 ${KERNEL_TYPES.join(' / ')} 之一`);
+      }
+      const skType = KERNEL_TYPES.includes(rawSkType) ? rawSkType : 'http';
+
+      const rawSkMode = typeof skIn.mode === 'string' ? skIn.mode.trim().toLowerCase() : 'readonly';
+      if (!MODES.includes(rawSkMode) && strict) {
+        throw makeConfigError('INVALID_CONFIG', `slots[${rawId}].kernel.mode 必须是 ${MODES.join(' / ')} 之一`);
+      }
+      const skMode = MODES.includes(rawSkMode) ? rawSkMode : 'readonly';
+
+      const rawSkApproval = typeof skGwIn.approvalMode === 'string' ? skGwIn.approvalMode.trim().toLowerCase() : 'upstream';
+      if (!EXTERNAL_APPROVAL_MODES.includes(rawSkApproval) && strict) {
+        throw makeConfigError('INVALID_CONFIG', `slots[${rawId}].kernel.gateway.approvalMode 必须是 ${EXTERNAL_APPROVAL_MODES.join(' / ')} 之一`);
+      }
+      const skApproval = EXTERNAL_APPROVAL_MODES.includes(rawSkApproval) ? rawSkApproval : 'upstream';
+
+      const rawSkWsRoot = expandHomeDir(skIn.workspaceRoot);
+      const skWsRoot = rawSkWsRoot ? path.resolve(rawSkWsRoot) : wsRoot;
+      const skHttpUrl = normalizeUpstreamHttpUrl(skHttpIn.url, { strict });
+      const rawSkStdioCwd = expandHomeDir(skStdioIn.cwd);
+      const skStdioCwd = rawSkStdioCwd ? path.resolve(rawSkStdioCwd) : '';
+      const label = typeof rawSlot.label === 'string' && rawSlot.label.trim()
+        ? rawSlot.label.trim().slice(0, 40)
+        : `槽位 ${rawId}`;
+
+      normalizedSlots.push({
+        id: rawId,
+        label,
+        enabled: rawSlot.enabled !== false,
+        kernel: {
+          type: skType,
+          workspaceRoot: skWsRoot,
+          mode: skMode,
+          http: {
+            url: skHttpUrl,
+            bearerToken: typeof skHttpIn.bearerToken === 'string' ? skHttpIn.bearerToken.trim() : '',
+            headers: asStringMap(skHttpIn.headers, {}, { maxEntries: 32, headerMode: true, fieldName: `slots[${rawId}].kernel.http.headers`, strict }),
+            timeoutMs: asIntInRange(skHttpIn.timeoutMs, 120000, 3000, 600000, `slots[${rawId}].kernel.http.timeoutMs`, strict),
+          },
+          stdio: {
+            command: typeof skStdioIn.command === 'string' ? skStdioIn.command.trim() : '',
+            args: asRawStringArray(skStdioIn.args, [], { maxItems: 64 }),
+            cwd: skStdioCwd,
+            env: asStringMap(skStdioIn.env, {}, { maxEntries: 64, fieldName: `slots[${rawId}].kernel.stdio.env`, strict }),
+            timeoutMs: asIntInRange(skStdioIn.timeoutMs, 120000, 3000, 600000, `slots[${rawId}].kernel.stdio.timeoutMs`, strict),
+          },
+          gateway: {
+            readOnlyOnly: Boolean(skGwIn.readOnlyOnly),
+            disabledTools: asStringList(skGwIn.disabledTools, [], { maxItems: 500 }),
+            approvalMode: skApproval,
+            approvalTimeoutSec: asIntInRange(skGwIn.approvalTimeoutSec, 60, 15, 300, `slots[${rawId}].kernel.gateway.approvalTimeoutSec`, strict),
+            serverName: typeof skGwIn.serverName === 'string' ? skGwIn.serverName.trim().slice(0, 80) : '',
+          },
+        },
+      });
+      if (normalizedSlots.length >= MAX_SLOTS) break;
+    }
+  }
+
   return {
     schemaVersion: CONFIG_SCHEMA_VERSION,
     panel: {
@@ -400,6 +486,7 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
         serverName: typeof kernelGwIn.serverName === 'string' ? kernelGwIn.serverName.trim().slice(0, 80) : def.kernel.gateway.serverName,
       },
     },
+    slots: normalizedSlots,
     workspace: {
       root: wsRoot,
       presets: Array.from(new Set(presets)),
@@ -532,6 +619,22 @@ export function sanitizeConfigForExport(config) {
       clone.kernel.stdio.env = {};
     }
   }
+  if (Array.isArray(clone.slots)) {
+    for (const slot of clone.slots) {
+      if (!slot || !slot.kernel) continue;
+      if (slot.kernel.http) {
+        slot.kernel.http.bearerToken = '';
+        if (slot.kernel.http.headers && typeof slot.kernel.http.headers === 'object') {
+          for (const k of Object.keys(slot.kernel.http.headers)) {
+            if (/auth|token|key|secret|cookie|pass/i.test(k)) slot.kernel.http.headers[k] = '';
+          }
+        }
+      }
+      if (slot.kernel.stdio && slot.kernel.stdio.env) {
+        slot.kernel.stdio.env = {};
+      }
+    }
+  }
   return clone;
 }
 
@@ -566,6 +669,7 @@ export function classifyConfigChanges(prev, next) {
     mcpRestart.push('kernel.gateway.serverName');
   }
   if (!eq(prev.kernel && prev.kernel.gateway, next.kernel && next.kernel.gateway)) hot.push('kernel.gateway');
+  if (!eq(prev.slots, next.slots)) hot.push('slots');
 
   if (!eq(prev.publishing.provider, next.publishing.provider)) mcpRestart.push('publishing.provider');
   if (!eq(prev.publishing.publicBaseUrl, next.publishing.publicBaseUrl)) mcpRestart.push('publishing.publicBaseUrl');

@@ -1,7 +1,7 @@
 {
   "name": "localmcp-dsh-session-bridge",
-  "version": "0.1.0",
-  "description": "Expose a DeepSeek Harness session's real tool environment over a loopback Streamable HTTP MCP endpoint for LocalMCP Gateway and Web AI (Gemini / ChatGPT / Claude).",
+  "version": "0.2.0",
+  "description": "Expose one or more DeepSeek Harness sessions' real tool environments through a single loopback Streamable HTTP MCP endpoint with multi-session routing for LocalMCP Gateway and Web AI.",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
