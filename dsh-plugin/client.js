@@ -11,7 +11,16 @@ window.__ModuleLoader__.load({
     const PACKAGE_NAME = 'localmcp-dsh-session-bridge';
     const REMOTE_SERVICE_NAME = 'localmcpBridge';
 
-    const passthroughCodec = { mode: 'src-json' };
+    function strictCodec(typeSymbol, parse) {
+      const schema = { parse };
+      return { mode: 'strict', typeSymbol, create: () => schema };
+    }
+    function parseJsonObject(value) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new TypeError('Expected JSON object');
+      }
+      return value;
+    }
     function makeUnary(method, hasRequest) {
       return {
         id: `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/${method}`,
@@ -20,9 +29,9 @@ window.__ModuleLoader__.load({
         method,
         invocation: { kind: 'direct' },
         parameters: hasRequest
-          ? [{ name: 'request', wire: 'request', source: 'json', codec: passthroughCodec }]
+          ? [{ name: 'request', wire: 'request', source: 'json', codec: strictCodec(`${PACKAGE_NAME}#${method}Request`, parseJsonObject) }]
           : [],
-        result: passthroughCodec,
+        result: strictCodec(`${PACKAGE_NAME}#${method}Result`, parseJsonObject),
       };
     }
 
@@ -169,25 +178,38 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
-        let mountDisposer = () => {};
-        ctx.effect(() => {
-          let active = true;
-          if (ctx.remote && typeof ctx.remote.$mount === 'function') {
-            Promise.resolve(ctx.remote.$mount({ package: PACKAGE_NAME, descriptors: DESCRIPTORS }))
-              .then((disp) => {
-                if (!active) {
-                  if (typeof disp === 'function') disp();
-                  return;
-                }
-                if (typeof disp === 'function') mountDisposer = disp;
-              })
-              .catch(() => {});
+        const mountListeners = new Set();
+        const notifyMounted = () => {
+          for (const fn of mountListeners) {
+            try { fn(); } catch (_) {}
           }
-          return () => {
-            active = false;
-            try { mountDisposer(); } catch (_) {}
-          };
-        }, 'localmcp-bridge: client-mount');
+        };
+
+        ctx.inject(['remote'], (scope) => {
+          scope.effect(() => {
+            let active = true;
+            let mountDisposer = null;
+            const remoteSvc = scope.get?.('remote') ?? scope.remote;
+            if (remoteSvc && typeof remoteSvc.$mount === 'function') {
+              Promise.resolve(remoteSvc.$mount({ package: PACKAGE_NAME, descriptors: DESCRIPTORS }))
+                .then((disp) => {
+                  if (!active) {
+                    if (typeof disp === 'function') disp();
+                    return;
+                  }
+                  if (typeof disp === 'function') mountDisposer = disp;
+                  notifyMounted();
+                })
+                .catch(() => {});
+            }
+            return () => {
+              active = false;
+              if (typeof mountDisposer === 'function') {
+                try { mountDisposer(); } catch (_) {}
+              }
+            };
+          }, 'localmcp-bridge: client-mount');
+        });
 
         function BridgeDockWidget(props) {
           const currentSessionId = props && props.sessionId ? String(props.sessionId) : '';
@@ -212,8 +234,12 @@ window.__ModuleLoader__.load({
 
           useEffect(() => {
             refresh();
+            mountListeners.add(refresh);
             const timer = setInterval(refresh, expanded ? 2500 : 8000);
-            return () => clearInterval(timer);
+            return () => {
+              mountListeners.delete(refresh);
+              clearInterval(timer);
+            };
           }, [refresh, expanded, currentSessionId]);
 
           const runAction = useCallback(async (fn, okMsg) => {

@@ -7,21 +7,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import z from '@deepseek-ai/schemastery';
-import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
-
 import { BRIDGE_VERSION, createSessionMcpHttpServer } from './mcp-server.js';
 import { BRIDGE_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from './rpc-contract.js';
 
 export const name = PACKAGE_NAME;
 export const inject = ['agents', 'tools'];
-
-export const Config = z.object({
-  port: z.number().int().min(0).max(65535).default(19876).description('Loopback HTTP port for the DSH Session MCP server (127.0.0.1 only).'),
-  autoBindLatest: z.boolean().default(true).description('Automatically follow the latest live DSH session when not pinned to a specific session.'),
-  requireAuth: z.boolean().default(true).description('Require Authorization: Bearer <token> on /mcp requests.'),
-  excludedTools: z.array(z.string()).default(['plugin_manager']).description('DSH tool names excluded from external MCP exposure.'),
-});
 
 const READONLY_DSH_TOOLS = new Set([
   'read',
@@ -515,21 +505,23 @@ export function apply(ctx, config = {}) {
     }), 'localmcp-bridge: command');
   });
 
-  // Typert Remote Service for DSH Client UI
-  class LocalMcpBridgeRemoteService extends TypertRemoteService {
-    constructor(hostCtx) {
-      super(hostCtx, REMOTE_SERVICE_NAME);
-    }
+  // Zero-dependency Typert Remote Service for DSH Client UI
+  class LocalMcpBridgeRemoteService {
     getState() { return buildBridgeState(); }
     getToken() { return { token, url: mcpServer.url || `http://127.0.0.1:${port}/mcp` }; }
-    bindSession(req) { return bindToSession(req && req.sessionId); }
+    bindSession(request) { return bindToSession(request && request.sessionId); }
     setAutoMode() { return setAutoMode(); }
     unbind() { return unbindSession(); }
     rotateToken() { return rotateToken(); }
     clearRecentCalls() { recentCalls.length = 0; return buildBridgeState(); }
   }
-
-  ctx.plugin(LocalMcpBridgeRemoteService);
+  const remoteService = new LocalMcpBridgeRemoteService();
+  remoteService.typertRemote = Object.freeze({
+    service: remoteService,
+    serviceKey: REMOTE_SERVICE_NAME,
+    namespace: REMOTE_SERVICE_NAME,
+  });
+  ctx.provide(REMOTE_SERVICE_NAME, remoteService);
 
   ctx.inject(['typert'], (scope) => {
     scope.effect(() => {

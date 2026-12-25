@@ -3,7 +3,17 @@
 export const PACKAGE_NAME = 'localmcp-dsh-session-bridge';
 export const REMOTE_SERVICE_NAME = 'localmcpBridge';
 
-const passthroughCodec = { mode: 'src-json' };
+function strictCodec(typeSymbol, parse) {
+  const schema = { parse };
+  return { mode: 'strict', typeSymbol, create: () => schema };
+}
+
+function parseJsonObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('Expected JSON object');
+  }
+  return value;
+}
 
 function makeUnary(method, hasRequest = false) {
   return {
@@ -17,10 +27,10 @@ function makeUnary(method, hasRequest = false) {
           name: 'request',
           wire: 'request',
           source: 'json',
-          codec: passthroughCodec,
+          codec: strictCodec(`${PACKAGE_NAME}#${method}Request`, parseJsonObject),
         }]
       : [],
-    result: passthroughCodec,
+    result: strictCodec(`${PACKAGE_NAME}#${method}Result`, parseJsonObject),
   };
 }
 
