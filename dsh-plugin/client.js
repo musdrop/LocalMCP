@@ -5,12 +5,205 @@ window.__ModuleLoader__.load({
   id: 'localmcp-dsh-session-bridge',
   factory(require) {
     const React = require('react');
-    const { useState, useEffect, useCallback, useRef } = React;
+    const { useState, useEffect, useCallback, useRef, cloneElement } = React;
     const h = React.createElement;
+
+    let OfficialTooltip = null;
+    let ReactDOM = null;
+    try {
+      const primitives = require('@deepseek-ai/dsh-client-ui-primitives/client');
+      if (primitives && typeof primitives.Tooltip === 'function') {
+        OfficialTooltip = primitives.Tooltip;
+      }
+    } catch (_) {
+      OfficialTooltip = null;
+    }
+    try {
+      ReactDOM = require('react-dom');
+    } catch (_) {
+      ReactDOM = null;
+    }
+
+    function FallbackTooltip({ label, delayMs = 500, children }) {
+      const [pos, setPos] = useState(null);
+      const anchorRef = useRef(null);
+      const bubbleRef = useRef(null);
+      const timerRef = useRef(null);
+
+      const cancel = useCallback(() => {
+        if (timerRef.current !== null) {
+          clearTimeout(timerRef.current);
+          timerRef.current = null;
+        }
+      }, []);
+
+      const hide = useCallback(() => {
+        cancel();
+        setPos(null);
+      }, [cancel]);
+
+      useEffect(() => cancel, [cancel]);
+
+      useEffect(() => {
+        if (!pos || !bubbleRef.current) return;
+        const el = bubbleRef.current;
+        const rect = el.getBoundingClientRect();
+        const margin = 12;
+        const halfW = rect.width / 2;
+        const clampedLeft = Math.max(margin + halfW, Math.min(window.innerWidth - margin - halfW, pos.left));
+        el.style.left = `${clampedLeft}px`;
+        el.style.top = `${pos.top}px`;
+        el.style.visibility = 'visible';
+      }, [pos, label]);
+
+      const show = useCallback(() => {
+        if (!anchorRef.current) return;
+        const r = anchorRef.current.getBoundingClientRect();
+        setPos({ left: r.left + r.width / 2, top: r.bottom + 8 });
+      }, []);
+
+      const trigger = cloneElement(children, {
+        ref: (node) => {
+          anchorRef.current = node;
+          const origRef = children.props && children.props.ref;
+          if (typeof origRef === 'function') origRef(node);
+          else if (origRef && typeof origRef === 'object') origRef.current = node;
+        },
+        onPointerEnter: (e) => {
+          if (children.props && children.props.onPointerEnter) children.props.onPointerEnter(e);
+          if (e && e.pointerType === 'touch') return;
+          cancel();
+          if (delayMs <= 0) show();
+          else timerRef.current = setTimeout(() => { timerRef.current = null; show(); }, delayMs);
+        },
+        onPointerLeave: (e) => {
+          if (children.props && children.props.onPointerLeave) children.props.onPointerLeave(e);
+          hide();
+        },
+        onClick: (e) => {
+          if (children.props && children.props.onClick) children.props.onClick(e);
+          hide();
+        },
+        onBlur: (e) => {
+          if (children.props && children.props.onBlur) children.props.onBlur(e);
+          hide();
+        },
+      });
+
+      const bubble = pos && label
+        ? h('span', {
+            ref: bubbleRef,
+            className: 'lmcp-tooltip-bubble',
+            role: 'tooltip',
+            style: { left: `${pos.left}px`, top: `${pos.top}px`, visibility: 'hidden' },
+          }, label)
+        : null;
+
+      const portalNode = bubble && ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined' && document.body
+        ? ReactDOM.createPortal(bubble, document.body)
+        : bubble;
+
+      return h(React.Fragment, null, trigger, portalNode);
+    }
+
+    function DshTooltip({ label, delayMs = 500, side = 'bottom', portal = true, children }) {
+      if (OfficialTooltip) {
+        return h(OfficialTooltip, { label, side, delayMs, portal }, children);
+      }
+      return h(FallbackTooltip, { label, delayMs }, children);
+    }
 
     const PACKAGE_NAME = 'localmcp-dsh-session-bridge';
     const REMOTE_SERVICE_NAME = 'localmcpBridge';
     const STYLE_EL_ID = 'localmcp-bridge-dock-css';
+    const DOCK_VIS_STORAGE_KEY = 'localmcp-bridge:dock-open-by-session:v1';
+    const MAX_STORED_SESSIONS = 200;
+
+    const dockVisListeners = new Set();
+    function readDockVisMap() {
+      try {
+        if (typeof window === 'undefined' || !window.localStorage) return {};
+        const raw = window.localStorage.getItem(DOCK_VIS_STORAGE_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    }
+    function writeDockVisMap(map) {
+      try {
+        if (typeof window === 'undefined' || !window.localStorage) return;
+        const entries = Object.entries(map);
+        const trimmed = entries.length > MAX_STORED_SESSIONS
+          ? Object.fromEntries(entries.slice(entries.length - MAX_STORED_SESSIONS))
+          : map;
+        window.localStorage.setItem(DOCK_VIS_STORAGE_KEY, JSON.stringify(trimmed));
+      } catch (_) { /* ignore quota / private mode */ }
+    }
+    function getDockOpen(sessionId) {
+      if (!sessionId) return false;
+      const map = readDockVisMap();
+      return map[sessionId] === true;
+    }
+    function setDockOpen(sessionId, open) {
+      if (!sessionId) return;
+      const map = readDockVisMap();
+      delete map[sessionId];
+      if (open) {
+        map[sessionId] = true;
+      }
+      writeDockVisMap(map);
+      for (const fn of dockVisListeners) {
+        try { fn(sessionId, Boolean(open)); } catch (_) {}
+      }
+    }
+    function useDockOpen(sessionId) {
+      const [open, setOpen] = useState(() => getDockOpen(sessionId));
+      useEffect(() => {
+        setOpen(getDockOpen(sessionId));
+        const onChange = (changedId, nextVal) => {
+          if (!changedId || changedId === sessionId) {
+            setOpen(changedId === sessionId ? Boolean(nextVal) : getDockOpen(sessionId));
+          }
+        };
+        const onStorage = (e) => {
+          if (e && e.key === DOCK_VIS_STORAGE_KEY) {
+            setOpen(getDockOpen(sessionId));
+          }
+        };
+        dockVisListeners.add(onChange);
+        if (typeof window !== 'undefined') window.addEventListener('storage', onStorage);
+        return () => {
+          dockVisListeners.delete(onChange);
+          if (typeof window !== 'undefined') window.removeEventListener('storage', onStorage);
+        };
+      }, [sessionId]);
+      const setForSession = useCallback((next) => {
+        if (!sessionId) return;
+        const val = typeof next === 'function' ? next(getDockOpen(sessionId)) : Boolean(next);
+        setDockOpen(sessionId, val);
+      }, [sessionId]);
+      return [open, setForSession];
+    }
+
+    function renderBridgeIcon() {
+      return h('svg', {
+        viewBox: '0 0 16 16',
+        width: 16,
+        height: 16,
+        fill: 'none',
+        'aria-hidden': true,
+      },
+        h('path', {
+          d: 'M6.25 9.75L9.75 6.25M4.5 7.5L3.35 8.65a2.4 2.4 0 0 0 3.4 3.4L7.9 10.9M11.5 8.5l1.15-1.15a2.4 2.4 0 0 0-3.4-3.4L8.1 5.1',
+          stroke: 'currentColor',
+          strokeWidth: '1.45',
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        })
+      );
+    }
 
     function strictCodec(typeSymbol, parse) {
       const schema = { parse };
@@ -48,6 +241,8 @@ window.__ModuleLoader__.load({
       makeUnary('unbind', false),
       makeUnary('rotateToken', false),
       makeUnary('clearRecentCalls', false),
+      makeUnary('setSyncMode', true),
+      makeUnary('clearHandoff', true),
     ];
 
     function unwrapRemote(res) {
@@ -564,6 +759,108 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-secondary, #888);
   line-height: 1.5;
 }
+.lmcp-header-toggle-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, currentColor);
+  cursor: pointer;
+  flex: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+@media (hover: hover) {
+  .lmcp-header-toggle-btn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+    color: var(--dsw-alias-label-primary, currentColor);
+  }
+}
+.lmcp-header-toggle-btn:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.16));
+}
+.lmcp-header-toggle-btn.is-open {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+  color: var(--dsw-alias-label-primary, currentColor);
+}
+@media (hover: hover) {
+  .lmcp-header-toggle-btn.is-open:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.16));
+    color: var(--dsw-alias-label-primary, currentColor);
+  }
+}
+.lmcp-tooltip-bubble {
+  display: inline-flex;
+  align-items: center;
+  position: fixed;
+  z-index: 1100;
+  width: max-content;
+  box-sizing: border-box;
+  max-width: min(50vw, calc(100vw - 24px));
+  padding: 3px 7px;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: var(--dsw-alias-tooltip-bg, #1f2329);
+  color: var(--dsw-alias-tooltip-label, #fff);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre-line;
+  overflow-wrap: break-word;
+  pointer-events: none;
+  transform: translateX(-50%);
+  animation: lmcp-tooltip-in 150ms var(--ds-ease-in-out, ease-in-out);
+}
+@keyframes lmcp-tooltip-in {
+  from { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lmcp-tooltip-bubble { animation: none; }
+}
+.lmcp-header-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-success-primary, #16a34a);
+  box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-primary, #fff);
+  pointer-events: none;
+}
+.lmcp-header-dot.other {
+  background: var(--dsw-alias-link, #2563eb);
+}
+.lmcp-sync-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-secondary, rgba(128,128,128,0.08));
+}
+.lmcp-sync-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #666);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.lmcp-sync-seg-btn:hover {
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.lmcp-sync-seg-btn.active {
+  background: var(--dsw-alias-bg-primary, #fff);
+  color: var(--dsw-alias-label-primary, inherit);
+  box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+}
 `;
 
     return {
@@ -590,6 +887,65 @@ window.__ModuleLoader__.load({
             try { fn(); } catch (_) {}
           }
         };
+
+        let sharedBridgeState = null;
+        const stateListeners = new Set();
+        const publishBridgeState = (next) => {
+          sharedBridgeState = next;
+          for (const fn of stateListeners) {
+            try { fn(next); } catch (_) {}
+          }
+        };
+
+        function BridgeHeaderToggle(props) {
+          const currentSessionId = props && props.sessionId ? String(props.sessionId) : '';
+          const [dockOpen, setOpen] = useDockOpen(currentSessionId);
+          const [state, setState] = useState(() => sharedBridgeState);
+
+          useEffect(() => {
+            const onState = (next) => setState(next);
+            stateListeners.add(onState);
+            const poll = async () => {
+              const face = readFace(ctx);
+              if (!face) return;
+              try {
+                const data = unwrapRemote(await face.getState());
+                if (data) publishBridgeState(data);
+              } catch (_) { /* ignore */ }
+            };
+            poll();
+            mountListeners.add(poll);
+            const timer = setInterval(poll, 12000);
+            return () => {
+              stateListeners.delete(onState);
+              mountListeners.delete(poll);
+              clearInterval(timer);
+            };
+          }, [currentSessionId]);
+
+          const exposedSessions = (state && Array.isArray(state.exposedSessions)) ? state.exposedSessions : [];
+          const isExposedHere = Boolean(currentSessionId && exposedSessions.some((s) => s.sessionId === currentSessionId));
+          const hasAnyExposed = exposedSessions.length > 0;
+          const statusText = isExposedHere
+            ? '当前会话已接入'
+            : (hasAnyExposed ? `已有 ${exposedSessions.length} 个其他会话接入` : '未接入会话');
+          const label = `${dockOpen ? '隐藏' : '显示'} LocalMCP 面板 · ${statusText}`;
+
+          return h(DshTooltip, { label, side: 'bottom', delayMs: 500, portal: true },
+            h('button', {
+              className: `lmcp-header-toggle-btn${dockOpen ? ' is-open' : ''}`,
+              type: 'button',
+              'aria-label': label,
+              'aria-expanded': dockOpen,
+              onClick: () => setOpen((v) => !v),
+            },
+              renderBridgeIcon(),
+              isExposedHere
+                ? h('span', { className: 'lmcp-header-dot', 'aria-hidden': true })
+                : (hasAnyExposed ? h('span', { className: 'lmcp-header-dot other', 'aria-hidden': true }) : null)
+            )
+          );
+        }
 
         ctx.inject(['remote'], (scope) => {
           scope.effect(() => {
@@ -619,8 +975,9 @@ window.__ModuleLoader__.load({
 
         function BridgeDockWidget(props) {
           const currentSessionId = props && props.sessionId ? String(props.sessionId) : '';
+          const [dockOpen, setDockOpenForSession] = useDockOpen(currentSessionId);
           const [expanded, setExpanded] = useState(false);
-          const [state, setState] = useState(null);
+          const [state, setState] = useState(() => sharedBridgeState);
           const [busy, setBusy] = useState(false);
           const [notice, setNotice] = useState('');
           const [noticeIsErr, setNoticeIsErr] = useState(false);
@@ -677,11 +1034,18 @@ window.__ModuleLoader__.load({
             if (!face) return;
             try {
               const data = unwrapRemote(await face.getState());
-              if (data) setState(data);
+              if (data) publishBridgeState(data);
             } catch (_) { /* ignore transient disconnect */ }
           }, []);
 
           useEffect(() => {
+            const onState = (next) => setState(next);
+            stateListeners.add(onState);
+            return () => { stateListeners.delete(onState); };
+          }, []);
+
+          useEffect(() => {
+            if (!dockOpen) return () => {};
             refresh();
             mountListeners.add(refresh);
             const timer = setInterval(refresh, expanded ? 2500 : 8000);
@@ -689,7 +1053,7 @@ window.__ModuleLoader__.load({
               mountListeners.delete(refresh);
               clearInterval(timer);
             };
-          }, [refresh, expanded, currentSessionId]);
+          }, [refresh, expanded, currentSessionId, dockOpen]);
 
           const runAction = useCallback(async (fn, okMsg) => {
             const face = readFace(ctx);
@@ -700,7 +1064,7 @@ window.__ModuleLoader__.load({
             setBusy(true);
             try {
               const res = unwrapRemote(await fn(face));
-              if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) setState(res);
+              if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) publishBridgeState(res);
               else await refresh();
               if (okMsg) showNotice(okMsg);
             } catch (err) {
@@ -709,6 +1073,8 @@ window.__ModuleLoader__.load({
               setBusy(false);
             }
           }, [refresh, showNotice]);
+
+          if (!dockOpen) return null;
 
           const exposedSessions = (state && Array.isArray(state.exposedSessions)) ? state.exposedSessions : [];
           const exposedCount = exposedSessions.length;
@@ -829,14 +1195,23 @@ window.__ModuleLoader__.load({
                         onClick: () => runAction((f) => f.removeSession({ sessionId: currentSessionId }), '已移出共享'),
                       }, '移出共享')
                     : null,
-                  h('button', {
-                    className: 'lmcp-chevron-btn',
-                    type: 'button',
-                    title: expanded ? '收起详情' : '展开详情',
-                    'aria-label': expanded ? '收起详情' : '展开详情',
-                    'aria-expanded': expanded ? 'true' : 'false',
-                    onClick: () => setExpanded((v) => !v),
-                  }, renderChevronIcon(expanded))
+                  h(DshTooltip, { label: expanded ? '收起详情' : '展开详情', side: 'bottom', delayMs: 500, portal: true },
+                    h('button', {
+                      className: 'lmcp-chevron-btn',
+                      type: 'button',
+                      'aria-label': expanded ? '收起详情' : '展开详情',
+                      'aria-expanded': expanded ? 'true' : 'false',
+                      onClick: () => setExpanded((v) => !v),
+                    }, renderChevronIcon(expanded))
+                  ),
+                  h(DshTooltip, { label: '隐藏 LocalMCP 面板', side: 'bottom', delayMs: 500, portal: true },
+                    h('button', {
+                      className: 'lmcp-chevron-btn',
+                      type: 'button',
+                      'aria-label': '隐藏 LocalMCP 面板',
+                      onClick: () => setDockOpenForSession(false),
+                    }, '×')
+                  )
                 )
               ),
               expanded && state
@@ -987,6 +1362,32 @@ window.__ModuleLoader__.load({
 
                   // Section 2: Connection Info
                   h('div', { className: 'lmcp-section' },
+                    h('div', { className: 'lmcp-row', style: { marginBottom: '8px' } },
+                      h('span', { className: 'lmcp-section-title' }, '远端进展回写（Handoff）'),
+                      h('div', { className: 'lmcp-dock-right' },
+                        h('div', { className: 'lmcp-sync-seg', role: 'group', 'aria-label': '远端回写注入模式' },
+                          [
+                            { id: 'auto', label: '自动注入' },
+                            { id: 'manual', label: '仅记录' },
+                            { id: 'off', label: '关闭' },
+                          ].map((m) => h('button', {
+                            key: m.id,
+                            type: 'button',
+                            className: `lmcp-sync-seg-btn${((state && state.handoff && state.handoff.syncMode) || 'auto') === m.id ? ' active' : ''}`,
+                            disabled: busy,
+                            onClick: () => runAction((f) => f.setSyncMode({ mode: m.id }), `回写模式已切换为「${m.label}」`),
+                          }, m.label))
+                        ),
+                        currentSessionId && state && state.handoff && state.handoff.sessions && state.handoff.sessions[currentSessionId] && (state.handoff.sessions[currentSessionId].pendingSyncCount > 0 || state.handoff.sessions[currentSessionId].pendingActivityCount > 0)
+                          ? h('button', {
+                              className: 'lmcp-btn ghost',
+                              type: 'button',
+                              disabled: busy,
+                              onClick: () => runAction((f) => f.clearHandoff({ sessionId: currentSessionId }), '已清空本会话待注入回写'),
+                            }, `清空待注入 (${(state.handoff.sessions[currentSessionId].pendingSyncCount || 0) + (state.handoff.sessions[currentSessionId].pendingActivityCount || 0)})`)
+                          : null
+                      )
+                    ),
                     h('div', { className: 'lmcp-row' },
                       h('span', { className: 'lmcp-mono', title: state.url }, `MCP 地址: ${state.url}`),
                       h('div', { className: 'lmcp-dock-right' },
@@ -1060,6 +1461,13 @@ window.__ModuleLoader__.load({
           id: 'localmcp-session-bridge',
           order: 35,
         }, BridgeDockWidget));
+
+        ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities',
+          id: 'localmcp-session-bridge-toggle',
+          order: -2,
+          label: 'LocalMCP 会话桥接',
+        }, BridgeHeaderToggle));
       },
     };
   },

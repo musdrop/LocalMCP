@@ -471,6 +471,8 @@ export function renderWorkspaceView(root, ctx) {
     const kInfo = st.kernel || {};
     const catalog = st.toolCatalog || [];
     const extDisabledSet = new Set(gwCfg.disabledTools || []);
+    const extAllowSet = new Set(gwCfg.readOnlyHintTools || []);
+    const curAnnMode = gwCfg.annotationMode || 'upstream';
 
     const roRow = createSettingRow({
       id: 'cfgKernelReadOnly',
@@ -523,57 +525,137 @@ export function renderWorkspaceView(root, ctx) {
           : '上游 MCP 当前未返回任何工具（若接入了 DSH 会话桥接插件，请先在 DSH 里绑定一个会话后再点「刷新上游工具」）。',
       });
     } else {
-      catalogBody = el('div', { className: 'table-wrap' },
+      let searchKeyword = '';
+      let activeFilter = 'all';
+      const tbodyEl = el('tbody');
+      const countHintEl = el('span', { className: 'muted-sm' });
+
+      const renderCatalogRows = () => {
+        const q = searchKeyword.trim().toLowerCase();
+        const filtered = catalog.filter((t) => {
+          if (activeFilter === 'readonly' && !t.readOnly) return false;
+          if (activeFilter === 'mutating' && t.readOnly) return false;
+          if (activeFilter === 'disabled' && !t.disabledByConfig) return false;
+          if (q && !t.name.toLowerCase().includes(q) && !(t.description || '').toLowerCase().includes(q)) return false;
+          return true;
+        });
+        countHintEl.textContent = `显示 ${filtered.length} / ${catalog.length} 个工具`;
+        if (!filtered.length) {
+          tbodyEl.replaceChildren(
+            el('tr', null, el('td', { colspan: '5', className: 'muted-sm', style: 'text-align:center;padding:20px;', text: '没有匹配的工具' }))
+          );
+          return;
+        }
+        tbodyEl.replaceChildren(
+          ...filtered.map((t) => {
+            const tgl = createToggle({
+              checked: !extDisabledSet.has(t.name),
+              onChange: async () => {
+                if (tgl.input.checked) extDisabledSet.delete(t.name);
+                else extDisabledSet.add(t.name);
+                try {
+                  await ctx.api('POST', '/api/config', { kernel: { gateway: { disabledTools: Array.from(extDisabledSet) } } });
+                  ctx.toast(`上游工具 ${t.name} 已${tgl.input.checked ? '放行' : '禁用'}`, 'ok');
+                  await ctx.refresh();
+                } catch (err) {
+                  ctx.toast(err.message, 'err');
+                  await ctx.refresh();
+                }
+              },
+            });
+            const riskPill = t.readOnly
+              ? el('span', { className: 'pill ok', text: '只读' })
+              : (t.destructive
+                ? el('span', { className: 'pill danger', text: '高危' })
+                : el('span', { className: 'pill warn', text: '操作/写入' }));
+            const inAllow = extAllowSet.has(t.name);
+            const allowChip = !t.readOnly
+              ? el('button', {
+                  className: `filter-pill${inAllow || t.effectiveReadOnly ? ' active' : ''}`,
+                  type: 'button',
+                  style: 'margin-left:6px;height:22px;padding:0 7px;font-size:11px;',
+                  title: inAllow
+                    ? '已在 readOnlyHint 白名单中，点击移出'
+                    : (t.effectiveReadOnly
+                      ? `当前由注解策略（${curAnnMode}）自动放宽；点击也可加入精确白名单`
+                      : '点击加入 readOnlyHint 白名单，减少网页 AI 弹窗'),
+                  text: inAllow ? '白名单只读 ×' : (t.effectiveReadOnly ? '→客户端只读' : '+ 免确认'),
+                  onClick: async () => {
+                    if (inAllow) extAllowSet.delete(t.name);
+                    else extAllowSet.add(t.name);
+                    try {
+                      await ctx.api('POST', '/api/config', { kernel: { gateway: { readOnlyHintTools: Array.from(extAllowSet) } } });
+                      ctx.toast(`工具 ${t.name} 已${inAllow ? '移出' : '加入'} readOnlyHint 白名单`, 'ok');
+                      await ctx.refresh();
+                    } catch (err) {
+                      ctx.toast(err.message, 'err');
+                    }
+                  },
+                })
+              : null;
+            const statusPill = t.active
+              ? el('span', { className: 'pill ok', text: '可用' })
+              : (t.disabledByConfig
+                ? el('span', { className: 'pill warn', text: '网关禁用' })
+                : el('span', { className: 'pill', text: '只读护栏拦截' }));
+            return el('tr', null,
+              el('td', { className: 'mono cell-nowrap', text: t.name }),
+              el('td', { className: 'cell-nowrap' }, riskPill, allowChip),
+              el('td', { className: 'cell-nowrap' }, statusPill),
+              el('td', { className: 'muted-sm', text: t.description || '—' }),
+              el('td', { className: 'col-right' }, tgl.wrapper)
+            );
+          })
+        );
+      };
+
+      const searchInput = el('input', {
+        type: 'search',
+        placeholder: '搜索工具名或说明…',
+        onInput: () => {
+          searchKeyword = searchInput.value;
+          renderCatalogRows();
+        },
+      });
+      const filterDefs = [
+        { id: 'all', label: `全部 (${catalog.length})` },
+        { id: 'readonly', label: `只读 (${catalog.filter((t) => t.readOnly).length})` },
+        { id: 'mutating', label: `操作/高危 (${catalog.filter((t) => !t.readOnly).length})` },
+        { id: 'disabled', label: `已禁用 (${catalog.filter((t) => t.disabledByConfig).length})` },
+      ];
+      const filterButtons = filterDefs.map((f) => el('button', {
+        className: `filter-pill${f.id === 'all' ? ' active' : ''}`,
+        type: 'button',
+        text: f.label,
+        onClick: () => {
+          activeFilter = f.id;
+          for (let i = 0; i < filterButtons.length; i++) {
+            filterButtons[i].classList.toggle('active', filterDefs[i].id === activeFilter);
+          }
+          renderCatalogRows();
+        },
+      }));
+      renderCatalogRows();
+
+      catalogBody = el('div', { className: 'stack-sm' },
+        el('div', { className: 'tool-filter-bar' },
+          searchInput,
+          el('div', { className: 'tool-filter-pills' }, ...filterButtons),
+          countHintEl
+        ),
+        el('div', { className: 'table-wrap' },
         el('table', { className: 'data-table' },
           el('thead', null,
             el('tr', null,
               el('th', { text: '上游工具名' }),
-              el('th', { text: '风险标注' }),
+              el('th', { text: '风险标注 / 客户端注解' }),
               el('th', { text: '状态' }),
               el('th', { text: '说明' }),
               el('th', { className: 'col-right', text: '网关放行' })
             )
           ),
-          el('tbody', null,
-            catalog.map((t) => {
-              const tgl = createToggle({
-                checked: !extDisabledSet.has(t.name),
-                onChange: async () => {
-                  if (tgl.input.checked) extDisabledSet.delete(t.name);
-                  else extDisabledSet.add(t.name);
-                  try {
-                    await ctx.api('POST', '/api/config', { kernel: { gateway: { disabledTools: Array.from(extDisabledSet) } } });
-                    ctx.toast(`上游工具 ${t.name} 已${tgl.input.checked ? '放行' : '禁用'}`, 'ok');
-                    await ctx.refresh();
-                  } catch (err) {
-                    ctx.toast(err.message, 'err');
-                    await ctx.refresh();
-                  }
-                },
-              });
-              const riskPill = t.readOnly
-                ? el('span', { className: 'pill ok', text: '只读' })
-                : (t.destructive
-                  ? el('span', { className: 'pill danger', text: '高危' })
-                  : el('span', { className: 'pill warn', text: '操作/写入' }));
-              const clientRelaxPill = (!t.readOnly && t.effectiveReadOnly)
-                ? el('span', { className: 'pill ok', style: 'margin-left:4px;', title: '已由网关注解策略向客户端标注为 readOnlyHint=true', text: '→客户端只读' })
-                : null;
-              const statusPill = t.active
-                ? el('span', { className: 'pill ok', text: '可用' })
-                : (t.disabledByConfig
-                  ? el('span', { className: 'pill warn', text: '网关禁用' })
-                  : el('span', { className: 'pill', text: '只读护栏拦截' }));
-              return el('tr', null,
-                el('td', { className: 'mono cell-nowrap', text: t.name }),
-                el('td', { className: 'cell-nowrap' }, riskPill, clientRelaxPill),
-                el('td', { className: 'cell-nowrap' }, statusPill),
-                el('td', { className: 'muted-sm', text: t.description || '—' }),
-                el('td', { className: 'col-right' }, tgl.wrapper)
-              );
-            })
-          )
-        )
+          tbodyEl
+        ))
       );
     }
 

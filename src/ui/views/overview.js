@@ -286,6 +286,11 @@ export function renderOverviewView(root, ctx) {
   } else if (running && !kInfo.connected && kInfo.lastError) {
     risks.push(`外部 ${kernelCfg.type.toUpperCase()} 内核未连通：${kInfo.lastError}`);
   }
+  const extAnnotationMode = (kernelCfg.gateway && kernelCfg.gateway.annotationMode) || 'upstream';
+  const extReadOnlyOn = Boolean(kernelCfg.gateway && kernelCfg.gateway.readOnlyOnly);
+  if (isExternalKernel && extAnnotationMode === 'force_readonly_hint' && !extReadOnlyOn) {
+    risks.push('客户端注解策略为「强制全部只读」（网页 AI 可能免确认直接调用写操作）');
+  }
   if (cfg.mcp && cfg.mcp.authEnabled === false) risks.push('MCP 认证已关闭');
 
   const riskBanner = risks.length > 0
@@ -349,7 +354,10 @@ export function renderOverviewView(root, ctx) {
   }));
 
   const extApprovalLabel = (m) => (m === 'all' ? '全部审批' : (m === 'non_readonly' ? '非只读审批' : '委派上游'));
-  const extReadOnlyOn = Boolean(kernelCfg.gateway && kernelCfg.gateway.readOnlyOnly);
+  const extAnnotationLabel = (m) => (m === 'force_readonly_hint' ? '强制全部只读' : (m === 'relax_non_destructive' ? '放宽非破坏性' : '透传上游'));
+  const extAllowCount = Array.isArray(kernelCfg.gateway && kernelCfg.gateway.readOnlyHintTools)
+    ? kernelCfg.gateway.readOnlyHintTools.length
+    : 0;
 
   const statCard2 = isExternalKernel
     ? el('div', { className: 'stat-card' },
@@ -389,6 +397,12 @@ export function renderOverviewView(root, ctx) {
                 ctx.toast(err.message, 'err');
               }
             },
+          }),
+          el('button', {
+            className: 'btn sm',
+            type: 'button',
+            text: '注解策略',
+            onClick: () => ctx.navigate('security'),
           })
         )
       )
@@ -453,7 +467,7 @@ export function renderOverviewView(root, ctx) {
       el('div', {
         className: 'stat-sub',
         text: isExternalKernel
-          ? `网关审批：${extApprovalLabel(kernelCfg.gateway && kernelCfg.gateway.approvalMode)}`
+          ? `审批：${extApprovalLabel(kernelCfg.gateway && kernelCfg.gateway.approvalMode)} · 注解：${extAnnotationLabel(extAnnotationMode)}${extAllowCount > 0 ? ` (+${extAllowCount})` : ''}`
           : `审批：${cfg.workspace && cfg.workspace.requireApproval !== 'off' ? cfg.workspace.requireApproval : '直通'} · 快照：${cfg.workspace && cfg.workspace.snapshotsEnabled !== false ? '开' : '关'}`,
       })
     )
