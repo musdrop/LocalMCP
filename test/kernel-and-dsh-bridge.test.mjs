@@ -255,7 +255,8 @@ test('LocalMCP External HTTP Kernel proxies DSH Session MCP Bridge end-to-end wi
     params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'gemini-web', version: '1.0' } },
   });
   assert.equal(initRes.status, 200);
-  assert.match(initRes.json.result.serverInfo.name, /DSH Session MCP/);
+  assert.equal(initRes.json.result.serverInfo.name, 'LocalMCP');
+  assert.equal(initRes.json.result.serverInfo.title, 'LocalMCP');
 
   const listRes = await rpcPost(mcpUrl, ownerToken, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   assert.deepEqual(listRes.json.result.tools.map((x) => x.name), ['dsh_read', 'dsh_write', 'dsh_screenshot']);

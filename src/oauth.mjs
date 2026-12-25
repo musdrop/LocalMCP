@@ -233,7 +233,7 @@ function renderOwnerTokenErrorPage({ origin, clientName, clientId, reasonCode, m
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Owner Token 验证失败 - LocalMCP Workspace</title>
+  <title>Owner Token 验证失败 - LocalMCP</title>
   <style>
     :root {
       color-scheme: dark;
@@ -316,7 +316,7 @@ function renderAuthorizeErrorPage({ origin, badge, title, message, retryUrl }) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(title)} - LocalMCP Workspace</title>
+  <title>${escapeHtml(title)} - LocalMCP</title>
   <style>
     :root { color-scheme: dark; --bg: #0b0f17; --card: #121826; --text: #e6edf7; --muted: #8fa1bc; --danger: #ef4444; --danger-bg: rgba(239, 68, 68, .14); }
     * { box-sizing: border-box; }
@@ -368,7 +368,7 @@ function renderApprovalPage({
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${isZh ? '授权工作区访问 - LocalMCP Workspace' : 'Authorize Access - LocalMCP Workspace'}</title>
+  <title>${isZh ? '授权访问 - LocalMCP' : 'Authorize Access - LocalMCP'}</title>
   <style>
     :root {
       color-scheme: dark;
@@ -523,7 +523,7 @@ function renderApprovalPage({
 </head>
 <body>
   <main class="card">
-    <div class="badge">LocalMCP Workspace &middot; OAuth 2.0</div>
+    <div class="badge">LocalMCP &middot; OAuth 2.0</div>
     <h1>${isZh ? '授权访问本地工作区' : 'Authorize Workspace Access'}</h1>
     <p class="sub">${isZh
       ? `<strong>${escapeHtml(clientName || clientId)}</strong> 正在请求调用你本机受沙箱保护的 MCP 工作区工具。`
@@ -1349,7 +1349,7 @@ export function createOAuthManager({
       const origin = getOrigin(req);
       writeJson(res, 200, {
         resource: `${origin}/mcp`,
-        resource_name: 'LocalMCP Workspace',
+        resource_name: 'LocalMCP',
         authorization_servers: [origin],
         bearer_methods_supported: ['header'],
         scopes_supported: ['mcp:tools'],

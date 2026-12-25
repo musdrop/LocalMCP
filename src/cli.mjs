@@ -16,7 +16,7 @@ import { readRuntimeState } from './runtime.mjs';
 import { fileURLToPath } from 'node:url';
 
 const HELP = `
-LocalMCP Workspace v${VERSION} — 本地管理后台 + 可配置公网发布（FRP / 隧道）
+LocalMCP v${VERSION} — 本地管理后台 + 可配置公网发布（FRP / 隧道）
 
 用法:
   localmcp [面板选项]               默认：仅启动本地 Web 管理面板（MCP 待机，可在面板内启动）

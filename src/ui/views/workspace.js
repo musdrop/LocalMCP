@@ -131,7 +131,7 @@ export function renderWorkspaceView(root, ctx) {
   const serverNameInput = el('input', {
     id: 'cfgKernelServerName',
     type: 'text',
-    placeholder: '留空自动使用上游 MCP 名称（例如 DSH Session MCP）',
+    placeholder: '留空默认统一返回 LocalMCP',
     value: gwCfg.serverName || '',
   });
 
@@ -279,7 +279,7 @@ export function renderWorkspaceView(root, ctx) {
         onClick: () => {
           httpUrlInput.value = 'http://127.0.0.1:19876/mcp';
           httpTimeoutInput.value = '180000';
-          serverNameInput.value = 'DSH Session via LocalMCP';
+          serverNameInput.value = '';
           kernelDirty.sync();
           ctx.toast('已填入 DSH 会话桥接默认地址；请粘贴插件面板里的 Bearer Token 后测试连接', 'ok');
         },
@@ -325,7 +325,7 @@ export function renderWorkspaceView(root, ctx) {
           stdioArgsInput.value = '--profile\ncua-mcp';
           stdioEnvInput.value = 'DSH_CUA_CONSENT=elicit';
           stdioTimeoutInput.value = '180000';
-          serverNameInput.value = 'DSH Computer Use via LocalMCP';
+          serverNameInput.value = '';
           kernelDirty.sync();
           ctx.toast('已填入 DSH 自动电脑操作 MCP 预设，点击「测试连接」即可验证', 'ok');
         },
@@ -359,7 +359,7 @@ export function renderWorkspaceView(root, ctx) {
   const externalCommonSection = el('div', { className: 'field' },
     el('label', { for: 'cfgKernelServerName', text: '自定义 MCP 显示名称（可选）' }),
     serverNameInput,
-    el('div', { className: 'hint', text: '写入 MCP 协议 initialize 握手的 serverInfo.name（仅影响协议标识与新对话握手，不会自动修改你在 Gemini/ChatGPT 网页端手工填写的连接器名称）。留空自动沿用上游名称。' })
+    el('div', { className: 'hint', text: '写入 MCP 协议 initialize 握手的 serverInfo.name（留空默认统一返回 LocalMCP；不会自动修改你在 Gemini/ChatGPT 网页端手工填写的连接器标题）。' })
   );
 
   const kernelChoiceCards = new Map();

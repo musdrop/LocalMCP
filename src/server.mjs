@@ -25,8 +25,8 @@ export const PROTOCOL_VERSION = '2024-11-05';
 export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MODERN_VERSIONS = [MODERN_PROTOCOL_VERSION];
 export const SERVER_INFO = {
-  name: 'LocalMCP Workspace',
-  title: 'LocalMCP Workspace',
+  name: 'LocalMCP',
+  title: 'LocalMCP',
   version: VERSION,
 };
 
@@ -170,7 +170,7 @@ function buildServerInstructions(tools, caller = null) {
     ? 'Windows (win32; run_command executes via cmd.exe)'
     : (process.platform === 'darwin' ? 'macOS (darwin; run_command executes via sh)' : 'Linux (run_command executes via sh)');
   const lines = [
-    `LocalMCP Workspace server connected to "${path.basename(root) || root}" (${plat}).`,
+    `LocalMCP server connected to "${path.basename(root) || root}" (${plat}).`,
     `Current mode: ${tools.mode}. Active tools (${effTools.length}): ${effTools.join(', ')}.`,
     'Best practices for Web AI:',
     '- Use read_many_files to read multiple files in one round-trip instead of repeated read_file calls.',
@@ -580,7 +580,7 @@ export function createWorkspaceServer(options = {}) {
       writeJson(
         res,
         401,
-        { ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid or missing LocalMCP Workspace token' } },
+        { ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid or missing LocalMCP token' } },
         { 'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` }
       );
       return;
@@ -606,7 +606,7 @@ export function createWorkspaceServer(options = {}) {
         ok: true,
         transport: 'streamable-http',
         protocolVersion: PROTOCOL_VERSION,
-        serverInfo: SERVER_INFO,
+        serverInfo: resolveServerInfo(),
       });
       return;
     }

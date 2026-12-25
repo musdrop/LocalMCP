@@ -76,7 +76,7 @@ const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|
 export const MODES = ['readonly', 'write', 'full'];
 
 export const READ_ONLY_ERROR_MESSAGE =
-  'LocalMCP Workspace is in read-only mode: write_file / edit_file / apply_patch / run_command are disabled';
+  'LocalMCP is in read-only mode: write_file / edit_file / apply_patch / run_command are disabled';
 
 function makeSkipDirSet(ctx) {
   if (ctx && Array.isArray(ctx.skipDirs) && ctx.skipDirs.length > 0) {

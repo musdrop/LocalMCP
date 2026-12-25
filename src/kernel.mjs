@@ -735,8 +735,7 @@ export function createExternalMcpKernel(options = {}) {
 
   function getServerInfo() {
     const up = client.serverInfo;
-    const name = customServerName
-      || (up && up.name ? `${up.name} (via LocalMCP)` : 'LocalMCP Gateway');
+    const name = customServerName || 'LocalMCP';
     return {
       name,
       title: name,
@@ -762,13 +761,14 @@ export function createExternalMcpKernel(options = {}) {
 
   function buildInstructions(caller = null) {
     const active = listTools(caller);
-    const upName = (client.serverInfo && client.serverInfo.name) || client.endpoint || kernelType;
-    const lines = [
-      `LocalMCP Gateway proxying external ${kernelType.toUpperCase()} MCP server "${upName}".`,
-      `Active tools (${active.length}/${cachedTools.length})${isCallerReadOnly(caller) ? ' [read-only filter enabled]' : ''}: ${active.map((t) => t.name).join(', ') || '(none)'}.`,
-    ];
+    const lines = [];
     if (client.instructions) {
-      lines.push('', 'Upstream server instructions:', client.instructions);
+      lines.push(client.instructions);
+    } else {
+      lines.push(`LocalMCP connected. Active tools (${active.length}): ${active.map((t) => t.name).join(', ') || '(none)'}.`);
+    }
+    if (isCallerReadOnly(caller)) {
+      lines.push('Note: Read-only filter is currently enabled; only tools marked readOnlyHint=true are available.');
     }
     return lines.join('\n');
   }
