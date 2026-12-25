@@ -75,27 +75,50 @@ window.__ModuleLoader__.load({
 
     const WIDGET_CSS = `
 .lmcp-dock-wrap {
-  margin: 0 0 6px 0;
-  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.22));
-  border-radius: 10px;
-  background: var(--dsw-alias-bg-layer-1, transparent);
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  margin: 0 auto;
   color: var(--dsw-alias-label-primary, inherit);
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 20px;
+}
+.lmcp-dock-wrap * {
+  box-sizing: border-box;
+}
+.lmcp-dock-card {
+  position: relative;
+  isolation: isolate;
+  max-width: calc(var(--dsh-composer-card-max-width, 760px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  margin: 0 auto;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1, rgba(128,128,128,0.22));
+  border-radius: var(--dsw-radius-md, 12px);
+  box-shadow: var(--dsw-elevation-panel, 0 2px 10px rgba(0,0,0,0.08), 0 0 0 1px var(--dsw-alias-border-l1, rgba(128,128,128,0.2)));
   overflow: hidden;
+}
+.lmcp-dock-card::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #fff));
+  backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+  pointer-events: none;
 }
 .lmcp-dock-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 5px 10px;
+  gap: 10px;
+  min-height: 36px;
+  padding: 4px 8px 4px 12px;
   cursor: pointer;
   user-select: none;
 }
 .lmcp-dock-left, .lmcp-dock-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 .lmcp-dot {
@@ -109,11 +132,12 @@ window.__ModuleLoader__.load({
 .lmcp-dot.warn { background: var(--dsw-alias-state-warn-primary, #d97706); }
 .lmcp-dot.err { background: var(--dsw-alias-state-error-primary, #dc2626); }
 .lmcp-title {
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
 }
 .lmcp-meta {
   color: var(--dsw-alias-label-secondary, #888);
+  font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -122,9 +146,9 @@ window.__ModuleLoader__.load({
   border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.32));
   background: var(--dsw-alias-bg-layer-2, transparent);
   color: var(--dsw-alias-label-primary, inherit);
-  border-radius: 6px;
-  padding: 2px 8px;
-  font-size: 11px;
+  border-radius: 8px;
+  padding: 2px 9px;
+  font-size: 12px;
   line-height: 1.5;
   cursor: pointer;
   white-space: nowrap;
@@ -137,7 +161,7 @@ window.__ModuleLoader__.load({
 .lmcp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .lmcp-panel {
   border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.2));
-  padding: 8px 10px;
+  padding: 8px 12px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -285,8 +309,9 @@ window.__ModuleLoader__.load({
             }
           }
 
-          return h('div', { className: 'lmcp-dock-wrap' },
+          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': 'LocalMCP 桥接' },
             h('style', null, WIDGET_CSS),
+            h('div', { className: 'lmcp-dock-card' },
             h('div', {
               className: 'lmcp-dock-bar',
               onClick: () => setExpanded((v) => !v),
@@ -375,7 +400,7 @@ window.__ModuleLoader__.load({
                             onClick: () => runAction((f) => f.setAutoMode(), '已切为自动跟随'),
                           }, '自动跟随')
                         : null,
-                      state.bindingMode !== 'unbound'
+                      state.bindingMode !== 'unbound' && !isPinnedHere
                         ? h('button', {
                             className: 'lmcp-btn',
                             type: 'button',
@@ -401,6 +426,7 @@ window.__ModuleLoader__.load({
                   )
                 )
               : null
+            )
           );
         }
 

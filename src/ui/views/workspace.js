@@ -197,15 +197,18 @@ export function renderWorkspaceView(root, ctx) {
           ctx.toast(report.error || '上游连接失败', 'err');
         }
       } catch (err) {
+        const msg = (err && (err.status === 404 || /Unknown admin endpoint/i.test(err.message)))
+          ? '当前运行的 LocalMCP 管理后台进程版本较旧（缺少 /api/kernel/test 接口），请先关闭并重新启动 LocalMCP 管理后台后再试。'
+          : err.message;
         probeResultBox.replaceChildren(
           el('div', { className: 'banner danger banner-inline' },
             el('div', { className: 'banner-body' },
               el('strong', { text: '测试失败：' }),
-              el('span', { text: err.message })
+              el('span', { text: msg })
             )
           )
         );
-        ctx.toast(err.message, 'err');
+        ctx.toast(msg, 'err');
       } finally {
         btnTestKernel.disabled = false;
         btnTestKernel.textContent = '测试连接并拉取工具';
@@ -356,7 +359,7 @@ export function renderWorkspaceView(root, ctx) {
   const externalCommonSection = el('div', { className: 'field' },
     el('label', { for: 'cfgKernelServerName', text: '自定义 MCP 显示名称（可选）' }),
     serverNameInput,
-    el('div', { className: 'hint', text: '在网页 AI 连接器中显示的服务名称；留空则自动沿用上游 MCP 名称。' })
+    el('div', { className: 'hint', text: '写入 MCP 协议 initialize 握手的 serverInfo.name（仅影响协议标识与新对话握手，不会自动修改你在 Gemini/ChatGPT 网页端手工填写的连接器名称）。留空自动沿用上游名称。' })
   );
 
   const kernelChoiceCards = new Map();
