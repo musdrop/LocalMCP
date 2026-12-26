@@ -622,6 +622,23 @@ export function saveConfig(stateDir, config, { configPath, workspaceDir } = {}) 
   return { path: file, config: normalized };
 }
 
+const PURE_ENV_PLACEHOLDER_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}$/;
+
+function redactSecretOrKeepPlaceholder(value) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  return PURE_ENV_PLACEHOLDER_RE.test(s) ? s : '';
+}
+
+function sanitizeEnvMapForExport(envMap) {
+  if (!envMap || typeof envMap !== 'object') return {};
+  const kept = {};
+  for (const [k, v] of Object.entries(envMap)) {
+    const s = typeof v === 'string' ? v.trim() : '';
+    if (PURE_ENV_PLACEHOLDER_RE.test(s)) kept[k] = s;
+  }
+  return kept;
+}
+
 export function sanitizeConfigForExport(config) {
   const clone = JSON.parse(JSON.stringify(config));
   if (clone.publishing && clone.publishing.cloudflared) {
@@ -629,32 +646,34 @@ export function sanitizeConfigForExport(config) {
   }
   if (clone.kernel) {
     if (clone.kernel.http) {
-      clone.kernel.http.bearerToken = '';
+      clone.kernel.http.bearerToken = redactSecretOrKeepPlaceholder(clone.kernel.http.bearerToken);
       if (clone.kernel.http.headers && typeof clone.kernel.http.headers === 'object') {
         for (const k of Object.keys(clone.kernel.http.headers)) {
           if (/auth|token|key|secret|cookie|pass/i.test(k)) {
-            clone.kernel.http.headers[k] = '';
+            clone.kernel.http.headers[k] = redactSecretOrKeepPlaceholder(clone.kernel.http.headers[k]);
           }
         }
       }
     }
     if (clone.kernel.stdio && clone.kernel.stdio.env) {
-      clone.kernel.stdio.env = {};
+      clone.kernel.stdio.env = sanitizeEnvMapForExport(clone.kernel.stdio.env);
     }
   }
   if (Array.isArray(clone.slots)) {
     for (const slot of clone.slots) {
       if (!slot || !slot.kernel) continue;
       if (slot.kernel.http) {
-        slot.kernel.http.bearerToken = '';
+        slot.kernel.http.bearerToken = redactSecretOrKeepPlaceholder(slot.kernel.http.bearerToken);
         if (slot.kernel.http.headers && typeof slot.kernel.http.headers === 'object') {
           for (const k of Object.keys(slot.kernel.http.headers)) {
-            if (/auth|token|key|secret|cookie|pass/i.test(k)) slot.kernel.http.headers[k] = '';
+            if (/auth|token|key|secret|cookie|pass/i.test(k)) {
+              slot.kernel.http.headers[k] = redactSecretOrKeepPlaceholder(slot.kernel.http.headers[k]);
+            }
           }
         }
       }
       if (slot.kernel.stdio && slot.kernel.stdio.env) {
-        slot.kernel.stdio.env = {};
+        slot.kernel.stdio.env = sanitizeEnvMapForExport(slot.kernel.stdio.env);
       }
     }
   }

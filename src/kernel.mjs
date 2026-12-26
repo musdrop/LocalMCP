@@ -124,13 +124,45 @@ function combineSignals(signal, timeoutMs) {
 }
 
 // ---------------------------------------------------------------------------
+// 0. Runtime ${ENV_VAR} Placeholder Expansion
+// ---------------------------------------------------------------------------
+
+const ENV_PLACEHOLDER_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
+
+/**
+ * Expands `${VAR}` and `${VAR:-default}` references against `env` (default `process.env`).
+ * Unset variables without a default expand to an empty string so configs never leak raw placeholders.
+ */
+export function resolveEnvPlaceholders(value, env = process.env) {
+  if (typeof value !== 'string' || !value.includes('${')) return value;
+  const source = (env && typeof env === 'object') ? env : {};
+  return value.replace(ENV_PLACEHOLDER_RE, (_, name, fallback) => {
+    const resolved = source[name];
+    if (resolved !== undefined && resolved !== null && String(resolved) !== '') {
+      return String(resolved);
+    }
+    return fallback !== undefined ? fallback : '';
+  });
+}
+
+export function resolveEnvMap(map, env = process.env) {
+  if (!map || typeof map !== 'object') return {};
+  const out = {};
+  for (const [k, v] of Object.entries(map)) {
+    out[k] = typeof v === 'string' ? resolveEnvPlaceholders(v, env) : String(v ?? '');
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // 1. Streamable HTTP Upstream MCP Client
 // ---------------------------------------------------------------------------
 
 export function createHttpMcpClient(options = {}) {
-  const url = String(options.url || '').trim();
-  const bearerToken = String(options.bearerToken || '').trim();
-  const extraHeaders = (options.headers && typeof options.headers === 'object') ? { ...options.headers } : {};
+  const envSource = (options.envSource && typeof options.envSource === 'object') ? options.envSource : process.env;
+  const url = resolveEnvPlaceholders(String(options.url || '').trim(), envSource).trim();
+  const bearerToken = resolveEnvPlaceholders(String(options.bearerToken || '').trim(), envSource).trim();
+  const extraHeaders = resolveEnvMap(options.headers, envSource);
   const defaultTimeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) >= 3000
     ? Math.trunc(Number(options.timeoutMs))
     : DEFAULT_UPSTREAM_TIMEOUT_MS;
@@ -373,10 +405,12 @@ function resolveSpawnSpec(command, args) {
 }
 
 export function createStdioMcpClient(options = {}) {
-  const rawCommand = String(options.command || '').trim();
-  const rawArgs = Array.isArray(options.args) ? options.args.map(String) : [];
-  const cwd = options.cwd ? path.resolve(String(options.cwd)) : process.cwd();
-  const customEnv = (options.env && typeof options.env === 'object') ? { ...options.env } : {};
+  const envSource = (options.envSource && typeof options.envSource === 'object') ? options.envSource : process.env;
+  const rawCommand = resolveEnvPlaceholders(String(options.command || '').trim(), envSource).trim();
+  const rawArgs = Array.isArray(options.args) ? options.args.map((a) => resolveEnvPlaceholders(String(a), envSource)) : [];
+  const resolvedCwd = options.cwd ? resolveEnvPlaceholders(String(options.cwd), envSource).trim() : '';
+  const cwd = resolvedCwd ? path.resolve(resolvedCwd) : process.cwd();
+  const customEnv = resolveEnvMap(options.env, envSource);
   const defaultTimeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) >= 3000
     ? Math.trunc(Number(options.timeoutMs))
     : DEFAULT_UPSTREAM_TIMEOUT_MS;
@@ -688,6 +722,7 @@ export function createStdioMcpClient(options = {}) {
 export function createExternalMcpKernel(options = {}) {
   const kernelConfig = options.kernel || {};
   const kernelType = kernelConfig.type === 'stdio' ? 'stdio' : 'http';
+  const slotId = typeof options.slotId === 'string' && options.slotId.trim() ? options.slotId.trim() : 'main';
   const stateDir = options.stateDir ? path.resolve(options.stateDir) : null;
   const log = typeof options.log === 'function' ? options.log : () => {};
   const onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
@@ -912,6 +947,7 @@ export function createExternalMcpKernel(options = {}) {
         id: auditId,
         ts: Date.now(),
         tool: String(name || ''),
+        slotId,
         workspace: upstreamLabel,
         kernelType,
         mode: effMode,

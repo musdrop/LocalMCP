@@ -502,6 +502,7 @@ export async function startLocalMcpHost(options = {}) {
         workspaceDir: wsRoot,
         mode: k.mode || 'readonly',
         stateDir,
+        slotId,
         log: (...a) => pushLog(`slot:${slotId}`, 'info', ...a),
         allowSensitive: !config.workspace.sensitiveFilter,
         sandbox: config.workspace.sandbox,
@@ -531,6 +532,7 @@ export async function startLocalMcpHost(options = {}) {
     return createExternalMcpKernel({
       kernel: k,
       stateDir,
+      slotId,
       log: (...a) => pushLog(`slot:${slotId}`, 'info', ...a),
       auditEnabled: config.logging.auditEnabled,
       maxAuditLines: config.logging.maxAuditLines,
@@ -802,6 +804,7 @@ export async function startLocalMcpHost(options = {}) {
         workspaceDir: workspaceRoot,
         mode: startConfigSnapshot.workspace.mode,
         stateDir,
+        slotId: 'main',
         log: (...a) => pushLog('mcp', 'info', ...a),
         allowSensitive: !startConfigSnapshot.workspace.sensitiveFilter,
         sandbox: startConfigSnapshot.workspace.sandbox,
@@ -845,6 +848,7 @@ export async function startLocalMcpHost(options = {}) {
       tools = createExternalMcpKernel({
         kernel: startConfigSnapshot.kernel,
         stateDir,
+        slotId: 'main',
         log: (...a) => pushLog('kernel', 'info', ...a),
         auditEnabled: startConfigSnapshot.logging.auditEnabled,
         maxAuditLines: startConfigSnapshot.logging.maxAuditLines,

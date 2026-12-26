@@ -20,7 +20,7 @@ import path from 'node:path';
 import { createOAuthManager, getRequestOrigin } from './oauth.mjs';
 import { createWorkspaceTools } from './tools.mjs';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.0';
 export const PROTOCOL_VERSION = '2024-11-05';
 export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MODERN_VERSIONS = [MODERN_PROTOCOL_VERSION];

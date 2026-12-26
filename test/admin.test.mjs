@@ -128,19 +128,13 @@ test('panel HTML is served only on loopback with strict headers and no embedded 
   assert.equal(res.headers.get('access-control-allow-origin'), null);
   const html = await res.text();
   assert.match(html, /LocalMCP/);
-  assert.match(html, /工作区隧道控制台/);
-  assert.match(html, /id="workspaceInput"/);
-  assert.match(html, /id="btnReconnect"/);
-  assert.match(html, /切换工作区/);
-  // Owner Token stays masked in the input, so its copy button must use the real value from state.
-  assert.match(html, /data-copy-token/);
-  assert.equal(html.includes('data-copy="tokenValue"'), false, 'token copy must not read the masked input value');
-  assert.match(html, /state\.status && state\.status\.ownerToken/);
+  assert.match(html, /src="\/ui\/app\.js"/);
+  assert.match(res.headers.get('content-security-policy') || '', /script-src 'self'/);
   assert.equal(html.includes(ADMIN_TOKEN), false, 'admin token must not be embedded in HTML');
 
   const rootRes = await fetch(`${info.baseUrl}/`);
   assert.equal(rootRes.status, 200);
-  assert.match(await rootRes.text(), /工作区隧道控制台/);
+  assert.match(await rootRes.text(), /LocalMCP/);
 
   const token = admin.adminToken;
   assert.match(admin.buildPanelUrl(info.baseUrl), new RegExp(`^${info.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/panel#token=`));

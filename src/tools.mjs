@@ -14,20 +14,53 @@ import { spawn, execFile } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 
 import { savePreWriteSnapshot } from './snapshots.mjs';
+import {
+  MAX_READ_LINES,
+  MAX_READ_OUTPUT_BYTES,
+  MAX_READ_LINE_CHARS,
+  MAX_AUDIT_LINES,
+  MAX_DIFF_PREVIEW_CHARS,
+  MAX_TOOL_OUTPUT_FILES,
+  MAX_TOOL_OUTPUT_TOTAL_BYTES,
+  OUTPUT_ID_RE,
+  BLOCKED_COMMAND_PATTERNS,
+  makeToolError,
+  clampInt,
+  escapeRegex,
+  checkCommandBlocked,
+  getBlockedCommandRules,
+} from './tools/common.mjs';
+import { TOOL_DEFS, TOOL_NAMES_BY_MODE } from './tools/definitions.mjs';
+import {
+  capDiffPreview,
+  computeDiffPreview,
+  summarizeToolArgs,
+  appendAuditEntry,
+  cleanupToolOutputDir,
+  readSpilledCommandOutput,
+  toolReadCommandOutput,
+} from './tools/audit.mjs';
+
+export {
+  makeToolError,
+  checkCommandBlocked,
+  getBlockedCommandRules,
+  computeDiffPreview,
+  summarizeToolArgs,
+  appendAuditEntry,
+  cleanupToolOutputDir,
+  readSpilledCommandOutput,
+  toolReadCommandOutput,
+};
 
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const MAX_LIST_ENTRIES = 300;
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024; // 1MB
 const MAX_READ_FILE_BYTES = 10 * 1024 * 1024; // 10MB
-const MAX_READ_LINES = 800;
-const MAX_READ_OUTPUT_BYTES = 64 * 1024; // 64KB
-const MAX_READ_LINE_CHARS = 2000;
 const MAX_CMD_OUTPUT_BYTES = 32 * 1024; // displayed head+tail per stream
 const MAX_CMD_HALF_BYTES = 16 * 1024; // head and tail budget
 const MAX_CMD_SPILL_BYTES = 2 * 1024 * 1024; // full output spill cap per stream
 const MAX_SYMLINK_HOPS = 20;
-const MAX_AUDIT_LINES = 200;
-const MAX_DIFF_PREVIEW_CHARS = 1600;
 const MAX_DIFF_SOURCE_BYTES = 1024 * 1024;
 const MAX_HASH_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_PATCH_CHANGES = 50;
@@ -45,9 +78,6 @@ const MAX_READ_MANY_BYTES = 192 * 1024;
 const MAX_MEDIA_FILE_BYTES = 4 * 1024 * 1024; // 4MB
 const MAX_GIT_OUTPUT_BYTES = 64 * 1024; // 64KB
 const MAX_EDIT_MULTI_HUNKS = 30;
-const MAX_TOOL_OUTPUT_FILES = 100;
-const MAX_TOOL_OUTPUT_TOTAL_BYTES = 30 * 1024 * 1024; // 30MB
-const OUTPUT_ID_RE = /^[a-f0-9]{8,32}$/i;
 const GIT_REF_RE = /^[A-Za-z0-9._/@^~-]+$/;
 const MEDIA_MIME_BY_EXT = {
   '.png': 'image/png',
@@ -103,58 +133,9 @@ function matchExtraSensitivePattern(pattern, relativePath, segments, base) {
   return false;
 }
 
-const BLOCKED_COMMAND_PATTERNS = [
-  {
-    re: /(?:^|&&|\|\||[;&|])\s*rm\s+(?:[^\n]*\s)?(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)\s+(?:\/(?:\*|\s|$|["'])|~(?:\/|\s|$)|[a-z]:[\\/](?:\*|\s|$))/i,
-    reason: 'Destructive root/home recursive delete (rm -rf)',
-  },
-  {
-    re: /(?:^|&&|\|\||[;&|])\s*rm\s+(?:\/(?:\*|\s)|~(?:\/|\s))\s*(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*)/i,
-    reason: 'Destructive root/home recursive delete (rm -rf)',
-  },
-  {
-    re: /(?:^|&&|\|\||[;&|])\s*format(?:\.com|\.exe)?\s+/i,
-    reason: 'Disk format command is blocked',
-  },
-  {
-    re: /(?:^|&&|\|\||[;&|])\s*(?:shutdown|reboot|poweroff|halt)(?:\.exe)?(?:\s|$)/i,
-    reason: 'System power/shutdown command is blocked',
-  },
-  {
-    re: /(?:^|&&|\|\||[;&|])\s*(?:del|erase|rd|rmdir)(?:\.exe)?\s+[^\n]*[a-z]:\\(?:\*|\s|$|["'])/i,
-    reason: 'Destructive root drive delete is blocked',
-  },
-  {
-    re: /(?:^|&&|\|\||[;&|])\s*mkfs(?:\.[a-z0-9_-]+)?\s+/i,
-    reason: 'Filesystem formatting command (mkfs) is blocked',
-  },
-  {
-    re: /(?:^|&&|\|\||[;&|])\s*dd\s+[^\n]*\bof=\/dev\/(?:sd|nvme|hd|vd|disk)/i,
-    reason: 'Raw block device write (dd) is blocked',
-  },
-  {
-    re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
-    reason: 'Fork bomb is blocked',
-  },
-];
-
-export function makeToolError(code, message) {
-  const err = new Error(message);
-  err.toolCode = code;
-  err.code = code;
-  return err;
-}
-
 function toPosixRel(relPath) {
   if (!relPath || relPath === '.') return '.';
   return relPath.split(path.sep).join('/');
-}
-
-function clampInt(val, def, min, max) {
-  if (val === undefined || val === null || val === '') return def;
-  const n = Number(val);
-  if (!Number.isFinite(n)) return def;
-  return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
 function isBinaryBuffer(buf) {
@@ -296,13 +277,6 @@ export function resolveSafePath(rootDir, relOrAbsPath = '.', options = {}) {
 
 function outsideAllowed(ctx) {
   return !!(ctx && ctx.sandboxDisabled === true);
-}
-
-export function checkCommandBlocked(command) {
-  for (const { re, reason } of BLOCKED_COMMAND_PATTERNS) {
-    if (re.test(command)) return reason;
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -466,10 +440,6 @@ function globToRegExp(pattern) {
   return new RegExp('^' + out + '$', 'i');
 }
 
-function escapeRegex(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function findAllOccurrences(haystack, needle) {
   const positions = [];
   if (!needle) return positions;
@@ -575,183 +545,6 @@ function closestLineSuggestions(content, target, limit = 2) {
     const text = s.line.trim();
     return `line ${s.i + 1}: "${text.length > 160 ? text.slice(0, 160) + '...' : text}"`;
   }).join('; ');
-}
-
-// ---------------------------------------------------------------------------
-// Audit helpers
-// ---------------------------------------------------------------------------
-
-function splitDiffLines(text) {
-  if (text === null || text === undefined || text === '') return [];
-  const normalized = String(text).replace(/\r\n/g, '\n');
-  const lines = normalized.split('\n');
-  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  return lines;
-}
-
-function capDiffPreview(text, maxChars = MAX_DIFF_PREVIEW_CHARS) {
-  if (typeof text !== 'string') return null;
-  if (text.length <= maxChars) return text;
-  const suffix = '\n... [diff truncated]';
-  return text.slice(0, Math.max(0, maxChars - suffix.length)) + suffix;
-}
-
-/**
- * Compact unified-style diff preview for the audit log.
- */
-export function computeDiffPreview(relPath, beforeContent, afterContent, maxChars = MAX_DIFF_PREVIEW_CHARS) {
-  const label = relPath || 'file';
-  const afterLines = splitDiffLines(afterContent);
-
-  if (beforeContent === null || beforeContent === undefined) {
-    const out = ['--- /dev/null', `+++ ${label}`, `@@ -0,0 +1,${afterLines.length} @@`];
-    for (const line of afterLines) {
-      out.push(`+${line}`);
-      if (out.join('\n').length > maxChars) break;
-    }
-    return capDiffPreview(out.join('\n'), maxChars);
-  }
-
-  if (beforeContent === afterContent) {
-    return capDiffPreview(`--- ${label}\n+++ ${label}\n (no changes)`, maxChars);
-  }
-
-  const oldLines = splitDiffLines(beforeContent);
-  const newLines = afterLines;
-
-  let prefix = 0;
-  const minLen = Math.min(oldLines.length, newLines.length);
-  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
-
-  let suffix = 0;
-  while (
-    suffix < (oldLines.length - prefix) &&
-    suffix < (newLines.length - prefix) &&
-    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
-  ) {
-    suffix++;
-  }
-
-  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
-  const newMid = newLines.slice(prefix, newLines.length - suffix);
-
-  const ctxCount = 2;
-  const ctxBeforeStart = Math.max(0, prefix - ctxCount);
-  const ctxBefore = oldLines.slice(ctxBeforeStart, prefix);
-  const ctxAfterEnd = Math.min(oldLines.length, oldLines.length - suffix + ctxCount);
-  const ctxAfter = oldLines.slice(oldLines.length - suffix, ctxAfterEnd);
-
-  const out = [
-    `--- ${label}`,
-    `+++ ${label}`,
-    `@@ -${ctxBeforeStart + 1},${ctxBefore.length + oldMid.length + ctxAfter.length} +${ctxBeforeStart + 1},${ctxBefore.length + newMid.length + ctxAfter.length} @@`,
-    ...ctxBefore.map((l) => ` ${l}`),
-    ...oldMid.map((l) => `-${l}`),
-    ...newMid.map((l) => `+${l}`),
-    ...ctxAfter.map((l) => ` ${l}`),
-  ];
-  return capDiffPreview(out.join('\n'), maxChars);
-}
-
-function truncStr(val, maxLen) {
-  const s = String(val ?? '').replace(/[\r\n\t]+/g, ' ').trim();
-  if (s.length <= maxLen) return s;
-  return s.slice(0, Math.max(0, maxLen - 3)) + '...';
-}
-
-export function summarizeToolArgs(toolName, args = {}) {
-  const a = (args && typeof args === 'object') ? args : {};
-  switch (toolName) {
-    case 'list_dir':
-      return truncStr(`path="${truncStr(a.path || '.', 120)}" depth=${a.depth ?? 2}`, 240);
-    case 'search_files':
-      return truncStr(`pattern="${truncStr(a.pattern || '', 80)}" path="${truncStr(a.path || '.', 80)}"`, 240);
-    case 'find_files':
-      return truncStr(`pattern="${truncStr(a.pattern || '', 80)}" path="${truncStr(a.path || '.', 80)}"`, 240);
-    case 'read_file': {
-      const range = (a.startLine !== undefined || a.endLine !== undefined)
-        ? ` lines=${a.startLine ?? 1}..${a.endLine ?? 'end'}`
-        : '';
-      return truncStr(`path="${truncStr(a.path || '', 140)}"${range}`, 240);
-    }
-    case 'read_many_files': {
-      const files = Array.isArray(a.files) ? a.files : [];
-      const names = files.slice(0, 4).map((f) => truncStr(typeof f === 'string' ? f : ((f && f.path) || '?'), 60)).join(', ');
-      return truncStr(`files=${files.length} [${names}${files.length > 4 ? ', ...' : ''}]`, 240);
-    }
-    case 'read_media':
-      return truncStr(`path="${truncStr(a.path || '', 140)}"`, 240);
-    case 'git_inspect': {
-      const extras = [];
-      if (a.staged) extras.push('staged');
-      if (a.ref) extras.push(`ref="${truncStr(a.ref, 40)}"`);
-      if (a.path) extras.push(`path="${truncStr(a.path, 80)}"`);
-      return truncStr(`action=${a.action || '?'}${extras.length ? ' ' + extras.join(' ') : ''}`, 240);
-    }
-    case 'read_command_output':
-      return truncStr(`outputId=${truncStr(a.outputId || '', 32)} stream=${a.stream || 'stdout'}${a.pattern ? ` pattern="${truncStr(a.pattern, 60)}"` : ''}`, 240);
-    case 'write_file': {
-      const bytes = typeof a.content === 'string' ? Buffer.byteLength(a.content, 'utf8') : 0;
-      return truncStr(`path="${truncStr(a.path || '', 140)}" (${bytes} bytes)`, 240);
-    }
-    case 'edit_file': {
-      if (Array.isArray(a.edits) && a.edits.length > 0) {
-        return truncStr(`path="${truncStr(a.path || '', 100)}" edits=${a.edits.length}`, 240);
-      }
-      return truncStr(`path="${truncStr(a.path || '', 100)}" target="${truncStr(a.target || '', 70)}"`, 240);
-    }
-    case 'get_file_info':
-      return truncStr(`path="${truncStr(a.path || '', 140)}"`, 240);
-    case 'apply_patch': {
-      const changes = Array.isArray(a.changes) ? a.changes : [];
-      const paths = changes.slice(0, 4).map((c) => {
-        if (!c) return '?';
-        return c.type === 'move' ? `${truncStr(c.path || '?', 35)}->${truncStr(c.toPath || '?', 35)}` : truncStr(c.path || '?', 70);
-      }).join(', ');
-      return truncStr(`changes=${changes.length} [${paths}${changes.length > 4 ? ', ...' : ''}]`, 240);
-    }
-    case 'run_command': {
-      const cwdPart = a.cwd ? ` cwd="${truncStr(a.cwd, 60)}"` : '';
-      return truncStr(`cmd="${truncStr(a.command || '', 140)}"${cwdPart}`, 240);
-    }
-    case 'workspace_info':
-      return '{}';
-    default:
-      try {
-        return truncStr(JSON.stringify(a), 180);
-      } catch (_) {
-        return '{}';
-      }
-  }
-}
-
-/**
- * Appends one JSON line to <stateDir>/mcp-audit.jsonl (best-effort, capped at 200 lines).
- */
-export function appendAuditEntry(stateDir, entry, maxLines = MAX_AUDIT_LINES) {
-  if (!stateDir || !entry || typeof entry !== 'object') return;
-  try {
-    const dir = path.resolve(stateDir);
-    fs.mkdirSync(dir, { recursive: true });
-    const auditFile = path.join(dir, 'mcp-audit.jsonl');
-    let lines = [];
-    if (fs.existsSync(auditFile)) {
-      const existing = fs.readFileSync(auditFile, 'utf8');
-      if (existing) lines = existing.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    }
-    lines.push(JSON.stringify(entry));
-    if (lines.length > maxLines) lines = lines.slice(lines.length - maxLines);
-    const tmpFile = `${auditFile}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-    try {
-      fs.writeFileSync(tmpFile, lines.join('\n') + '\n', 'utf8');
-      fs.renameSync(tmpFile, auditFile);
-    } catch (_) {
-      fs.writeFileSync(auditFile, lines.join('\n') + '\n', 'utf8');
-      try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (__) { /* ignore */ }
-    }
-  } catch (_) {
-    // Audit logging is best-effort and must never fail a tool call.
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1483,115 +1276,6 @@ export async function toolGitInspect(rootDir, args = {}, ctx = {}) {
     truncated,
     output,
   };
-}
-
-export function cleanupToolOutputDir(stateDir, { maxFiles = MAX_TOOL_OUTPUT_FILES, maxTotalBytes = MAX_TOOL_OUTPUT_TOTAL_BYTES } = {}) {
-  if (!stateDir) return;
-  const dir = path.join(path.resolve(stateDir), 'tool-output');
-  if (!fs.existsSync(dir)) return;
-  try {
-    const files = fs.readdirSync(dir, { withFileTypes: true })
-      .filter((d) => d.isFile() && /\.(stdout|stderr)\.log$/i.test(d.name))
-      .map((d) => {
-        const full = path.join(dir, d.name);
-        const st = fs.statSync(full);
-        return { full, mtimeMs: st.mtimeMs, size: st.size };
-      })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs); // newest first
-    let totalBytes = files.reduce((acc, f) => acc + f.size, 0);
-    while (files.length > maxFiles || (totalBytes > maxTotalBytes && files.length > 2)) {
-      const victim = files.pop();
-      if (!victim) break;
-      totalBytes -= victim.size;
-      try { fs.unlinkSync(victim.full); } catch (_) { /* ignore */ }
-    }
-  } catch (_) { /* best-effort */ }
-}
-
-export function readSpilledCommandOutput(stateDir, { outputId, stream = 'stdout', startLine, endLine, pattern, maxMatches } = {}) {
-  const id = typeof outputId === 'string' ? outputId.trim() : '';
-  if (!OUTPUT_ID_RE.test(id)) {
-    throw makeToolError('INVALID_ARGS', 'outputId must be a valid hex id returned by run_command');
-  }
-  const stName = String(stream || 'stdout').trim().toLowerCase();
-  if (stName !== 'stdout' && stName !== 'stderr') {
-    throw makeToolError('INVALID_ARGS', 'stream must be "stdout" or "stderr"');
-  }
-  if (!stateDir) {
-    throw makeToolError('OUTPUT_NOT_AVAILABLE', 'State directory is not configured for spilled command outputs');
-  }
-  const filePath = path.join(path.resolve(stateDir), 'tool-output', `${id}.${stName}.log`);
-  if (!fs.existsSync(filePath)) {
-    throw makeToolError('OUTPUT_NOT_FOUND', `Saved ${stName} log not found for outputId "${id}" (it may have been cleaned up)`);
-  }
-  const buf = fs.readFileSync(filePath);
-  const text = buf.toString('utf8');
-  const allLines = text === '' ? [] : text.split(/\r?\n/);
-  const totalLines = allLines.length;
-
-  if (typeof pattern === 'string' && pattern.length > 0) {
-    const cap = clampInt(maxMatches, 50, 1, 200);
-    let re;
-    try { re = new RegExp(pattern, 'i'); } catch (_) { re = new RegExp(escapeRegex(pattern), 'i'); }
-    const matches = [];
-    let truncated = false;
-    for (let i = 0; i < allLines.length; i++) {
-      const probe = allLines[i].length > 8000 ? allLines[i].slice(0, 8000) : allLines[i];
-      if (re.test(probe)) {
-        if (matches.length >= cap) { truncated = true; break; }
-        matches.push({ line: i + 1, text: allLines[i].length > 400 ? allLines[i].slice(0, 400) + '...' : allLines[i] });
-      }
-    }
-    return {
-      ok: true,
-      outputId: id,
-      stream: stName,
-      totalLines,
-      byteSize: buf.length,
-      pattern,
-      matches,
-      totalReturned: matches.length,
-      truncated,
-    };
-  }
-
-  const sLine = clampInt(startLine, 1, 1, Math.max(1, totalLines));
-  const reqEnd = endLine !== undefined && endLine !== null
-    ? clampInt(endLine, totalLines, sLine, Math.max(sLine, totalLines))
-    : totalLines;
-  const maxEnd = Math.min(totalLines, reqEnd, sLine + MAX_READ_LINES - 1);
-  const outLines = [];
-  let bytesUsed = 0;
-  let truncatedByBytes = false;
-  let actualEnd = sLine - 1;
-  for (let ln = sLine; ln <= maxEnd; ln++) {
-    const raw = allLines[ln - 1] ?? '';
-    const shown = raw.length > MAX_READ_LINE_CHARS ? raw.slice(0, MAX_READ_LINE_CHARS) + '... [line truncated]' : raw;
-    const formatted = `${ln}: ${shown}`;
-    const lineBytes = Buffer.byteLength(formatted, 'utf8') + (outLines.length > 0 ? 1 : 0);
-    if (bytesUsed + lineBytes > MAX_READ_OUTPUT_BYTES) {
-      truncatedByBytes = true;
-      break;
-    }
-    outLines.push(formatted);
-    bytesUsed += lineBytes;
-    actualEnd = ln;
-  }
-  return {
-    ok: true,
-    outputId: id,
-    stream: stName,
-    startLine: totalLines === 0 ? 0 : sLine,
-    endLine: totalLines === 0 ? 0 : actualEnd,
-    totalLines,
-    byteSize: buf.length,
-    truncated: truncatedByBytes || maxEnd < reqEnd,
-    content: outLines.join('\n'),
-  };
-}
-
-export function toolReadCommandOutput(_rootDir, args = {}, ctx = {}) {
-  return readSpilledCommandOutput(ctx && ctx.stateDir, args);
 }
 
 export function toolWriteFile(rootDir, args = {}, ctx = null) {
@@ -2443,324 +2127,6 @@ export function toolRunCommand(rootDir, args = {}, ctx = {}) {
   });
 }
 
-// ---------------------------------------------------------------------------
-// MCP tool schemas
-// ---------------------------------------------------------------------------
-
-const TOOL_DEFS = [
-  {
-    name: 'list_dir',
-    title: 'List Directory',
-    description:
-      'List files and directories inside the sandboxed workspace. Skips .git and node_modules, caps at 300 entries.',
-    annotations: { title: 'List Directory', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Relative or workspace-contained directory path (default ".").' },
-        depth: { type: 'integer', minimum: 1, maximum: 4, description: 'Maximum recursion depth (default 2, max 4).' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'search_files',
-    title: 'Search Files',
-    description:
-      'Search UTF-8 text files inside the workspace using a regex or literal substring pattern (runs in a worker thread with a timeout, default 3000ms). Supports include/exclude path globs, caseSensitive, literal, filesOnly, and contextLines (0-5 surrounding lines). Skips binary files, files >1MB, .git, node_modules and protected sensitive paths.',
-    annotations: { title: 'Search Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pattern: { type: 'string', minLength: 1, description: 'Regular expression (or literal substring fallback) to search for.' },
-        path: { type: 'string', description: 'Optional relative directory or file path to search within (default ".").' },
-        maxResults: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum matching lines to return (default 50, max 200).' },
-        include: { type: 'array', items: { type: 'string' }, description: 'Optional glob filters on relative paths to include (e.g. ["src/**/*.js", "*.md"]).' },
-        exclude: { type: 'array', items: { type: 'string' }, description: 'Optional glob filters on relative paths to exclude (e.g. ["dist/**", "*.lock"]).' },
-        caseSensitive: { type: 'boolean', description: 'Case-sensitive matching (default true).' },
-        literal: { type: 'boolean', description: 'Treat pattern as a literal string instead of a regular expression.' },
-        filesOnly: { type: 'boolean', description: 'Return only matching file paths instead of line matches.' },
-        contextLines: { type: 'integer', minimum: 0, maximum: 5, description: 'Include up to N lines of before/after context for each match (default 0).' },
-        timeoutMs: { type: 'integer', minimum: 100, maximum: 15000, description: 'Search time budget in ms (default 3000, max 15000).' },
-      },
-      required: ['pattern'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'find_files',
-    title: 'Find Files',
-    description:
-      'Find files by path glob or substring (case-insensitive) in a worker thread with a timeout. Supports *, ** and ?. A pattern without "/" matches basenames at any depth ("*.md" == "**/*.md"); use "src/*.js" for a specific directory. Supports exclude/maxDepth, skips .git, node_modules and protected sensitive paths. Returns up to 500 matches.',
-    annotations: { title: 'Find Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pattern: { type: 'string', minLength: 1, description: 'Path glob (e.g. "src/**/*.js", "*.md") or plain substring when no wildcard is present.' },
-        path: { type: 'string', description: 'Optional directory to search within (default ".").' },
-        maxResults: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum number of file paths to return (default 100, max 500).' },
-        exclude: { type: 'array', items: { type: 'string' }, description: 'Optional globs on relative paths to exclude (patterns without "/" match basenames at any depth).' },
-        maxDepth: { type: 'integer', minimum: 1, maximum: 32, description: 'Maximum directory depth to traverse (default 32, max 32).' },
-        timeoutMs: { type: 'integer', minimum: 100, maximum: 15000, description: 'Find timeout budget in ms (default 3000, max 15000).' },
-      },
-      required: ['pattern'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'read_file',
-    title: 'Read File',
-    description:
-      'Read lines from a text file inside the workspace (1-based inclusive line numbers, capped at 800 lines or 64KB; lines longer than 2000 characters are truncated with a marker). Returns raw-byte sha256, byteSize and validUtf8; feed sha256 into expectedSha256 before writing. truncated=true covers line/byte/range truncation and reports truncatedReason(s).',
-    annotations: { title: 'Read File', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
-        startLine: { type: 'integer', minimum: 1, description: '1-based start line number (default 1).' },
-        endLine: { type: 'integer', minimum: 1, description: '1-based inclusive end line number.' },
-      },
-      required: ['path'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'read_many_files',
-    title: 'Read Multiple Files',
-    description:
-      'Batch-read up to 20 workspace text files in a single round-trip with a shared byte budget (default 128KB, max 192KB). Returns per-file line-numbered content and raw-byte sha256; individual errors do not fail the rest of the batch. Prefer this over repeated read_file calls when inspecting multiple files.',
-    annotations: { title: 'Read Multiple Files', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        files: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 20,
-          description: 'List of files (with optional line ranges) to read.',
-          items: {
-            type: 'object',
-            properties: {
-              path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
-              startLine: { type: 'integer', minimum: 1, description: 'Optional 1-based start line.' },
-              endLine: { type: 'integer', minimum: 1, description: 'Optional 1-based inclusive end line.' },
-            },
-            required: ['path'],
-            additionalProperties: false,
-          },
-        },
-        maxTotalBytes: { type: 'integer', minimum: 4096, maximum: 196608, description: 'Shared byte budget across all files (default 131072, max 196608).' },
-      },
-      required: ['files'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'read_media',
-    title: 'Read Image / Media',
-    description:
-      'Read a local image/visual asset (.png, .jpg, .jpeg, .webp, .gif, .svg, up to 4MB) inside the workspace and return it as a multimodal image block (or UTF-8 XML for SVG) so Web AI can inspect screenshots, diagrams, and UI assets directly.',
-    annotations: { title: 'Read Image / Media', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', minLength: 1, description: 'Image file path inside the workspace.' },
-      },
-      required: ['path'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'get_file_info',
-    title: 'Get File Info',
-    description:
-      'Return metadata for a workspace path: type (file/directory), size, mtime, and SHA-256 for files up to 20MB. Use the SHA-256 as expectedSha256 for replace/delete changes in apply_patch.',
-    // (metadata fields include mode, modeOctal, hardLinks, birthtime, validUtf8 when readable)
-    annotations: { title: 'Get File Info', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', minLength: 1, description: 'File or directory path inside the workspace.' },
-      },
-      required: ['path'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'git_inspect',
-    title: 'Inspect Git Repository',
-    description:
-      'Safely inspect Git repository state in readonly/write/full mode without exposing .git internals or requiring shell access. Supports fixed read-only actions: status (branch & modified files), diff (unstaged/staged diff), log (recent commits), and show (commit details). Sensitive file paths and their diffs are automatically redacted.',
-    annotations: { title: 'Inspect Git Repository', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['status', 'diff', 'log', 'show'], description: 'Read-only Git operation to run.' },
-        staged: { type: 'boolean', description: 'For diff: inspect staged (--staged) changes instead of working tree changes.' },
-        statOnly: { type: 'boolean', description: 'For diff/show: return compact --stat summary instead of full patch.' },
-        ref: { type: 'string', description: 'Optional git ref/commit/range (e.g. "HEAD~1", "main..HEAD") for log, diff, or show.' },
-        path: { type: 'string', description: 'Optional workspace-relative path to scope the inspection.' },
-        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'For log: number of recent commits to return (default 15, max 50).' },
-      },
-      required: ['action'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'write_file',
-    title: 'Write File',
-    description:
-      'Create or overwrite a UTF-8 file inside the workspace (automatically creates parent directories). Only available in write/full mode. expectedSha256 is the raw-byte SHA-256 from read_file/get_file_info; overwriting an existing non-UTF-8/binary file requires it.',
-    annotations: { title: 'Write File', readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
-        content: { type: 'string', description: 'Full UTF-8 file content to write.' },
-        expectedSha256: { type: 'string', description: 'Optional raw-byte SHA-256 of the current file (from read_file/get_file_info) to guard against overwriting newer changes.' },
-        dryRun: { type: 'boolean', description: 'Validate and preview diff without writing to disk.' },
-      },
-      required: ['path', 'content'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'edit_file',
-    title: 'Edit File',
-    description:
-      'Perform one or more exact string replacements in a valid UTF-8 file inside the workspace (non-UTF-8 files are refused with NOT_VALID_UTF8). Supply either target+replacement OR edits:[{target,replacement,replaceAll?}] (up to 30 sequential hunks applied atomically). Each target must match EXACTLY ONCE by default; set replaceAll: true for every occurrence. LF targets match CRLF files while preserving each untouched line ending. dryRun:true validates/diffs without writing. Only available in write/full mode.',
-    annotations: { title: 'Edit File', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
-        target: { type: 'string', minLength: 1, description: 'Exact existing text to replace (for single-hunk edit).' },
-        replacement: { type: 'string', description: 'Replacement text (for single-hunk edit).' },
-        replaceAll: { type: 'boolean', description: 'Replace every occurrence instead of requiring a unique match (default false).' },
-        edits: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 30,
-          description: 'Multiple sequential replacements in the same file (use instead of target/replacement).',
-          items: {
-            type: 'object',
-            properties: {
-              target: { type: 'string', minLength: 1, description: 'Exact existing text to replace.' },
-              replacement: { type: 'string', description: 'Replacement text.' },
-              replaceAll: { type: 'boolean', description: 'Replace every occurrence of this hunk (default false).' },
-            },
-            required: ['target', 'replacement'],
-            additionalProperties: false,
-          },
-        },
-        expectedSha256: { type: 'string', description: 'Optional raw-byte SHA-256 of the current file (from read_file/get_file_info) to guard against stale edits.' },
-        dryRun: { type: 'boolean', description: 'Validate and return diff/hashes without writing to disk.' },
-      },
-      required: ['path'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'apply_patch',
-    title: 'Apply Multi-File Patch',
-    description:
-      'Apply a structured multi-file patch in write/full mode: up to 50 create/replace/delete/move changes. All changes are validated first; replace supports single oldText/newText OR edits:[{oldText,newText}] for multiple non-adjacent hunks in one file; move renames/relocates text or binary files atomically via toPath; optional raw-byte expectedSha256 prevents stale writes (not allowed for create); failed applies are rolled back automatically. dryRun:true validates without writing. Prefer this over many edit_file calls for multi-file edits.',
-    annotations: { title: 'Apply Multi-File Patch', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        changes: {
-          type: 'array',
-          minItems: 1,
-          maxItems: 50,
-          items: {
-            type: 'object',
-            properties: {
-              type: { type: 'string', enum: ['create', 'replace', 'delete', 'move'] },
-              path: { type: 'string', minLength: 1, description: 'File path inside the workspace.' },
-              toPath: { type: 'string', minLength: 1, description: 'Destination path inside the workspace (required for move).' },
-              content: { type: 'string', description: 'Full content for create.' },
-              oldText: { type: 'string', minLength: 1, description: 'Exact text to replace (must occur exactly once) for replace.' },
-              newText: { type: 'string', description: 'Replacement text for replace.' },
-              edits: {
-                type: 'array',
-                minItems: 1,
-                maxItems: 30,
-                description: 'Multiple sequential {oldText, newText} hunks for a single replace entry.',
-                items: {
-                  type: 'object',
-                  properties: {
-                    oldText: { type: 'string', minLength: 1 },
-                    newText: { type: 'string' },
-                  },
-                  required: ['oldText', 'newText'],
-                  additionalProperties: false,
-                },
-              },
-              expectedSha256: { type: 'string', description: 'Optional raw-byte SHA-256 of the current file for replace/delete/move (not allowed for create).' },
-            },
-            required: ['type', 'path'],
-            additionalProperties: false,
-          },
-        },
-        dryRun: { type: 'boolean', description: 'Validate all changes and return planned hashes/diff preview without touching disk.' },
-      },
-      required: ['changes'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'run_command',
-    title: 'Run Shell Command',
-    description:
-      'Execute a shell command with the workspace as working directory (default timeout 30s, max 120s). Output shows at most 16KB head + 16KB tail per stream; when truncated, pass the returned outputId to read_command_output to inspect or search the full log (up to 2MB per stream). On timeout the whole process tree is terminated. Only available in full mode. Commands run with your user privileges: the working directory is constrained, the process is NOT sandboxed.',
-    annotations: { title: 'Run Shell Command', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        command: { type: 'string', minLength: 1, description: 'Shell command to execute.' },
-        cwd: { type: 'string', description: 'Optional working directory inside the workspace (default ".").' },
-        timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: 'Command timeout in milliseconds (default 30000, max 120000).' },
-      },
-      required: ['command'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'read_command_output',
-    title: 'Read Command Output',
-    description:
-      'Read or search the full spilled stdout/stderr log saved by a previous run_command call using its outputId. Solves sandbox restrictions on reading state-directory log paths directly. Only available in full mode.',
-    annotations: { title: 'Read Command Output', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: {
-      type: 'object',
-      properties: {
-        outputId: { type: 'string', minLength: 8, description: 'The outputId returned by run_command.' },
-        stream: { type: 'string', enum: ['stdout', 'stderr'], description: 'Which stream log to inspect (default "stdout").' },
-        startLine: { type: 'integer', minimum: 1, description: '1-based start line (when reading a range).' },
-        endLine: { type: 'integer', minimum: 1, description: '1-based inclusive end line.' },
-        pattern: { type: 'string', description: 'Optional regex/text filter to search matching lines inside the full output.' },
-        maxMatches: { type: 'integer', minimum: 1, maximum: 200, description: 'Maximum matching lines when pattern is specified (default 50).' },
-      },
-      required: ['outputId'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'workspace_info',
-    title: 'Get Workspace Info',
-    description: 'Return the workspace root, current permission mode, and available tools.',
-    annotations: { title: 'Get Workspace Info', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-];
-
-const TOOL_NAMES_BY_MODE = {
-  readonly: ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'workspace_info'],
-  write: ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'workspace_info'],
-  full: ['list_dir', 'search_files', 'find_files', 'read_file', 'read_many_files', 'read_media', 'get_file_info', 'git_inspect', 'write_file', 'edit_file', 'apply_patch', 'run_command', 'read_command_output', 'workspace_info'],
-};
-
 /**
  * Resolves and validates a workspace root directory (absolute or ~-prefixed).
  */
@@ -2800,6 +2166,7 @@ export function createWorkspaceTools({
   workspaceDir,
   mode: initialMode = 'readonly',
   stateDir,
+  slotId = 'main',
   log = () => {},
   allowSensitive: initialAllowSensitive = false,
   sandbox: initialSandbox = true,
@@ -3095,6 +2462,7 @@ export function createWorkspaceTools({
         id: auditId,
         ts: Date.now(),
         tool: String(name || ''),
+        slotId: typeof slotId === 'string' && slotId.trim() ? slotId.trim() : 'main',
         workspace: callRoot,
         mode: effMode,
         argsSummary,
@@ -3285,11 +2653,4 @@ export function createWorkspaceTools({
     execute,
     auditFile: stateDir ? path.join(path.resolve(stateDir), 'mcp-audit.jsonl') : null,
   };
-}
-
-export function getBlockedCommandRules() {
-  return BLOCKED_COMMAND_PATTERNS.map((p) => ({
-    reason: p.reason,
-    pattern: p.re.source,
-  }));
 }

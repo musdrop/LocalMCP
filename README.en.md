@@ -4,6 +4,7 @@
 
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](package.json)
+[![CI](https://github.com/musdrop/LocalMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/musdrop/LocalMCP/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > **Zero-dependency Local MCP Public Gateway & Governance Hub.**
@@ -30,8 +31,8 @@ Even as desktop AI apps add native local folder access, a **desktop local-folder
 ## Key Features
 
 - **Zero External Dependencies**: Pure Node.js ≥ 20 with zero npm dependencies; consistent behavior across Windows, macOS, and Linux.
-- **Any Local MCP to Public HTTPS + Multi-Slot Routing**: Proxy external **Streamable HTTP / Stdio MCP** servers, paste standard Cursor / Claude Desktop / VS Code **`mcpServers` JSON** to batch-import parallel routing slots (`/r/<slot>/mcp` with RFC 9728 path-scoped OAuth), and hot-mount up to 16 independent servers behind one tunnel without restarting.
-- **Unified Gateway Governance**: Protocol-level read-only guardrail (`readOnlyOnly`), client annotation policy (`upstream` / `relax_non_destructive` / `force_readonly_hint` + `readOnlyHintTools` allowlist), per-tool search/filter toggles, **local-panel Human-in-the-Loop approval**, per-client `maxMode` caps, audit logs, and one-click kill-switch.
+- **Any Local MCP to Public HTTPS + Multi-Slot Routing**: Proxy external **Streamable HTTP / Stdio MCP** servers (with runtime `${ENV_VAR}` / `${ENV_VAR:-default}` expansion, Stdio `stderr` diagnostics, and exponential-backoff auto-restart), batch-import `mcpServers` JSON via the Admin Console or `localmcp import` into parallel slots (`/r/<slot>/mcp` with RFC 9728 path-scoped OAuth), and export client JSON in one click.
+- **Unified Gateway Governance**: Protocol-level read-only guardrail (`readOnlyOnly`), client annotation policy (`upstream` / `relax_non_destructive` / `force_readonly_hint` + main & per-slot `readOnlyHintTools` allowlists), per-slot tool catalog & toggles, **local-panel Human-in-the-Loop approval**, per-client `maxMode` caps, slot-filterable audit logs, and one-click kill-switch.
 - **Control Plane / Data Plane Separation**: The local Web Admin Console is pinned to loopback (`127.0.0.1:18765`), while the MCP server runs independently (`127.0.0.1:8766`). Tunnels and `frpc` forward only the MCP port — the admin panel is never exposed publicly and stays online when you start, stop, or reconfigure MCP.
 - **Flexible Public Publishing**: Zero-config tunnels out of the box (Cloudflare Quick Tunnel with `localhost.run` SSH fallback), first-class **Tailscale Funnel (free permanent `.ts.net` HTTPS domain)**, and self-hosted FRP / Caddy / Nginx reverse proxies (with OAuth public Origin locking, live config snippet generator, and one-click reachability & isolation self-check).
 - **Bundled Workspace Kernel (14 Tools)**: Safe-by-default `readonly` mode with path sandboxing and sensitive-path filtering; includes `read_many_files`, `read_media`, `git_inspect`, `read_command_output`, raw-byte SHA-256 optimistic locking, and **automatic pre-write snapshots with one-click rollback**.
@@ -84,7 +85,7 @@ Upon startup, the terminal prints your local Admin Console URL, Owner Token, and
 
 ```text
 ========================================================================
-  LocalMCP v0.3.0 — Local Admin Console + MCP Server
+  LocalMCP v0.4.0 — Local Admin Console + MCP Server
 ========================================================================
   Admin Console : http://127.0.0.1:18765/panel#token=<Persistent Admin Token>
   Bookmark URL  : http://127.0.0.1:18765/panel (Admin Token persisted)
@@ -183,6 +184,8 @@ Both layers operate independently. Turning either off displays prominent warning
 | `localmcp [options]` / `localmcp panel` | Default: start the local Web Admin Console only (MCP on standby) |
 | `localmcp start [options]` / `localmcp --start` | Start the Admin Console and immediately start the MCP server |
 | `localmcp daemon <start\|stop\|status\|logs>` | Run the Admin Console + MCP server detached in the background |
+| `localmcp autostart <on\|off\|status> [--panel-only]` | Enable, disable, or inspect cross-platform user login autostart (Windows Registry / macOS LaunchAgent / Linux systemd) |
+| `localmcp import <mcp.json> [--overwrite] [--dry-run]` | Batch-import Cursor / Claude Desktop / VS Code `mcpServers` JSON into routing slots |
 | `localmcp mcp <start\|stop\|restart>` | Control the MCP server inside a running LocalMCP host |
 | `localmcp pause` / `resume` / `kill` | Pause/resume MCP without dropping tunnels, or trigger emergency Kill Switch |
 | `localmcp status [--json]` | Show live panel port, MCP status, workspace, mode, tools, and public URL |
@@ -196,7 +199,7 @@ Both layers operate independently. Turning either off displays prominent warning
 ## Testing
 
 ```bash
-# Run 80 offline automated tests (on Windows: 79 pass + 1 POSIX-only skip)
+# Run the offline automated test suite
 npm test
 
 # End-to-end public tunnel smoke test (requires internet, excluded from npm test)
@@ -212,14 +215,16 @@ src/
   config.mjs         # Persistent config.json, validation, config generator & admin-token.txt
   app.mjs            # Compatibility entry (exports startLocalMcpHost & legacy startLocalMcp)
   server.mjs         # Streamable HTTP MCP router (incl. 2026-07-28 minimal compat) & auth
-  tools.mjs          # 14 workspace tools, 2-layer protection, atomic writes, approval & audit
+  tools.mjs          # 14 workspace tools facade, 2-layer protection, atomic writes & approval
+  tools/             # Modularized tool schemas (definitions), shared rules (common) & audit/output helpers (audit)
+  kernel.mjs         # Pluggable external MCP kernel (Streamable HTTP/SSE & Stdio + governance)
+  autostart.mjs      # Cross-platform user-level autostart manager (Windows / macOS / Linux)
   snapshots.mjs      # Bounded pre-write snapshots & conflict-checked one-click rollback
   oauth.mjs          # Zero-dependency OAuth 2.0 server (Origin lock, one-click approval, client caps)
   tunnel.mjs         # cloudflared, Tailscale Funnel, and localhost.run SSH tunnel managers
   supervisor.mjs     # Tunnel supervisor (health check, exponential backoff, manual reconnect)
   admin.mjs          # Loopback-only Admin API & strict-CSP static asset server
   ui/                # 7-view zero-dependency Web Admin Console frontend
-  panel.mjs          # Legacy single-file embedded panel
   runtime.mjs        # runtime.json local session state
   client.mjs         # Loopback Admin API client for CLI subcommands
   search-worker.mjs  # worker_threads entry for search_files / find_files

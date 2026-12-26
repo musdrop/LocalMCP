@@ -6,15 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 - **Pluggable MCP Kernel architecture (`src/kernel.mjs`)**: LocalMCP remains an out-of-the-box local workspace MCP server by default (`kernel.type = 'builtin'`), while also supporting external **Streamable HTTP** (`json` & `text/event-stream` SSE) and **Stdio** MCP upstreams with zero external dependencies.
+- **Multi-slot parallel routing (`/r/<slot>/mcp`) & per-slot tool governance**: Hot-mount up to 16 independent built-in/HTTP/Stdio MCP slots behind one tunnel with RFC 9728 path-scoped OAuth discovery, per-slot tool catalog inspection (`GET /api/slots/:id/tools`), search/filter toggles, and `readOnlyHintTools` allowlists (`src/ui/views/slots.js`).
+- **Stdio diagnostics & resilience**: Capture rolling `recentStderr` tail lines for Stdio upstreams and automatically reconnect crashed Stdio servers with bounded exponential backoff (`1s → 2s → 4s → ... → 30s`).
+- **One-click client JSON import & export**:
+  - Paste standard Cursor / Claude Desktop / VS Code `mcpServers` JSON in the Admin Console or run `localmcp import <mcp.json> [--overwrite] [--dry-run] [--json]` from CLI.
+  - Export live LocalMCP slots as ready-to-paste `mcpServers` JSON in the Admin Console (`buildClientExportJson`).
+- **Runtime `${ENV_VAR}` & `${ENV_VAR:-default}` placeholder expansion**: Reference host environment variables safely in external HTTP/Stdio configs (`url`, `bearerToken`, `headers`, `command`, `args`, `cwd`, `env`); `sanitizeConfigForExport` preserves pure `${VAR}` placeholders while still redacting literal secrets.
+- **Cross-platform user autostart (`src/autostart.mjs`)**: Zero-dependency `localmcp autostart <on|off|status> [--panel-only] [--json]` supporting Windows Registry (`HKCU\...\Run`), macOS LaunchAgent (`~/Library/LaunchAgents`), and Linux `systemd --user`.
+- **Slot-tagged audit logs**: Every audit record now tags `slotId` (`main` or slot ID), with `GET /api/audit?slot=<id>` filtering and a Slot filter dropdown + badge in the Logs & Audit view.
 - **Layered Gateway vs Kernel-Native Governance**:
   - Gateway-wide controls (`readOnlyOnly` via `annotations.readOnlyHint`, dynamic per-tool toggles, optional LocalMCP HITL approval with `'upstream'` delegation mode to prevent double popups with DSH, unified JSONL audit, live abort, and Kill Switch) work across every kernel.
   - Built-in workspace-only protections (path sandbox, sensitive file filter, pre-write snapshots, blocked command rules) automatically hide when running an external kernel so no misleading controls appear.
   - Added `POST /api/kernel/test` (live upstream handshake & tool preview) and `POST /api/kernel/refresh` endpoints, plus quick presets for DSH Session Bridge and `dsh --profile cua-mcp`.
 - **Bundled DeepSeek Harness plugin (`dsh-plugin/`, `localmcp-dsh-session-bridge`)**:
   - Zero-dependency, installable DSH Host + Client bundle that exposes an active DSH session's live tools (`ctx.tools.getAll` + `ctx.tools.execute` with image attachment forwarding) over a loopback Streamable HTTP MCP endpoint (`127.0.0.1:19876/mcp`).
-  - Includes `/localmcp` slash commands (`status`/`bind`/`auto`/`unbind`/`token`/`rotate`) and a collapsible composer dock widget to hot-switch the bound DSH session without reconfiguring Web AI connectors.
+  - Multi-session shared pool with `session_info`, `session_handoff`, `session_history`, and `session_sync` bidirectional handoff plus composer quick-toggle UI and one-click credential detection (`GET /api/dsh/detect`).
+- **Cross-platform CI matrix (`.github/workflows/ci.yml`)**: Automated Node 20/22 tests on Ubuntu, Windows, and macOS plus syntax, CLI, and `npm pack --dry-run` smoke checks.
+
+### Changed
+- Removed legacy single-file `src/panel.mjs`; `/panel` now always serves the modular strict-CSP Admin Console (`src/ui/index.html`).
+- Split `src/tools.mjs` into cohesive submodules under `src/tools/` (`common.mjs`, `definitions.mjs`, `audit.mjs`) while keeping `src/tools.mjs` as a 100%-compatible facade.
 
 ## [0.3.0] - 2026-12-25
 

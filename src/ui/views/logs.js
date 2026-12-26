@@ -31,6 +31,12 @@ export function renderLogsView(root, ctx) {
   const bodyHost = el('div', { className: 'stack' });
 
   // Tab 1: Audit
+  const configuredSlots = Array.isArray(ctx.status.slots) ? ctx.status.slots : [];
+  const slotFilter = el('select', null,
+    el('option', { value: '', text: '全部槽位' }),
+    el('option', { value: 'main', text: '主内核 (main)' }),
+    ...configuredSlots.map((s) => el('option', { value: s.id, text: `槽位：${s.label || s.id} (${s.id})` }))
+  );
   const toolFilter = el('select', null,
     el('option', { value: '', text: '全部工具' }),
     ...(ctx.status.allToolNames || []).map((name) => el('option', { value: name, text: name }))
@@ -63,7 +69,12 @@ export function renderLogsView(root, ctx) {
         } : null,
       },
         el('td', { className: 'mono cell-nowrap', text: formatTime(item.ts) }),
-        el('td', { className: 'mono cell-nowrap', text: item.tool || '—' }),
+        el('td', { className: 'mono cell-nowrap' },
+          el('span', { text: item.tool || '—' }),
+          item.slotId && item.slotId !== 'main'
+            ? el('span', { className: 'pill', style: 'margin-left:6px', text: item.slotId })
+            : null
+        ),
         el('td', { className: 'cell-nowrap muted-sm', text: item.clientName || (item.authType === 'owner' ? 'Owner' : '—') }),
         el('td', { className: 'cell-nowrap', text: item.mode || '—' }),
         el('td', null,
@@ -137,6 +148,7 @@ export function renderLogsView(root, ctx) {
 
   async function loadAudit() {
     const qs = new URLSearchParams({ limit: '100' });
+    if (slotFilter.value) qs.set('slot', slotFilter.value);
     if (toolFilter.value) qs.set('tool', toolFilter.value);
     if (okFilter.value) qs.set('ok', okFilter.value);
     if (qInput.value.trim()) qs.set('q', qInput.value.trim());
@@ -240,6 +252,7 @@ export function renderLogsView(root, ctx) {
     if (activeTab === 'audit') {
       bodyHost.replaceChildren(
         el('div', { className: 'filter-bar' },
+          el('div', { className: 'field' }, slotFilter),
           el('div', { className: 'field' }, toolFilter),
           el('div', { className: 'field' }, okFilter),
           el('div', { className: 'field' },
@@ -299,6 +312,7 @@ export function renderLogsView(root, ctx) {
   tabSnapshots.addEventListener('click', () => switchTab('snapshots'));
   tabHost.addEventListener('click', () => switchTab('host'));
   tabTunnel.addEventListener('click', () => switchTab('tunnel'));
+  slotFilter.addEventListener('change', loadAudit);
   toolFilter.addEventListener('change', loadAudit);
   okFilter.addEventListener('change', loadAudit);
   sourceFilter.addEventListener('change', loadHostLogs);
@@ -306,7 +320,7 @@ export function renderLogsView(root, ctx) {
 
   activeLogsAuditListener = (e) => {
     if (activeTab !== 'audit' || !e || !e.detail) return;
-    if (toolFilter.value || okFilter.value || qInput.value.trim()) return;
+    if (slotFilter.value || toolFilter.value || okFilter.value || qInput.value.trim()) return;
     auditEntries = [e.detail, ...auditEntries.filter((x) => x.id !== e.detail.id)].slice(0, 100);
     renderAuditTable();
   };

@@ -53,7 +53,7 @@ test('startLocalMcp boots without a tunnel, persists the Owner Token and closes 
     tunnel: 'none',
   });
   try {
-    assert.equal(VERSION, '0.3.0');
+    assert.equal(VERSION, '0.4.0');
     assert.ok(first.info.port > 0);
     assert.equal(first.info.mode, 'readonly');
     assert.equal(first.tunnel.skipped, true);
@@ -67,7 +67,7 @@ test('startLocalMcp boots without a tunnel, persists the Owner Token and closes 
     assert.equal(first.info.dashboardUrl.includes(adminToken), true);
     const panelRes = await fetch(first.info.dashboardUrl);
     assert.equal(panelRes.status, 200);
-    assert.match(await panelRes.text(), /工作区隧道控制台/);
+    assert.match(await panelRes.text(), /LocalMCP/);
 
     const statusRes = await fetch(`${first.info.baseUrl}/api/status`, { headers: { 'x-localmcp-admin': adminToken } });
     assert.equal(statusRes.status, 200);

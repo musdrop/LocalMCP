@@ -4,6 +4,7 @@
 
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](package.json)
+[![CI](https://github.com/musdrop/LocalMCP/actions/workflows/ci.yml/badge.svg)](https://github.com/musdrop/LocalMCP/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > **把你的本地电脑工作区变成一个公网 MCP 服务，直接交给网页版 AI（Gemini / ChatGPT / Claude）操作干活。**
@@ -31,8 +32,8 @@
 ## 核心特性
 
 - **开箱即用、零外部依赖**：纯 Node.js ≥ 20 原生实现，无任何 npm 依赖，Windows / macOS / Linux 行为一致。
-- **任意本地 MCP 一键公网化 + 多槽位路由**：支持直接挂载外部 **Streamable HTTP / Stdio MCP**，支持粘贴 Cursor / Claude Desktop / VS Code 的 **`mcpServers` JSON 一键批量导入**为并行路由插槽（`/r/<slot>/mcp` + RFC 9728 路径级 OAuth），在同一条隧道下热挂载最多 16 个独立服务，无需重启 MCP。
-- **统一网关安全治理**：提供协议级只读护栏（`readOnlyOnly`）、客户端注解策略（`upstream` / `relax_non_destructive` / `force_readonly_hint` + `readOnlyHintTools` 白名单）、单工具搜索/筛选与开关、**本地面板实时人工审批**、按客户端最高权限上限（`maxMode`）、完整审计日志与一键熔断。
+- **任意本地 MCP 一键公网化 + 多槽位路由**：支持直接挂载外部 **Streamable HTTP / Stdio MCP**（支持 `${ENV_VAR}` / `${ENV_VAR:-default}` 运行时环境变量占位符、Stdio `stderr` 实时诊断与指数退避崩溃自动重启），支持网页端与 CLI（`localmcp import`）批量导入 `mcpServers` JSON 为并行路由插槽（`/r/<slot>/mcp` + RFC 9728 路径级 OAuth），并支持一键导出客户端配置 JSON。
+- **统一网关安全治理**：提供协议级只读护栏（`readOnlyOnly`）、客户端注解策略（`upstream` / `relax_non_destructive` / `force_readonly_hint` + 主内核与分槽位 `readOnlyHintTools` 白名单）、分槽位工具清单检索与单工具开关、**本地面板实时人工审批**、按客户端最高权限上限（`maxMode`）、按槽位筛选的审计日志与一键熔断。
 - **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 独立监听（默认 `127.0.0.1:8766`）；公网仅转发 MCP 端口，管理面板永不暴露公网，启停或重启 MCP 时后台不断线。
 - **灵活的公网发布**：默认零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），一等支持 **Tailscale Funnel（免费永久固定 `.ts.net` HTTPS 域名）** 与自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
 - **内置本地工作区内核（14 工具）**：面向手机/网页端等无本地目录能力的远端 AI，默认 `readonly` + 路径沙箱 + 敏感路径过滤；提供批量读取 `read_many_files`、多模态看图 `read_media`、只读 `git_inspect`、长日志续读 `read_command_output`、raw-byte SHA-256 乐观锁与**写前自动快照回滚**。
@@ -86,7 +87,7 @@ node src/cli.mjs mcp start
 
 ```text
 ========================================================================
-  LocalMCP v0.3.0 — 本地管理后台 + MCP 服务
+  LocalMCP v0.4.0 — 本地管理后台 + MCP 服务
 ========================================================================
   管理后台    : http://127.0.0.1:18765/panel#token=<持久化 Admin Token>
   收藏夹地址  : http://127.0.0.1:18765/panel（Admin Token 已持久化保存）
@@ -185,6 +186,8 @@ node src/cli.mjs mcp start
 | `localmcp [选项]` / `localmcp panel` | 默认命令：仅启动本地 Web 管理后台（MCP 待机） |
 | `localmcp start [选项]` / `localmcp --start` | 启动管理后台并立即拉起 MCP 服务 |
 | `localmcp daemon <start\|stop\|status\|logs>` | 后台无窗口常驻运行管理后台与 MCP 服务 |
+| `localmcp autostart <on\|off\|status> [--panel-only]` | 开启/关闭/查看跨平台用户级开机自启（Windows 注册表 / macOS LaunchAgent / Linux systemd） |
+| `localmcp import <mcp.json> [--overwrite] [--dry-run]` | 从 Cursor / Claude Desktop / VS Code 的 `mcpServers` JSON 批量导入路由插槽 |
 | `localmcp mcp <start\|stop\|restart>` | 远程启停或重启后台中的 MCP 服务 |
 | `localmcp pause` / `resume` / `kill` | 暂停/恢复 MCP（不断开托管隧道），或触发紧急熔断（中止在途任务并降级只读） |
 | `localmcp status [--json]` | 查看实例实时状态（面板端口、MCP 状态、工作区、模式、公网地址） |
@@ -213,7 +216,7 @@ node src/cli.mjs mcp start
 ## 测试与验证
 
 ```bash
-# 运行 85 项离线自动化测试（Windows：84 通过 + 1 项 POSIX 专属跳过）
+# 运行全套离线自动化测试
 npm test
 
 # 真实公网隧道端到端冒烟测试（需联网，不随 npm test 运行）
@@ -229,15 +232,16 @@ src/
   config.mjs         # config.json 持久化、校验、配置生成器与持久化 admin-token.txt
   app.mjs            # 兼容入口（导出 startLocalMcpHost 及旧版 startLocalMcp）
   server.mjs         # Streamable HTTP MCP 路由（含 2026-07-28 最小兼容）与鉴权
-  tools.mjs          # 14 个工作区工具、双层防护、原子写、SHA-256 乐观锁、审批钩子与审计
+  tools.mjs          # 14 个工作区工具门面、双层防护、原子写、SHA-256 乐观锁与审批钩子
+  tools/             # 拆分后的工具定义（definitions）、公共规则（common）与审计/日志（audit）模块
   kernel.mjs         # 可插拔外部 MCP 内核（零依赖 Streamable HTTP/SSE & Stdio 客户端 + 协议级治理）
+  autostart.mjs      # 跨平台用户级开机自启管理（Windows / macOS / Linux）
   snapshots.mjs      # 写前自动文件快照与冲突检测一键回滚引擎
   oauth.mjs          # 零依赖 OAuth 2.0 授权服务器（Origin 锁定、客户端管理与吊销）
   tunnel.mjs         # cloudflared 与 localhost.run SSH 隧道管理器
   supervisor.mjs     # 隧道监督器（存活探测、指数退避重试、手动重连）
   admin.mjs          # 控制面回环 Admin API 与严格 CSP 静态资源路由
   ui/                # 7 视图零依赖 Web 管理后台前端
-  panel.mjs          # 兼容旧嵌入式模式的单文件管理面板
   runtime.mjs        # runtime.json 本地运行会话管理
   client.mjs         # CLI 使用的回环 Admin API 客户端
   search-worker.mjs  # search_files / find_files 的 worker_threads 入口

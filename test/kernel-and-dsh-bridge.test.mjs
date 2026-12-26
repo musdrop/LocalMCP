@@ -1651,3 +1651,110 @@ test('CLI localmcp import supports --dry-run, adds slots, and skips/overwrites c
   const out3 = JSON.parse(run3.stdout);
   assert.equal(out3.updated.length, 2);
 });
+
+test('env placeholder expansion works at runtime and survives sanitizeConfigForExport', async () => {
+  const { resolveEnvPlaceholders, resolveEnvMap } = await import('../src/kernel.mjs');
+  const fakeEnv = { API_KEY: 'sk-live-123', EMPTY_VAR: '' };
+
+  assert.equal(resolveEnvPlaceholders('Bearer ${API_KEY}', fakeEnv), 'Bearer sk-live-123');
+  assert.equal(resolveEnvPlaceholders('${MISSING:-fallback-val}', fakeEnv), 'fallback-val');
+  assert.equal(resolveEnvPlaceholders('${EMPTY_VAR:-default-when-empty}', fakeEnv), 'default-when-empty');
+  assert.equal(resolveEnvPlaceholders('${MISSING_NO_DEFAULT}', fakeEnv), '');
+  assert.deepEqual(
+    resolveEnvMap({ TOKEN: '${API_KEY}', PORT: '${PORT:-8080}' }, fakeEnv),
+    { TOKEN: 'sk-live-123', PORT: '8080' },
+  );
+
+  const cfg = mergeConfigPatch(createDefaultConfig(), {
+    kernel: {
+      type: 'http',
+      http: { url: 'http://127.0.0.1:9999/mcp', bearerToken: '${API_KEY}' },
+      stdio: { command: 'node', args: ['srv.js'], env: { SECRET_TOKEN: 'raw-secret', REF_TOKEN: '${API_KEY}' } },
+    },
+    slots: [
+      {
+        id: 's1',
+        label: 'S1',
+        kernel: {
+          type: 'http',
+          http: { url: 'http://127.0.0.1:9998/mcp', bearerToken: '${SLOT_KEY:-dev}' },
+        },
+      },
+    ],
+  });
+  const exported = sanitizeConfigForExport(cfg);
+  assert.equal(exported.kernel.http.bearerToken, '${API_KEY}');
+  assert.equal(exported.kernel.stdio.env.SECRET_TOKEN, undefined);
+  assert.equal(exported.kernel.stdio.env.REF_TOKEN, '${API_KEY}');
+  assert.equal(exported.slots[0].kernel.http.bearerToken, '${SLOT_KEY:-dev}');
+});
+
+test('autostart artifact generator produces valid Windows, macOS, and Linux configs', async () => {
+  const { buildAutostartArtifacts } = await import('../src/autostart.mjs');
+
+  const win = buildAutostartArtifacts({ platform: 'win32', nodePath: 'C:\\Program Files\\nodejs\\node.exe', cliPath: 'D:\\LocalMCP\\src\\cli.mjs', stateDir: 'C:\\Users\\a\\.localmcp' });
+  assert.equal(win.platform, 'win32');
+  assert.match(win.commandLine, /"C:\\Program Files\\nodejs\\node\.exe" "D:\\LocalMCP\\src\\cli\.mjs" "daemon" "start" "--state-dir"/);
+
+  const mac = buildAutostartArtifacts({ platform: 'darwin', nodePath: '/usr/local/bin/node', cliPath: '/opt/localmcp/src/cli.mjs', panelOnly: true });
+  assert.equal(mac.platform, 'darwin');
+  assert.match(mac.content, /<string>io\.localmcp\.daemon<\/string>/);
+  assert.match(mac.content, /<string>--panel-only<\/string>/);
+
+  const lin = buildAutostartArtifacts({ platform: 'linux', nodePath: '/usr/bin/node', cliPath: '/opt/localmcp/src/cli.mjs' });
+  assert.equal(lin.platform, 'linux');
+  assert.match(lin.content, /ExecStart=/);
+  assert.match(lin.content, /WantedBy=default\.target/);
+});
+
+test('audit log tags slotId and GET /api/audit?slot=<id> filters accurately', async (t) => {
+  const dir = makeTempDir('audit-slot-');
+  const wsMain = path.join(dir, 'main');
+  const wsDocs = path.join(dir, 'docs');
+  const stateDir = path.join(dir, 'state');
+  fs.mkdirSync(wsMain, { recursive: true });
+  fs.mkdirSync(wsDocs, { recursive: true });
+  fs.writeFileSync(path.join(wsMain, 'a.txt'), 'main\n', 'utf8');
+  fs.writeFileSync(path.join(wsDocs, 'b.txt'), 'docs\n', 'utf8');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const host = await startLocalMcpHost({
+    stateDir,
+    workspaceDir: wsMain,
+    autoStartMcp: true,
+    configOverrides: {
+      panel: { port: 0 },
+      mcp: { port: 0, authEnabled: true },
+      publishing: { provider: 'none' },
+      slots: [
+        { id: 'docs', label: 'Docs', enabled: true, kernel: { type: 'builtin', workspaceRoot: wsDocs, mode: 'readonly' } },
+      ],
+    },
+    saveOverrides: true,
+  });
+  t.after(() => host.close());
+
+  const st = (await adminApi(host, 'GET', '/api/status')).json.data;
+  const baseUrl = st.mcp.baseUrl;
+
+  // Call tool on main and on docs slot
+  const rMain = await rpcPost(`${baseUrl}/mcp`, st.ownerToken, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'a.txt' } },
+  });
+  assert.equal(rMain.status, 200);
+  const rDocs = await rpcPost(`${baseUrl}/r/docs/mcp`, st.ownerToken, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_file', arguments: { path: 'b.txt' } },
+  });
+  assert.equal(rDocs.status, 200);
+
+  const allAudit = (await adminApi(host, 'GET', '/api/audit')).json.data.entries;
+  assert.ok(allAudit.length >= 2);
+
+  const docsOnly = (await adminApi(host, 'GET', '/api/audit?slot=docs')).json.data.entries;
+  assert.equal(docsOnly.length, 1);
+  assert.equal(docsOnly[0].slotId, 'docs');
+
+  const mainOnly = (await adminApi(host, 'GET', '/api/audit?slot=main')).json.data.entries;
+  assert.equal(mainOnly.length, 1);
+  assert.equal(mainOnly[0].slotId, 'main');
+});

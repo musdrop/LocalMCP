@@ -14,6 +14,7 @@ import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
 import { adminApi, requireRuntime } from './client.mjs';
 import { readRuntimeState } from './runtime.mjs';
 import { parseMcpServersJson } from './ui/mcp-json.js';
+import { enableAutostart, disableAutostart, getAutostartStatus } from './autostart.mjs';
 import { fileURLToPath } from 'node:url';
 
 const HELP = `
@@ -36,6 +37,8 @@ LocalMCP v${VERSION} — 本地管理后台 + 可配置公网发布（FRP / 隧�
   localmcp reconnect                请求运行中实例立即重连托管隧道
   localmcp import <mcp.json> [--overwrite] [--dry-run] [--json]
                                     导入 Cursor / Claude / VS Code 的 mcpServers JSON 为并行插槽
+  localmcp autostart <on|off|status> [--panel-only] [--json]
+                                    配置当前用户的开机自启（Windows 注册表 / macOS LaunchAgent / Linux systemd）
   localmcp doctor [--json]          自检 Node、工作区、配置、状态目录与运行实例
   localmcp help                     显示帮助
   localmcp version                  显示版本号
@@ -78,7 +81,7 @@ MCP 与公网覆盖选项（主要用于 start / --start）:
 `;
 
 function parseArgs(argv) {
-  const COMMANDS = new Set(['panel', 'start', 'daemon', 'mcp', 'pause', 'resume', 'kill', 'use', 'mode', 'sandbox', 'sensitive', 'status', 'reconnect', 'import', 'doctor', 'help', 'version']);
+  const COMMANDS = new Set(['panel', 'start', 'daemon', 'mcp', 'pause', 'resume', 'kill', 'use', 'mode', 'sandbox', 'sensitive', 'status', 'reconnect', 'import', 'autostart', 'doctor', 'help', 'version']);
   const opts = {
     command: 'panel', // default: panel-only when no explicit start command/flag is provided
     explicitStart: false,
@@ -722,6 +725,10 @@ async function main() {
         if (opts.positionals.length !== 1) throw new Error('用法: localmcp import <mcp.json> [--overwrite] [--dry-run] [--json]');
         await cmdImport(opts, stateDir);
         return;
+      case 'autostart':
+        if (opts.positionals.length > 1) throw new Error('用法: localmcp autostart <on|off|status> [--panel-only] [--json]');
+        await cmdAutostart(opts, stateDir);
+        return;
       case 'doctor':
         await cmdDoctor(opts, stateDir);
         return;
@@ -872,4 +879,36 @@ async function cmdImport(opts, stateDir) {
   for (const id of summary.skipped) console.log(`  - [跳过] /r/${id}/mcp（已存在，传 --overwrite 可覆盖）`);
   for (const w of summary.warnings) console.log(`  ! [提示] ${w}`);
   console.log(`当前共 ${summary.totalSlots} 个并行插槽。`);
+}
+
+async function cmdAutostart(opts, stateDir) {
+  const action = (opts.positionals[0] || 'status').toLowerCase();
+  const cliPath = fileURLToPath(import.meta.url);
+  const common = {
+    cliPath,
+    stateDir: opts.stateDir ? stateDir : '',
+    panelOnly: opts.panelOnly,
+  };
+  let result;
+  if (action === 'on' || action === 'enable') {
+    result = enableAutostart(common);
+  } else if (action === 'off' || action === 'disable') {
+    result = disableAutostart(common);
+  } else if (action === 'status') {
+    result = getAutostartStatus(common);
+  } else {
+    throw new Error('用法: localmcp autostart <on|off|status> [--panel-only] [--json]');
+  }
+  if (opts.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (action === 'on' || action === 'enable') {
+    console.log(`已开启开机自启 (${result.backend})：${result.target}`);
+  } else if (action === 'off' || action === 'disable') {
+    console.log(`已关闭开机自启 (${result.backend})：${result.target}`);
+  } else {
+    console.log(`开机自启状态: ${result.enabled ? '已开启' : '未开启'} (${result.backend})`);
+    console.log(`位置: ${result.target}`);
+  }
 }

@@ -17,7 +17,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MODES } from './tools.mjs';
-import { buildPanelHtml } from './panel.mjs';
 
 const ADMIN_HEADER = 'x-localmcp-admin';
 const MAX_BODY_BYTES = 256 * 1024;
@@ -157,15 +156,17 @@ function readAuditTail(tools, stateDir, limit, filters = {}) {
     const out = [];
     const toolFilter = filters.tool ? String(filters.tool).trim().toLowerCase() : '';
     const okFilter = filters.ok === 'true' ? true : (filters.ok === 'false' ? false : null);
+    const slotFilter = filters.slot ? String(filters.slot).trim().toLowerCase() : '';
     const qFilter = filters.q ? String(filters.q).trim().toLowerCase() : '';
 
     for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
       let item;
       try { item = JSON.parse(lines[i]); } catch (_) { continue; }
       if (toolFilter && String(item.tool || '').toLowerCase() !== toolFilter) continue;
+      if (slotFilter && String(item.slotId || 'main').toLowerCase() !== slotFilter) continue;
       if (okFilter !== null && Boolean(item.ok) !== okFilter) continue;
       if (qFilter) {
-        const hay = `${item.tool || ''} ${item.argsSummary || ''} ${item.errorCode || ''} ${item.errorMessage || ''} ${item.workspace || ''}`.toLowerCase();
+        const hay = `${item.tool || ''} ${item.slotId || 'main'} ${item.argsSummary || ''} ${item.errorCode || ''} ${item.errorMessage || ''} ${item.workspace || ''}`.toLowerCase();
         if (!hay.includes(qFilter)) continue;
       }
       out.push(item);
@@ -178,15 +179,9 @@ function readAuditTail(tools, stateDir, limit, filters = {}) {
 
 function loadDashboardHtml() {
   const indexFile = path.join(UI_DIR, 'index.html');
-  if (fs.existsSync(indexFile)) {
-    return {
-      html: fs.readFileSync(indexFile, 'utf8'),
-      csp: "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-    };
-  }
   return {
-    html: buildPanelHtml(),
-    csp: "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    html: fs.readFileSync(indexFile, 'utf8'),
+    csp: "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   };
 }
 
@@ -207,7 +202,6 @@ export function createAdminPanel(options = {}) {
   const revokeAllOAuth = options.revokeAllOAuth || (() => null);
 
   let currentAdminToken = options.adminToken || crypto.randomBytes(24).toString('base64url');
-  const legacyPanelHtml = hostController ? null : buildPanelHtml();
 
   function setAdminToken(next) {
     if (typeof next === 'string' && next.trim()) currentAdminToken = next.trim();
@@ -330,12 +324,7 @@ export function createAdminPanel(options = {}) {
 
     if (isPanel) {
       if (!requireMethod(req, res, 'GET')) return true;
-      const page = hostController
-        ? loadDashboardHtml()
-        : {
-            html: legacyPanelHtml,
-            csp: "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-          };
+      const page = loadDashboardHtml();
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Length': Buffer.byteLength(page.html, 'utf8'),
@@ -411,6 +400,7 @@ export function createAdminPanel(options = {}) {
       const entries = readAuditTail(tools, stateDir, limit, {
         tool: urlObj.searchParams.get('tool') || '',
         ok: urlObj.searchParams.get('ok') || '',
+        slot: urlObj.searchParams.get('slot') || '',
         q: urlObj.searchParams.get('q') || '',
       });
       writeJson(res, 200, { ok: true, data: { entries, count: entries.length } });
