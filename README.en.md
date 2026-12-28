@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > **Zero-dependency Local MCP Public Gateway & Governance Hub.**
-> Publish any local `stdio` or `Streamable HTTP` MCP server over public HTTPS with built-in **OAuth 2.1, multi-slot parallel routing, client annotation policy, approvals, and audit logs** — ready for Web, Mobile, and Cloud AI (Gemini, Claude, ChatGPT, and any remote MCP client). Ships with a bundled 14-tool local workspace kernel and **Gemini Web Sync** for DeepSeek Harness (DSH).
+> Publish any local `stdio` or `Streamable HTTP` MCP server over public HTTPS with built-in **OAuth 2.1, multi-slot parallel routing, client annotation policy, approvals, and audit logs** — ready for Web, Mobile, and Cloud AI (Gemini, Claude, ChatGPT, and any remote MCP client). Ships with a bundled 14-tool local workspace kernel and **Gemini Web Native For DSH** for DeepSeek Harness (DSH).
 
 ![LocalMCP Web Admin Console](docs/panel.png)
 
@@ -26,7 +26,7 @@ Even as desktop AI apps add native local folder access, a **desktop local-folder
 **Three-Layer Design**:
 1. **Core Gateway**: Turn any local `stdio` or `Streamable HTTP` MCP into a public HTTPS endpoint (Cloudflare / Tailscale Funnel / FRP) with OAuth 2.1 (DCR + PKCE + RFC 9728 path-scoped discovery), multi-slot routing (`/r/<slot>/mcp`), client annotation policy (`annotationMode` + `readOnlyHintTools`), real-time local approval, audit trail, and kill-switch.
 2. **Bundled Local Workspace Kernel**: Ready-to-use 14-tool workspace kernel (path sandbox, sensitive-path filter, pre-write snapshot rollback) for mobile, web, and remote AI clients that have no local filesystem access.
-3. **Gemini Web Sync (Gemini 网页同步, `dsh-plugin/`)**: Use Gemini Web models directly in DSH. Chrome CDP binds each session to one web chat, syncs context in both directions, and uploads images natively. Only tool calls from Gemini Web need a public gateway.
+3. **Gemini Web Native For DSH (DSH 原生 Gemini Web 会话, `dsh-plugin/`)**: Use Gemini Web models natively as a DSH session. Chrome CDP binds each session to one web chat, syncs context in both directions, and uploads images natively. Only tool calls from Gemini Web need a public gateway.
 
 ## Key Features
 
@@ -36,14 +36,14 @@ Even as desktop AI apps add native local folder access, a **desktop local-folder
 - **Control Plane / Data Plane Separation**: The local Web Admin Console is pinned to loopback (`127.0.0.1:18765`), while the MCP server runs independently (`127.0.0.1:8766`). Tunnels and `frpc` forward only the MCP port — the admin panel is never exposed publicly and stays online when you start, stop, or reconfigure MCP.
 - **Flexible Public Publishing**: Zero-config tunnels out of the box (Cloudflare Quick Tunnel with `localhost.run` SSH fallback), first-class **Tailscale Funnel (free permanent `.ts.net` HTTPS domain)**, and self-hosted FRP / Caddy / Nginx reverse proxies (with OAuth public Origin locking, live config snippet generator, and one-click reachability & isolation self-check).
 - **Bundled Workspace Kernel (14 Tools)**: Safe-by-default `readonly` mode with path sandboxing and sensitive-path filtering; includes `read_many_files`, `read_media`, `git_inspect`, `read_command_output`, raw-byte SHA-256 optimistic locking, and **automatic pre-write snapshots with one-click rollback**.
-- **Gemini Web Sync (`dsh-plugin/`)**: Discover web models in DSH, continue a chat on either side, and see tool calls and results live in native DSH cards. To enable tools, import the built-in Session Tool Bridge MCP credentials in the LocalMCP Admin Console, publish the loopback server (`http://127.0.0.1:19876/mcp`) over HTTPS, and add the public URL in Gemini Connectors under the exact name **`LocalMCP`**. Use `dsh_session` to target a specific session by alias or ID.
+- **Gemini Web Native For DSH (`dsh-plugin/`)**: Discover web models in DSH, continue a chat natively on either side, and see tool calls and results live in native DSH cards. To enable tools, import the built-in Session Tool Bridge MCP credentials in the LocalMCP Admin Console, publish the loopback server (`http://127.0.0.1:19876/mcp`) over HTTPS, and add the public URL in Gemini Connectors under the exact name **`LocalMCP`**. Use `dsh_session` to target a specific session by alias or ID.
 - **Standard MCP + OAuth 2.0**: Built-in OAuth 2.0 server (DCR, PKCE, bilingual consent page, **one-click local Admin Console approval**, per-client `maxMode` permission caps, caller audit attribution, and per-client/global revocation) supporting MCP `2024-11-05` and minimal `2026-07-28` compatibility.
 
 ## Documentation
 
 - [Deployment & Reverse Proxy Guide](docs/DEPLOYMENT.md) — Self-hosted FRP (`frpc.toml`), Caddy, Nginx, Cloudflare Tunnel, `localhost.run`, and trust boundaries (Chinese)
 - [Architecture Decisions & Roadmap](docs/DECISION.md) — Competitive comparison, design trade-offs, delivered milestones, and backlog (Chinese)
-- [Gemini Web Sync for DSH](dsh-plugin/README.md) — Install the plugin, sync web chats, and connect session tools (Chinese)
+- [Gemini Web Native For DSH](dsh-plugin/README.md) — Install the plugin, bind native web sessions, and connect session tools (Chinese)
 - [Security Model & Policy](SECURITY.md) — Auth, sandbox boundaries, credential storage, and vulnerability reporting
 - [Changelog](CHANGELOG.md) — Release history
 - [Contributing Guide](CONTRIBUTING.md) — Local development, testing, and PR guidelines
@@ -229,7 +229,7 @@ src/
   runtime.mjs        # runtime.json local session state
   client.mjs         # Loopback Admin API client for CLI subcommands
   search-worker.mjs  # worker_threads entry for search_files / find_files
-dsh-plugin/          # Gemini Web Sync for DSH: native web models, chat sync, and Session Tool Bridge MCP
+dsh-plugin/          # Gemini Web Native For DSH: native web models, chat sync, and Session Tool Bridge MCP
 test/                # Automated test suite + manual tunnel smoke test
 docs/                # Deployment guide, architecture decisions & console screenshot
 ```

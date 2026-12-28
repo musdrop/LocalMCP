@@ -9,7 +9,7 @@
 
 > **把你的本地电脑工作区变成一个公网 MCP 服务，直接交给网页版 AI（Gemini / ChatGPT / Claude）操作干活。**
 > **零依赖的本地 MCP 公网化与安全治理网关（Zero-Dependency Local MCP Public Gateway & Governance Hub）。**
-> 一行命令把任意本机 `stdio` / `Streamable HTTP` MCP 服务发布为带 **OAuth 2.1 鉴权、多槽位并行路由、权限护栏与审计日志** 的公网 HTTPS 端点，供网页端 / 移动端 / 云端 AI（Gemini、Claude、ChatGPT 等）安全调用；同时附带开箱即用的本地工作区内核与适用于 DeepSeek Harness（DSH）的 **Gemini 网页同步** 插件。
+> 一行命令把任意本机 `stdio` / `Streamable HTTP` MCP 服务发布为带 **OAuth 2.1 鉴权、多槽位并行路由、权限护栏与审计日志** 的公网 HTTPS 端点，供网页端 / 移动端 / 云端 AI（Gemini、Claude、ChatGPT 等）安全调用；同时附带开箱即用的本地工作区内核与适用于 DeepSeek Harness（DSH）的 **DSH 原生 Gemini Web 会话** 插件。
 
 ![LocalMCP 本地管理后台](docs/panel.png)
 
@@ -27,7 +27,7 @@
 **LocalMCP 的三层组合**：
 1. **核心网关（MCP Public Gateway & Governance）**：把本机任意 `stdio` 或 `Streamable HTTP` MCP 统一加上公网穿透（Cloudflare / Tailscale Funnel / FRP）、OAuth 2.1（DCR + PKCE + RFC 9728 路径级发现）、多槽位路由（`/r/<slot>/mcp`）、客户端注解策略（`annotationMode` + `readOnlyHintTools` 白名单）、实时人工审批、审计日志与一键熔断；
 2. **内置本地工作区内核（Bundled Workspace Kernel）**：面向手机端、网页端等无本地目录能力的远端 AI，开箱即用提供 14 个高复用文件/搜索/Git/命令工具（带路径沙箱、敏感过滤与写前快照回滚）；
-3. **Gemini 网页同步（Gemini Web Sync，`dsh-plugin/`）**：在 DSH 中原生使用 Gemini Web 模型，通过 Chrome CDP 自动 1:1 绑定网页对话、双向同步上下文并原生上传图片。内置的会话工具桥接 MCP 可由 LocalMCP 网关发布到公网，供网页端调用 DSH 工具。
+3. **DSH 原生 Gemini Web 会话（Gemini Web Native For DSH，`dsh-plugin/`）**：在 DSH 中原生使用 Gemini Web 模型，通过 Chrome CDP 自动 1:1 绑定网页对话、双向同步上下文并原生上传图片。内置的会话工具桥接 MCP 可由 LocalMCP 网关发布到公网，供网页端调用 DSH 工具。
 
 ## 核心特性
 
@@ -37,14 +37,14 @@
 - **控制面 / 数据面物理分离**：本地 Web 管理后台固定监听本机回环（默认 `127.0.0.1:18765`），数据面 MCP 独立监听（默认 `127.0.0.1:8766`）；公网仅转发 MCP 端口，管理面板永不暴露公网，启停或重启 MCP 时后台不断线。
 - **灵活的公网发布**：默认零配置自动隧道（Cloudflare Quick Tunnel + `localhost.run` SSH 回退），一等支持 **Tailscale Funnel（免费永久固定 `.ts.net` HTTPS 域名）** 与自有服务器 FRP / Caddy / Nginx 反向代理（内置配置生成器、OAuth 公网 Origin 锁定与一键穿透隔离自检）。
 - **内置本地工作区内核（14 工具）**：面向手机/网页端等无本地目录能力的远端 AI，默认 `readonly` + 路径沙箱 + 敏感路径过滤；提供批量读取 `read_many_files`、多模态看图 `read_media`、只读 `git_inspect`、长日志续读 `read_command_output`、raw-byte SHA-256 乐观锁与**写前自动快照回滚**。
-- **Gemini 网页同步插件（`dsh-plugin/`）**：动态发现网页模型，支持在 DSH 和网页之间接续对话、同步图片与处理分叉。网关可一键读取插件的桥接凭据，按会话转发工具调用，DSH 原生工具卡片实时回显执行结果。
+- **DSH 原生 Gemini Web 会话插件（`dsh-plugin/`）**：动态发现网页模型，支持在 DSH 和网页之间接续对话、原生上传图片与处理分叉。网关可一键读取插件的桥接凭据，按会话转发工具调用，DSH 原生工具卡片实时回显执行结果。
 - **标准 MCP + OAuth 2.0**：内置完整 OAuth 2.0（动态客户端注册、PKCE、中英双语同意页、**本地管理后台一键批准免复制令牌**、按客户端独立最高权限上限与单独/全量吊销），兼容 MCP `2024-11-05` 及 `2026-07-28` 最小特性集。
 
 ## 文档导航
 
 - [公网发布与反向代理指南](docs/DEPLOYMENT.md) — 自建 FRP (`frpc.toml`)、Caddy、Nginx、Cloudflare Tunnel 与 `localhost.run` 详细配置及信任边界
 - [架构决策与路线图](docs/DECISION.md) — 同类项目对比、架构取舍、已落地能力与 Backlog
-- [Gemini 网页同步插件指南](dsh-plugin/README.md) — 在 DSH 安装插件、同步网页对话及配置工具连接器
+- [DSH 原生 Gemini Web 会话插件指南](dsh-plugin/README.md) — 在 DSH 安装插件、绑定网页对话及配置工具连接器
 - [安全模型与漏洞报告](SECURITY.md) — 认证授权、沙箱边界、凭据存储与安全上报流程
 - [更新日志](CHANGELOG.md) — 版本演进记录
 - [贡献指南](CONTRIBUTING.md) — 本地开发、测试与 PR 规范
@@ -200,12 +200,12 @@ node src/cli.mjs mcp start
 
 常用参数：`--panel-port <端口>`（默认 `18765`）、`--port <端口>`（默认 `8766`）、`--host <地址>`、`-w/--workspace <目录>`、`--config <路径>`、`--save`、`--read-only` / `--allow-write` / `--allow-shell`、`--tunnel <auto\|external\|tailscale\|quick\|named\|ssh\|none>`、`--ttl <分钟>`、`--panel-only`、`--public-url <url>`、`--tunnel-token <token>`、`--state-dir <目录>`、`--no-sandbox`、`--allow-sensitive`、`--no-auth`、`--no-tunnel`、`--no-download`、`--open`。
 
-## 进阶用法：接入外部 MCP 内核与 Gemini 网页同步插件
+## 进阶用法：接入外部 MCP 内核与 DSH 原生 Gemini Web 会话插件
 
 除了默认开箱即用的内置本地工作区，LocalMCP 还可以作为**面向网页端 AI 的通用 MCP 安全网关**代理任意外部 MCP 服务：
 
 1. **让 Gemini 网页端调用 DSH 会话工具**：
-   - 在 DSH 的 **插件 → 添加插件** 中选择仓库里的 `dsh-plugin/` 目录。通过会话顶部的 **Gemini 网页同步** 面板启动浏览器、登录 Gemini，然后选择 Gemini Web 模型发消息。此时即可同步对话，无需公网网关。
+   - 在 DSH 的 **插件 → 添加插件** 中选择仓库里的 `dsh-plugin/` 目录。通过会话顶部的 **DSH 原生 Gemini Web 会话** 面板启动浏览器、登录 Gemini，然后选择 Gemini Web 模型发消息。此时即可在 DSH 中原生对话并同步上下文，无需公网网关。
    - 如需调用工具，在 LocalMCP 管理后台的 **内核与工具 → 外部 HTTP MCP 内核** 中点击 **自动读取本机 DSH 桥接凭据**，导入内置会话工具桥接 MCP 的地址（默认 `http://127.0.0.1:19876/mcp`）和 Token。测试连接后保存并启动或重启 MCP。
    - 在 **安全与防护** 中可选择 **委派上游内核审批**，避免与 DSH 原生审批重复。将网关的**公网 HTTPS 地址**添加到 Gemini 连接器，名称填写 **`LocalMCP`**，并完成授权。
    - 在 DSH 面板的 **会话** 中查看别名、短 ID 和近期调用。多个会话共用一个连接器时，通过 `dsh_session` 指定别名、短 ID 或完整会话 ID，避免误用默认会话。
@@ -244,7 +244,7 @@ src/
   runtime.mjs        # runtime.json 本地运行会话管理
   client.mjs         # CLI 使用的回环 Admin API 客户端
   search-worker.mjs  # search_files / find_files 的 worker_threads 入口
-dsh-plugin/          # Gemini 网页同步：DSH 原生网页模型、双向同步与会话工具桥接 MCP
+dsh-plugin/          # DSH 原生 Gemini Web 会话：DSH 原生网页模型、双向同步与会话工具桥接 MCP
 test/                # 自动化测试套件 + 端到端冒烟测试
 docs/                # 部署指南、架构决策文档与界面截图
 ```

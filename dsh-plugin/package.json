@@ -1,7 +1,7 @@
 {
   "name": "localmcp-dsh-session-bridge",
   "version": "0.3.0",
-  "description": "Gemini Web Sync brings Gemini Web to DSH with 1:1 chat binding, bidirectional context sync, native image uploads, dynamic model discovery, and a built-in session tool bridge MCP with live tool echo.",
+  "description": "Gemini Web Native For DSH turns Gemini Web into a native DSH session with 1:1 chat binding, bidirectional context sync, native image uploads, dynamic model discovery, and a built-in session tool bridge MCP with live tool echo.",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",

@@ -1,4 +1,4 @@
-// DeepSeek Harness Client UI plugin: Gemini Web Sync (v0.3.0).
+// DeepSeek Harness Client UI plugin: Gemini Web Native For DSH (v0.3.0).
 // Zero-build ESM browser module using React from DSH's browser module table and official --dsw-alias-* theme tokens.
 
 window.__ModuleLoader__.load({
@@ -1088,7 +1088,7 @@ window.__ModuleLoader__.load({
           const statusText = isExposedHere
             ? (isBoundHere ? '已自动接入 · 已绑定网页对话' : '当前会话已自动接入')
             : (hasAnyExposed ? `已有 ${exposedSessions.length} 个会话自动接入` : '选模型发消息即自动接入');
-          const label = `${dockOpen ? '隐藏' : '显示'} Gemini 网页同步面板 · ${statusText}`;
+          const label = `${dockOpen ? '隐藏' : '显示'} DSH 原生 Gemini Web 会话面板 · ${statusText}`;
 
           return h(DshTooltip, { label, side: 'bottom', delayMs: 500, portal: true },
             h('button', {
@@ -1365,7 +1365,7 @@ window.__ModuleLoader__.load({
             );
           };
 
-          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': 'Gemini 网页同步' },
+          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': 'DSH 原生 Gemini Web 会话' },
             h('div', { className: 'lmcp-dock-card' },
               h('div', {
                 className: 'lmcp-dock-bar',
@@ -1425,11 +1425,11 @@ window.__ModuleLoader__.load({
                       onClick: () => setExpanded((v) => !v),
                     }, renderChevronIcon(expanded))
                   ),
-                  h(DshTooltip, { label: '隐藏 Gemini 网页同步面板', side: 'bottom', delayMs: 500, portal: true },
+                  h(DshTooltip, { label: '隐藏 DSH 原生 Gemini Web 会话面板', side: 'bottom', delayMs: 500, portal: true },
                     h('button', {
                       className: 'lmcp-chevron-btn',
                       type: 'button',
-                      'aria-label': '隐藏 Gemini 网页同步面板',
+                      'aria-label': '隐藏 DSH 原生 Gemini Web 会话面板',
                       onClick: () => setDockOpenForSession(false),
                     }, '×')
                   )
@@ -1439,7 +1439,7 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'lmcp-panel' },
                     // Compact 3-tab navigation bar
                     h('div', { className: 'lmcp-tabs-bar' },
-                      h('div', { className: 'lmcp-sync-seg', role: 'tablist', 'aria-label': 'Gemini 网页同步面板分区' },
+                      h('div', { className: 'lmcp-sync-seg', role: 'tablist', 'aria-label': 'DSH 原生 Gemini Web 会话面板分区' },
                         h('button', {
                           className: `lmcp-sync-seg-btn${activeTab === 'chat' ? ' active' : ''}`,
                           type: 'button',
@@ -1778,7 +1778,7 @@ window.__ModuleLoader__.load({
           name: 'conversation.session.header.utilities',
           id: 'localmcp-session-bridge-toggle',
           order: -2,
-          label: 'Gemini 网页同步',
+          label: 'DSH 原生 Gemini Web 会话',
         }, BridgeHeaderToggle));
       },
     };

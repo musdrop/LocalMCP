@@ -3514,7 +3514,7 @@ test('createWebTurnWriter: blocks open-turn concurrent writes (seq=561 repro), d
   writer.dispose();
 });
 
-test('Gemini Web Sync: unified model selector badges (Auto / Current / none) & providerInfo.name', async () => {
+test('Gemini Web Native For DSH: unified model selector badges (Auto / Current / none) & providerInfo.name', async () => {
   const bindingStore = createGeminiBindingStore({ stateFile: null });
   bindingStore.setMeta('discoveredWebModels', {
     updatedAt: '2026-12-28T00:00:00.000Z',
@@ -3681,6 +3681,6 @@ test('DSH Plugin Host/Client RPC contract parity (17 methods) & /gemini + /local
   assert.equal(statusA.kind, 'success');
   assert.equal(statusB.kind, 'success');
   assert.match(statusA.text, /会话工具桥接 MCP/);
-  assert.match(statusA.text, /Gemini 网页同步/);
+  assert.match(statusA.text, /DSH 原生 Gemini Web 会话/);
   assert.equal(statusB.text, statusA.text);
 });

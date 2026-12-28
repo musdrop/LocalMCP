@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Gemini Web Sync / Gemini 网页同步 (`dsh-plugin` v0.3.0)
+### Gemini Web Native For DSH / DSH 原生 Gemini Web 会话 (`dsh-plugin` v0.3.0)
 
 - Added native Gemini Web models in DSH with dynamic discovery, consistent **Auto** / **Current** badges, 1:1 web chat binding, and bidirectional context sync over Chrome CDP.
 - Added two native CDP image paths: pasted images travel with the message, and `read_image` uploads queued images in order after the current reply.

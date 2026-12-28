@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Gemini Web Sync",
-    "description": "Use and sync Gemini Web natively inside DSH: 1:1 web chat binding, bidirectional context sync, native image uploads, dynamic web model discovery, and a built-in session tool bridge MCP with live tool echo.",
+    "title": "Gemini Web Native For DSH",
+    "description": "Use Gemini Web natively as a DSH session: 1:1 web chat binding, bidirectional context sync, native image uploads, dynamic web model discovery, and a built-in session tool bridge MCP with live tool echo.",
     "detail": "docs/DETAIL.md"
   }
 }

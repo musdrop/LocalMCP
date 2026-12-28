@@ -468,7 +468,7 @@ export function apply(ctx, config = {}) {
     const connectorHint = '请将 Gemini Web 中的连接器命名为 LocalMCP。搭配 LocalMCP 网关时，可在网关后台自动导入本机桥接凭据。';
     const command = {
       name: 'gemini',
-      description: '管理 Gemini 网页同步与会话工具桥接 MCP（status / bind / add / default / unbind / clear / token / rotate / cdp）',
+      description: '管理 DSH 原生 Gemini Web 会话与会话工具桥接 MCP（status / bind / add / default / unbind / clear / token / rotate / cdp）',
       input: { hint: '[status|bind|add|default|unbind|clear|token|rotate|cdp]' },
       handler: async ({ agent, rawInput }) => {
         const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean);
@@ -643,7 +643,7 @@ export function apply(ctx, config = {}) {
             `Bearer Token：${st.tokenPreview}（输入 /gemini token 查看完整令牌）`,
             `已接入共享会话（${st.exposedCount}）：`,
             ...sessionLines,
-            `Gemini 网页同步：${binding && binding.chatUrl ? binding.chatUrl : '未绑定（输入 /gemini cdp 检查浏览器连接）'}`,
+            `DSH 原生 Gemini Web 会话：${binding && binding.chatUrl ? binding.chatUrl : '未绑定（输入 /gemini cdp 检查浏览器连接）'}`,
             `对外暴露工具总数：${st.toolCount}`,
           ].join('\n'),
         };
