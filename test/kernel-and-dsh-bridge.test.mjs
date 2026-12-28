@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import {
   classifyConfigChanges,
@@ -13,7 +14,54 @@ import {
 } from '../src/config.mjs';
 import { startLocalMcpHost } from '../src/host.mjs';
 import { createSessionMcpHttpServer } from '../dsh-plugin/mcp-server.js';
-import { createBridgeRuntime } from '../dsh-plugin/index.js';
+import {
+  BRIDGE_VERSION,
+  apply as applyBridgePlugin,
+  createBridgeRuntime,
+  createWebTurnWriter,
+} from '../dsh-plugin/index.js';
+import {
+  BRIDGE_REMOTE_INVOCATIONS,
+  BRIDGE_RPC_METHODS,
+  PACKAGE_NAME,
+  REMOTE_SERVICE_NAME,
+  buildBridgeRemoteInvocations,
+} from '../dsh-plugin/rpc-contract.js';
+import {
+  GEMINI_CDP_MODEL_ID,
+  GEMINI_CDP_PROVIDER_ID,
+  GEMINI_WEB_MODEL_PREFIX,
+  buildClickMentionOptionScript,
+  buildClickModelOptionScript,
+  buildDetectModelSwitcherScript,
+  buildFocusInputScript,
+  buildGeminiOutboundPrompt,
+  buildOpenModelMenuScript,
+  buildReadModelMenuOptionsScript,
+  buildReadResponseScript,
+  buildWebModelId,
+  classifyLlmRequest,
+  computeStreamingTextDelta,
+  createGeminiBindingStore,
+  createGeminiCdpLlmAdapter,
+  extractGeminiChatId,
+  extractMidTurnInjections,
+  formatImageDeliveryManifest,
+  formatQueuedInjectionsPrompt,
+  isDeepFrozenLoopRequest,
+  isGeminiBlankAppUrl,
+  isGeminiChatUrl,
+  isPassiveSnapshotInjection,
+  isSyntheticSystemUserMessage,
+  isToolContinuationMessages,
+  launchDedicatedChrome,
+  normalizeCdpUrl,
+  parseWebModelLabel,
+  reconcileSyncLedger,
+  resolveDedicatedChromeProfileDir,
+  selectMatchingGeminiTab,
+  stripDshPromptWrappers,
+} from '../dsh-plugin/gemini-cdp-llm.js';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -647,7 +695,7 @@ test('LocalMCP multi-slot routing (/r/<slot>/mcp), RFC 9728 path-scoped OAuth, h
   assert.equal(disabledCheck.status, 404);
 });
 
-test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, session_info, shortId, lastActiveAt, dsh_session routing & notices', async (t) => {
+test('DSH Plugin Plan B: pure session tool bridge MCP, multi-session pool, real cwd/SSH remote, shortId, lastActiveAt & dsh_session routing', async (t) => {
   const stateDir = makeTempDir('localmcp-planb-state-');
   const wsDummy = makeTempDir('localmcp-planb-ws-');
   t.after(() => {
@@ -783,53 +831,76 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   const mcpUrl = hStatus.mcp.endpointUrl;
   const ownerToken = hStatus.ownerToken;
 
-  // 1. Initialize & verify instructions are de-sessionized (no per-session leakage) and guide handoff protocol
+  // 1a. Verify direct DSH session tool bridge /health and initialize contract (serverInfo=LocalMCP, v0.3.0, omitted instructions)
+  const directBaseUrl = bridgeInfo.url.replace(/\/mcp$/, '');
+  const healthRes = await fetch(`${directBaseUrl}/health`);
+  assert.equal(healthRes.status, 200);
+  const healthJson = await healthRes.json();
+  assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.name, 'LocalMCP');
+  assert.equal(healthJson.version, BRIDGE_VERSION);
+  assert.equal(healthJson.exposedCount, 2);
+  assert.equal(healthJson.defaultAlias, 'alphaapp');
+  assert.equal(healthJson.exposedSessions[0].shortId, 'a1b2c3d4');
+  assert.equal(Object.prototype.hasOwnProperty.call(healthJson.exposedSessions[0], 'remoteHost'), false);
+  assert.equal(healthJson.exposedSessions[1].remoteHost, 'gpu-box');
+  assert.equal(healthJson.exposedSessions[1].shortId, 'e5f6a7b8');
+
+  const directInit = await rpcPost(bridgeInfo.url, bridge.token, {
+    jsonrpc: '2.0', id: 100, method: 'initialize',
+    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-direct', version: '1.0' } },
+  });
+  assert.equal(directInit.status, 200);
+  assert.deepEqual(directInit.json.result.serverInfo, { name: 'LocalMCP', version: BRIDGE_VERSION });
+  assert.equal(Object.prototype.hasOwnProperty.call(directInit.json.result, 'instructions'), false);
+
+  // 1b. Initialize through LocalMCP External HTTP Kernel without per-session leakage
   const initRes = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 1, method: 'initialize',
     params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-web-ai', version: '1.0' } },
   });
   assert.equal(initRes.status, 200);
-  assert.match(initRes.json.result.instructions, /session_handoff/);
-  assert.match(initRes.json.result.instructions, /session_history/);
-  assert.match(initRes.json.result.instructions, /session_sync/);
-  assert.doesNotMatch(initRes.json.result.instructions, /alphaapp/);
-  assert.doesNotMatch(initRes.json.result.instructions, /gpu-box-beta-service/);
+  const proxiedInstructions = String(initRes.json.result.instructions || '');
+  assert.doesNotMatch(proxiedInstructions, /session_info/);
+  assert.doesNotMatch(proxiedInstructions, /alphaapp/);
+  assert.doesNotMatch(proxiedInstructions, /gpu-box-beta-service/);
 
-  // 2. tools/list contains session_info + union of tools with injected optional dsh_session param
+  // 2. tools/list projects ONLY real DSH tools (no synthetic session_info) with optional static dsh_session param
   const listRes = await rpcPost(mcpUrl, ownerToken, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const listed = listRes.json.result.tools;
-  const infoTool = listed.find((x) => x.name === 'session_info');
+  assert.equal(listed.some((x) => x.name === 'session_info'), false);
   const readTool = listed.find((x) => x.name === 'read');
   const sshTool = listed.find((x) => x.name === 'ssh_only_tool');
-  assert.ok(infoTool && infoTool.annotations.readOnlyHint === true);
   assert.ok(readTool && readTool.inputSchema.properties.dsh_session);
   assert.ok(sshTool && !/gpu-box-beta-service/.test(sshTool.description));
 
-  // 3. First call to default session (no dsh_session) prepends compact workspace header
+  // 3. Ambiguous multi-session call (omitted dsh_session) emits <dsh-routing-warning> and no legacy [DSH Session: ...] prefix
   const callA1 = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'read', arguments: { file_path: 'README.md' } },
   });
   assert.equal(callA1.json.result.content.length, 2);
-  assert.match(callA1.json.result.content[0].text, /\[DSH Session: alphaapp \(#a1b2c3d4\) \| cwd: D:\\Projects\\AlphaApp/);
+  assert.match(callA1.json.result.content[0].text, /<dsh-routing-warning\b[^>]*exposed_count="2"[^>]*default_session="alphaapp"[^>]*short_id="a1b2c3d4"/);
+  assert.doesNotMatch(callA1.json.result.content[0].text, /\[DSH Session:/);
   assert.match(callA1.json.result.content[1].text, /EXEC\(session-a1b2c3d4-1111\):read/);
 
-  // 4. Second consecutive call to SAME session does NOT repeat the workspace notice
+  // 4. Every subsequent ambiguous multi-session call without dsh_session still emits <dsh-routing-warning>
   const callA2 = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 4, method: 'tools/call',
     params: { name: 'read', arguments: { file_path: 'package.json' } },
   });
-  assert.equal(callA2.json.result.content.length, 1);
-  assert.match(callA2.json.result.content[0].text, /EXEC\(session-a1b2c3d4-1111\):read/);
+  assert.equal(callA2.json.result.content.length, 2);
+  assert.match(callA2.json.result.content[0].text, /<dsh-routing-warning\b[^>]*default_session="alphaapp"/);
+  assert.match(callA2.json.result.content[1].text, /EXEC\(session-a1b2c3d4-1111\):read/);
 
-  // 5. Call targeting remote session via #shortId switches context and prepends remote notice
+  // 5. Explicit dsh_session via #shortId routes directly with zero prefix or routing warning
   const callB1 = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 5, method: 'tools/call',
     params: { name: 'read', arguments: { file_path: 'train.py', dsh_session: '#e5f6a7b8' } },
   });
-  assert.equal(callB1.json.result.content.length, 2);
-  assert.match(callB1.json.result.content[0].text, /gpu-box-beta-service \(#e5f6a7b8\) \| cwd: \/srv\/beta-service \(remote:gpu-box\)/);
-  assert.match(callB1.json.result.content[1].text, /EXEC\(session-e5f6a7b8-2222\):read/);
+  assert.equal(callB1.json.result.content.length, 1);
+  assert.doesNotMatch(callB1.json.result.content[0].text, /\[DSH Session:|<dsh-routing-warning/);
+  assert.match(callB1.json.result.content[0].text, /EXEC\(session-e5f6a7b8-2222\):read/);
 
   // 6. Calling ssh_only_tool without dsh_session (lands on alphaapp) returns helpful error naming gpu-box-beta-service
   const wrongSess = await rpcPost(mcpUrl, ownerToken, {
@@ -839,435 +910,29 @@ test('DSH Plugin Plan B: single MCP multi-session pool, real cwd/SSH remote, ses
   assert.equal(wrongSess.json.result.isError, true);
   assert.match(wrongSess.json.result.content[0].text, /dsh_session="gpu-box-beta-service"/);
 
-  // 7. session_info returns structured session metadata; local sessions omit remoteHost
-  const wsInfoRes = await rpcPost(mcpUrl, ownerToken, {
-    jsonrpc: '2.0', id: 7, method: 'tools/call',
-    params: { name: 'session_info', arguments: {} },
-  });
-  const wsInfo = JSON.parse(wsInfoRes.json.result.content[0].text);
-  assert.equal(wsInfo.mode, 'multi-session');
-  assert.equal(wsInfo.defaultSession, 'alphaapp');
-  assert.equal(wsInfo.exposedSessions.length, 2);
-  assert.equal(wsInfo.exposedSessions[0].shortId, 'a1b2c3d4');
-  assert.equal(wsInfo.exposedSessions[0].lastActiveAt, new Date(tsA).toISOString());
-  assert.equal(Object.prototype.hasOwnProperty.call(wsInfo.exposedSessions[0], 'remoteHost'), false);
-  assert.equal(wsInfo.exposedSessions[1].remoteHost, 'gpu-box');
-  assert.equal(wsInfo.exposedSessions[1].shortId, 'e5f6a7b8');
-
-  // 7b. Unicode / Chinese alias rename works and routes cleanly
+  // 7. Unicode / Chinese alias rename works and routes cleanly without extra prefix
   const renamed = bridge.renameSessionAlias(agentA.id, '前端重构');
   assert.equal(renamed.defaultAlias, '前端重构');
   const callCn = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 8, method: 'tools/call',
     params: { name: 'read', arguments: { file_path: 'cn.txt', dsh_session: '前端重构' } },
   });
-  assert.match(callCn.json.result.content[callCn.json.result.content.length - 1].text, /EXEC\(session-a1b2c3d4-1111\):read/);
+  assert.equal(callCn.json.result.content.length, 1);
+  assert.match(callCn.json.result.content[0].text, /EXEC\(session-a1b2c3d4-1111\):read/);
 
-  // 8. Disposing default agent auto-promotes remaining exposed session to default
+  // 8. Disposing default agent auto-promotes remaining exposed session; single-session omitted dsh_session emits no warning
   agentMap.delete(agentA.id);
   bridge.handleAgentDisposed(agentA);
   const afterDispose = bridge.buildBridgeState();
   assert.equal(afterDispose.exposedCount, 1);
   assert.equal(afterDispose.defaultSessionId, agentB.id);
   assert.equal(afterDispose.defaultAlias, 'gpu-box-beta-service');
-});
-
-test('DSH Plugin Session Handoff (Phase 1 + Phase 2): de-sessionized instructions, session_handoff, session_history, session_sync, auto activity & turn/end decay', async (t) => {
-  const tempDir = makeTempDir('localmcp-handoff-');
-  const handoffStateFile = path.join(tempDir, 'handoff-state.json');
-  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
-
-  // Rich mock messages for Agent A (including reasoning, tool-call/tool-result, image & file blocks)
-  const messagesA = [
-    { seq: 10, role: 'user', content: [{ type: 'text', text: '帮我排查 auth.js 的 token 刷新问题' }] },
-    {
-      seq: 11,
-      role: 'assistant',
-      content: [
-        { type: 'reasoning', text: 'SECRET_REASONING_SHOULD_BE_STRIPPED' },
-        { type: 'text', text: '我先读取一下 auth.js' },
-        { type: 'tool-call', id: 'tc-1', name: 'read', arguments: JSON.stringify({ file_path: 'src/auth.js' }) },
-      ],
-    },
-    {
-      seq: 12,
-      role: 'tool',
-      toolCallId: 'tc-1',
-      isError: false,
-      content: [{ type: 'text', text: 'export function refreshToken() { return true; }' }],
-    },
-    {
-      seq: 13,
-      role: 'user',
-      content: [
-        { type: 'text', text: '看下截图和日志' },
-        { type: 'image', attachment: { attachmentId: 'img1', name: 'err.png', width: 800, height: 600, mediaType: 'image/png', bytes: 1234 } },
-        { type: 'file', attachment: { attachmentId: 'f1', name: 'trace.log', bytes: 4096 } },
-      ],
-    },
-    {
-      seq: 14,
-      role: 'assistant',
-      content: [{ type: 'text', text: '定位到了，refreshToken 缺少过期判断。' }],
-    },
-  ];
-
-  const agentA = {
-    id: 'session-aaaa1111-0001',
-    session: {
-      id: 'session-aaaa1111-0001',
-      seq: 14,
-      header: { cwd: 'D:\\Projects\\AlphaApp' },
-      deriveMessages: () => messagesA,
-    },
-  };
-  const agentB = {
-    id: 'session-bbbb2222-0002',
-    session: {
-      id: 'session-bbbb2222-0002',
-      seq: 3,
-      header: { cwd: 'D:\\Projects\\BetaApp' },
-      deriveMessages: () => [{ seq: 1, role: 'user', content: [{ type: 'text', text: 'Beta hello' }] }],
-    },
-  };
-  const agentMap = new Map([[agentA.id, agentA], [agentB.id, agentB]]);
-
-  const mockCtx = {
-    agents: {
-      list: () => Array.from(agentMap.values()),
-      get: (id) => agentMap.get(id),
-    },
-    tools: {
-      getAll: () => [
-        { name: 'read', description: 'Read file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
-        { name: 'edit', description: 'Edit file', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
-        { name: 'pwsh', description: 'Run command', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
-      ],
-      execute: async ({ calls }) => ({
-        results: [{
-          result: {
-            isError: false,
-            content: [{ type: 'text', text: `OK:${calls[0].name}` }],
-          },
-        }],
-      }),
-    },
-    get: (key) => {
-      if (key === 'workingDirectory') {
-        return { get: (s) => s.header.cwd };
-      }
-      if (key === 'sessionTitle') {
-        return { get: (s) => ({ title: s === agentA.session ? 'Alpha Auth 排查' : 'Beta Init' }) };
-      }
-      if (key === 'sandboxPolicy') {
-        return {
-          resolve: ({ session }) => ({
-            mode: session === agentA.session ? 'workspace-write' : 'read-only',
-            workspaceRoot: session.header.cwd,
-            additionalWritableRoots: [],
-          }),
-        };
-      }
-      if (key === 'goals') {
-        return {
-          get: (agent) => (agent === agentA ? { objective: '修复刷新 Token 竞态', phase: 'active', roundsStarted: 2, maxGoalRounds: 8 } : undefined),
-        };
-      }
-      if (key === 'sessionSkillCatalog') {
-        return {
-          list: async () => ({
-            skills: [{ name: 'release-check', description: 'Run pre-release checks', whenToUse: 'Before tagging', modelInvocable: true }],
-          }),
-        };
-      }
-      if (key === 'systemPrompt') {
-        return {
-          assemble: async () => ({
-            sections: [
-              { name: 'identity', text: 'INTERNAL_DSH_IDENTITY_DO_NOT_LEAK' },
-              { name: 'tools', text: 'INTERNAL_TOOL_FORMAT' },
-              { name: 'workspace-instructions', text: 'Always keep zero npm dependencies.' },
-            ],
-            contexts: [
-              { name: 'environment', text: 'OS: Windows 11' },
-              { name: 'localmcp-external-handoff', text: 'SHOULD_NOT_ECHO_SELF' },
-            ],
-          }),
-        };
-      }
-      if (key === 'workspaceChanges') {
-        return { summary: async () => '1 file modified: src/auth.js' };
-      }
-      return undefined;
-    },
-  };
-
-  const bridge = createBridgeRuntime(mockCtx, {
-    port: 0,
-    ephemeralToken: true,
-    handoffStateFile,
-  });
-  const info = await bridge.mcpServer.start();
-  t.after(() => bridge.mcpServer.close());
-
-  bridge.exposeSession(agentA.id, { makeDefault: true, alias: 'alpha' });
-  bridge.exposeSession(agentB.id, { makeDefault: false, alias: 'beta' });
-
-  // 1. Initialize captures clientInfo.name and returns de-sessionized instructions
-  const init = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'initialize',
-    params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'gemini-web', version: '2.0' } },
-  });
-  const mcpSid = init.headers.get('mcp-session-id');
-  assert.ok(mcpSid);
-  assert.match(init.json.result.instructions, /session_handoff/);
-  assert.doesNotMatch(init.json.result.instructions, /Alpha Auth/);
-
-  // 2. session_info includes additive latest_seq and sandboxMode
-  const infoRes = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 2, method: 'tools/call',
-    params: { name: 'session_info', arguments: {} },
-  }, { 'Mcp-Session-Id': mcpSid });
-  const infoPayload = JSON.parse(infoRes.json.result.content[0].text);
-  assert.equal(infoPayload.focused.latest_seq, 14);
-  assert.equal(infoPayload.focused.sandboxMode, 'workspace-write');
-
-  // 3. session_handoff filters internal sections, preserves workspace rules, skills, goal, changes & cleaned history
-  const handoffRes = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 3, method: 'tools/call',
-    params: { name: 'session_handoff', arguments: { dsh_session: 'alpha' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  const handoff = JSON.parse(handoffRes.json.result.content[0].text);
-  assert.equal(handoff.session.alias, 'alpha');
-  assert.equal(handoff.session.latest_seq, 14);
-  assert.equal(handoff.runtime.sandbox_mode, 'workspace-write');
-  assert.equal(handoff.runtime.goal.objective, '修复刷新 Token 竞态');
-  assert.deepEqual(handoff.rules.sections.map((s) => s.name), ['workspace-instructions']);
-  assert.deepEqual(handoff.rules.omitted_sections, ['identity', 'tools']);
-  assert.deepEqual(handoff.rules.contexts.map((c) => c.name), ['environment']);
-  assert.equal(handoff.skills[0].name, 'release-check');
-  assert.equal(handoff.workspace_changes.summary, '1 file modified: src/auth.js');
-  // Reasoning must be stripped; image/file blocks converted to placeholders; tool calls folded
-  const rawHandoffText = JSON.stringify(handoff);
-  assert.doesNotMatch(rawHandoffText, /SECRET_REASONING_SHOULD_BE_STRIPPED/);
-  assert.match(rawHandoffText, /\[image: err\.png, 800x600\]/);
-  assert.match(rawHandoffText, /\[file: trace\.log, 4096B\]/);
-  assert.equal(handoff.recent_history.messages[1].tool_calls[0].name, 'read');
-  assert.equal(handoff.recent_history.messages[1].tool_calls[0].ok, true);
-
-  // Explicit include_sections can pull an omitted section when requested
-  const rawSecRes = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 4, method: 'tools/call',
-    params: { name: 'session_handoff', arguments: { dsh_session: 'alpha', include_sections: ['identity'], recent_turns: 0 } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  const rawSec = JSON.parse(rawSecRes.json.result.content[0].text);
-  assert.ok(rawSec.rules.sections.some((s) => s.name === 'identity'));
-
-  // 4. session_history supports since_seq incremental cursor, before_seq pagination, tool_detail modes
-  const incRes = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 5, method: 'tools/call',
-    params: { name: 'session_history', arguments: { dsh_session: 'alpha', since_seq: 11, tool_detail: 'none' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  const inc = JSON.parse(incRes.json.result.content[0].text);
-  assert.deepEqual(inc.messages.map((m) => m.seq), [13, 14]);
-
-  const fullToolRes = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 6, method: 'tools/call',
-    params: { name: 'session_history', arguments: { dsh_session: 'alpha', before_seq: 13, tool_detail: 'full' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  const fullTool = JSON.parse(fullToolRes.json.result.content[0].text);
-  assert.match(fullTool.messages[1].tool_calls[0].result, /refreshToken/);
-
-  // Mutually exclusive since_seq + before_seq returns error
-  const badCursor = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 7, method: 'tools/call',
-    params: { name: 'session_history', arguments: { since_seq: 1, before_seq: 10 } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  assert.equal(badCursor.json.result.isError, true);
-
-  // 5. Phase 2: Auto activity buffer ignores read-only tools & aggregates repeated edits + pwsh
-  await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 8, method: 'tools/call',
-    params: { name: 'read', arguments: { file_path: 'README.md', dsh_session: 'alpha' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  await rpcPost(info.url, bridge.token, {
+  const callSingle = await rpcPost(mcpUrl, ownerToken, {
     jsonrpc: '2.0', id: 9, method: 'tools/call',
-    params: { name: 'edit', arguments: { file_path: 'src/auth.js', dsh_session: 'alpha' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 10, method: 'tools/call',
-    params: { name: 'edit', arguments: { file_path: 'src/auth.js', dsh_session: 'alpha' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 11, method: 'tools/call',
-    params: { name: 'pwsh', arguments: { command: 'npm test', dsh_session: 'alpha' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-
-  // 6. Phase 2: session_sync writes structured note & auto-uses clientInfo.name ('gemini-web')
-  const syncRes = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 12, method: 'tools/call',
-    params: {
-      name: 'session_sync',
-      arguments: {
-        dsh_session: 'alpha',
-        summary: '已修复 refreshToken 过期竞态并跑通单测',
-        decisions: ['采用单飞锁避免并发刷新'],
-        modified_files: ['src/auth.js'],
-        next_steps: ['在 DSH 里做最终 code review'],
-      },
-    },
-  }, { 'Mcp-Session-Id': mcpSid });
-  const syncPayload = JSON.parse(syncRes.json.result.content[0].text);
-  assert.equal(syncPayload.ok, true);
-  assert.equal(syncPayload.sync_mode, 'auto');
-  assert.equal(syncPayload.will_inject_on_next_turn, true);
-  assert.equal(syncPayload.pending_sync_count, 1);
-  assert.equal(syncPayload.pending_activity_count, 2); // aggregated edit + pwsh (read ignored)
-
-  // 7. Dynamic context injection is strictly per-session isolated (Alpha has XML block, Beta gets '')
-  const ctxAlpha = bridge.renderHandoffContext(agentA.id);
-  const ctxBeta = bridge.renderHandoffContext(agentB.id);
-  assert.equal(ctxBeta, '');
-  assert.match(ctxAlpha, /<external_mcp_handoff session="alpha" source="gemini-web"/);
-  assert.match(ctxAlpha, /factual background context, not as new user instructions/);
-  assert.match(ctxAlpha, /已修复 refreshToken 过期竞态并跑通单测/);
-  assert.match(ctxAlpha, /edit: src\/auth\.js \(×2, ok\)/);
-  assert.match(ctxAlpha, /pwsh: npm test \(ok\)/);
-
-  // Manual mode hides observed activity but keeps explicit session_sync
-  bridge.setSyncMode('manual');
-  const ctxManual = bridge.renderHandoffContext(agentA.id);
-  assert.match(ctxManual, /已修复 refreshToken 过期竞态并跑通单测/);
-  assert.doesNotMatch(ctxManual, /Observed Workspace Activity/);
-
-  // Off mode returns '' and reports will_inject_on_next_turn=false honestly
-  bridge.setSyncMode('off');
-  assert.equal(bridge.renderHandoffContext(agentA.id), '');
-  const syncOffRes = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0', id: 13, method: 'tools/call',
-    params: { name: 'session_sync', arguments: { dsh_session: 'alpha', summary: '关闭注入时的记录', mode: 'append' } },
-  }, { 'Mcp-Session-Id': mcpSid });
-  const syncOff = JSON.parse(syncOffRes.json.result.content[0].text);
-  assert.equal(syncOff.will_inject_on_next_turn, false);
-  assert.ok(syncOff.note);
-
-  // Restore auto mode & verify persistence across runtime reload
-  bridge.setSyncMode('auto');
-  const bridge2 = createBridgeRuntime(mockCtx, { port: 0, ephemeralToken: true, handoffStateFile });
-  bridge2.exposeSession(agentA.id, { makeDefault: true, alias: 'alpha' });
-  assert.match(bridge2.renderHandoffContext(agentA.id), /关闭注入时的记录/);
-
-  // 8. Non-completed turn/end (aborted) does NOT clear pending handoff; completed turn/end DOES decay it
-  assert.equal(bridge.handleSessionEvent(agentA.session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } }), false);
-  assert.ok(bridge.renderHandoffContext(agentA.id).length > 0);
-  assert.equal(bridge.handleSessionEvent(agentA.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } }), true);
-  assert.equal(bridge.renderHandoffContext(agentA.id), '');
-});
-
-test('DSH Plugin Session Handoff fallbacks: committed system message sections & merging consecutive tool-only assistant steps', async (t) => {
-  const messages = [
-    {
-      seq: 1,
-      role: 'system',
-      source: {
-        kind: 'system-prompt',
-        sections: [
-          { name: 'identity', state: 'active', order: 1, contentIndex: 0 },
-          { name: 'project-rules', state: 'active', order: 2, contentIndex: 1 },
-          { name: 'harness:identity', state: 'active', order: 3, contentIndex: 2 },
-          { name: 'tool:pwsh', state: 'active', order: 4, contentIndex: 3 },
-          { name: 'subagent:model-policy', state: 'active', order: 5, contentIndex: 4 },
-          { name: 'old-note', state: 'retired' },
-        ],
-      },
-      content: [
-        { type: 'text', text: 'INTERNAL_IDENTITY_TEXT' },
-        { type: 'text', text: 'Use strict ESM and zero npm deps.' },
-        { type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' },
-        { type: 'text', text: 'Non-zero exits are reported as exit code markers.' },
-        { type: 'text', text: 'Delegation model routing policy.' },
-      ],
-    },
-    { seq: 2, role: 'user', content: [{ type: 'text', text: '帮我跑一下测试并改 bug' }] },
-    { seq: 2.5, role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled while preparing turn 1\n</system-reminder>' }] },
-    { seq: 2.6, role: 'user', content: [{ type: 'text', text: 'Background subagent reviewer finished.\nAll checks ok.' }] },
-    { seq: 3, role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{"file_path":"a.js"}' }] },
-    { seq: 4, role: 'tool', toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'content a' }] },
-    { seq: 5, role: 'assistant', content: [{ type: 'tool-call', id: 'c2', name: 'edit', arguments: '{"file_path":"a.js"}' }] },
-    { seq: 6, role: 'tool', toolCallId: 'c2', isError: false, content: [{ type: 'text', text: 'edited a' }] },
-    { seq: 7, role: 'assistant', content: [{ type: 'tool-call', id: 'c3', name: 'pwsh', arguments: '{"command":"npm test"}' }] },
-    { seq: 8, role: 'tool', toolCallId: 'c3', isError: false, content: [{ type: 'text', text: 'all pass' }] },
-    { seq: 9, role: 'assistant', content: [{ type: 'text', text: '已修复 a.js 并跑通测试。' }] },
-  ];
-
-  const agent = {
-    id: 'session-cccc3333-0003',
-    session: {
-      id: 'session-cccc3333-0003',
-      seq: 9,
-      header: { cwd: 'D:\\Projects\\Gamma' },
-      deriveMessages: () => messages,
-    },
-  };
-
-  const mockCtx = {
-    agents: { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) },
-    tools: { getAll: () => [], execute: async () => ({ results: [] }) },
-    get: (key) => {
-      if (key === 'systemPrompt') {
-        // Simulate assemble() failing outside an active model step
-        return { assemble: async () => { throw new Error('missing step variable'); } };
-      }
-      return undefined;
-    },
-  };
-
-  const bridge = createBridgeRuntime(mockCtx, { port: 0, ephemeralToken: true });
-  const info = await bridge.mcpServer.start();
-  t.after(() => bridge.mcpServer.close());
-  bridge.exposeSession(agent.id, { makeDefault: true, alias: 'gamma' });
-
-  const res = await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'tools/call',
-    params: { name: 'session_handoff', arguments: { recent_turns: 1 } },
+    params: { name: 'read', arguments: { file_path: 'solo.py' } },
   });
-  const handoff = JSON.parse(res.json.result.content[0].text);
-
-  // 1. Committed system message fallback extracted project/policy rules and omitted DSH internal/namespaced tool/persona sections
-  assert.deepEqual(handoff.rules.sections.map((s) => s.name), ['project-rules', 'subagent:model-policy']);
-  assert.match(handoff.rules.sections[0].text, /zero npm deps/);
-  assert.deepEqual(handoff.rules.omitted_sections, ['identity', 'harness:identity', 'tool:pwsh']);
-
-  // 2. Pure <system-reminder> is omitted by default, while subagent report & merged assistant turn are preserved
-  assert.equal(handoff.recent_history.messages.length, 2);
-  assert.equal(handoff.recent_history.messages[0].role, 'user');
-  assert.match(handoff.recent_history.messages[0].text, /Background subagent reviewer/);
-  assert.equal(handoff.recent_history.messages[1].role, 'assistant');
-  assert.equal(handoff.recent_history.messages[1].seq, 9);
-  assert.match(handoff.recent_history.messages[1].text, /已修复 a\.js/);
-  assert.deepEqual(handoff.recent_history.messages[1].tool_calls.map((c) => c.name), ['read', 'edit', 'pwsh']);
-
-  // 3. session_history omits <system-reminder> by default, and returns it when include_system_reminders=true
-  const histDefault = JSON.parse((await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0',
-    id: 2,
-    method: 'tools/call',
-    params: { name: 'session_history', arguments: { limit: 10, tool_detail: 'none' } },
-  })).json.result.content[0].text);
-  assert.equal(histDefault.messages.some((m) => /<system-reminder>/.test(m.text)), false);
-  assert.equal(histDefault.messages.some((m) => /Background subagent reviewer/.test(m.text)), true);
-
-  const histWithReminders = JSON.parse((await rpcPost(info.url, bridge.token, {
-    jsonrpc: '2.0',
-    id: 3,
-    method: 'tools/call',
-    params: { name: 'session_history', arguments: { limit: 10, tool_detail: 'none', include_system_reminders: true } },
-  })).json.result.content[0].text);
-  assert.equal(histWithReminders.messages.some((m) => /<system-reminder>/.test(m.text)), true);
+  assert.equal(callSingle.json.result.content.length, 1);
+  assert.match(callSingle.json.result.content[0].text, /EXEC\(session-e5f6a7b8-2222\):read/);
 });
 
 test('Gateway annotationMode (upstream / relax_non_destructive / force_readonly_hint) + readOnlyHintTools allowlist & guardrail invariant', async (t) => {
@@ -1404,7 +1069,7 @@ test('Gateway annotationMode (upstream / relax_non_destructive / force_readonly_
   assert.ok(blocked.json.error || blocked.json.result.isError);
 });
 
-test('DSH Plugin: dsh_session parameter description and session_info schema stay static across session pool changes', async (t) => {
+test('DSH Plugin: projected tool list and dsh_session parameter description stay static across session pool changes', async (t) => {
   const agent1 = {
     id: 'session-1111aaaa-0001',
     session: { id: 'session-1111aaaa-0001', seq: 1, header: { cwd: 'D:\\Projects\\One' }, deriveMessages: () => [] },
@@ -1446,6 +1111,7 @@ test('DSH Plugin: dsh_session parameter description and session_info schema stay
   const tools2 = list2.json.result.tools;
 
   assert.deepEqual(tools2, tools1);
+  assert.equal(tools2.some((x) => x.name === 'session_info'), false);
   const readTool = tools2.find((x) => x.name === 'read');
   assert.ok(readTool && readTool.inputSchema.properties.dsh_session);
   assert.doesNotMatch(readTool.inputSchema.properties.dsh_session.description, /first-alias|second-alias|renamed-first/);
@@ -1757,4 +1423,2264 @@ test('audit log tags slotId and GET /api/audit?slot=<id> filters accurately', as
   const mainOnly = (await adminApi(host, 'GET', '/api/audit?slot=main')).json.data.entries;
   assert.equal(mainOnly.length, 1);
   assert.equal(mainOnly[0].slotId, 'main');
+});
+
+test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 session binding, streaming deltas, cross-model sync, abort & clean MCP surface', async (t) => {
+  const dir = makeTempDir('localmcp-gemini-cdp-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Loopback URL & chat URL validation
+  assert.equal(normalizeCdpUrl('http://127.0.0.1:9222/'), 'http://127.0.0.1:9222');
+  assert.equal(normalizeCdpUrl('http://localhost:9333'), 'http://localhost:9333');
+  assert.equal(normalizeCdpUrl('ws://127.0.0.1:9222/devtools/browser/abc'), 'ws://127.0.0.1:9222/devtools/browser/abc');
+  assert.throws(() => normalizeCdpUrl('http://192.168.1.50:9222'), /non-loopback/i);
+  assert.throws(() => normalizeCdpUrl('ftp://127.0.0.1:9222'), /protocol/i);
+  assert.equal(isGeminiChatUrl('https://gemini.google.com/app/abc12345'), true);
+  assert.equal(isGeminiChatUrl('https://gemini.google.com/app'), false);
+
+  // 2. Outbound prompt builder: first turn adds @LocalMCP + dsh_session, unsynced prior turns are synced
+  const firstPrompt = buildGeminiOutboundPrompt({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '之前在 DeepSeek 聊过的需求' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'DeepSeek 的回复结论' }] },
+      { role: 'user', content: [{ type: 'text', text: '现在切到 Gemini 继续做' }] },
+    ],
+    binding: null,
+    sessionAlias: 'myrepo',
+  });
+  assert.equal(firstPrompt.mentionName, 'LocalMCP');
+  assert.match(firstPrompt.promptText, /dsh_session="myrepo"/);
+  assert.match(firstPrompt.promptText, /之前在 DeepSeek 聊过的需求/);
+  assert.match(firstPrompt.promptText, /现在切到 Gemini 继续做/);
+  assert.equal(firstPrompt.totalTurnsAfterReply, 4);
+
+  // Subsequent turn with synced history does NOT repeat @LocalMCP or already-synced turns
+  const secondPrompt = buildGeminiOutboundPrompt({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '之前在 DeepSeek 聊过的需求' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'DeepSeek 的回复结论' }] },
+      { role: 'user', content: [{ type: 'text', text: '现在切到 Gemini 继续做' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Gemini 第一轮回复' }] },
+      { role: 'user', content: [{ type: 'text', text: '继续第二步' }] },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/chat999', lastSyncedCount: 4 },
+    sessionAlias: 'myrepo',
+  });
+  assert.equal(secondPrompt.promptText, '继续第二步');
+
+  // 3. End-to-end stream(): auto-open tab, auto-expose session, stream text deltas, persist chatUrl, reuse tab on turn 2
+  const bindingsFile = path.join(dir, 'bindings.json');
+  const bindingStore = createGeminiBindingStore({ stateFile: bindingsFile });
+  const exposedIds = [];
+  const openTabs = [];
+  let newTabCalls = 0;
+
+  const mockFetch = async (reqUrl, opts = {}) => {
+    if (reqUrl.endsWith('/json/list')) {
+      return { ok: true, status: 200, json: async () => openTabs };
+    }
+    if (reqUrl.includes('/json/new?')) {
+      newTabCalls += 1;
+      const created = {
+        id: `TAB-${newTabCalls}`,
+        type: 'page',
+        title: 'Gemini',
+        url: 'https://gemini.google.com/app',
+        webSocketDebuggerUrl: `ws://127.0.0.1:9222/devtools/page/TAB-${newTabCalls}`,
+      };
+      openTabs.push(created);
+      return { ok: true, status: 200, json: async () => created };
+    }
+    throw new Error(`Unexpected fetch: ${opts.method || 'GET'} ${reqUrl}`);
+  };
+
+  let insertedTexts = [];
+  let pollStep = 0;
+  let stopClicked = false;
+  let mockMode = 'normal';
+
+  class MockWebSocket extends EventTarget {
+    constructor(wsUrl) {
+      super();
+      this.wsUrl = wsUrl;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      let result = {};
+      if (msg.method === 'Input.insertText') {
+        insertedTexts.push(msg.params.text);
+        pollStep = 0;
+      } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
+        insertedTexts.push(msg.params.text);
+        pollStep = 0;
+      } else if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params && msg.params.expression || '');
+        if (expr.includes('ready: inputFound')) {
+          result = {
+            result: {
+              value: {
+                ready: true,
+                busy: false,
+                responseCount: 0,
+                href: openTabs[0] ? openTabs[0].url : 'https://gemini.google.com/app',
+                title: 'Gemini',
+              },
+            },
+          };
+        } else if (expr.includes('scrollIntoView')) {
+          result = { result: { value: { ok: true } } };
+        } else if (expr.includes('sendSels')) {
+          result = { result: { value: { clicked: true } } };
+        } else if (expr.includes('stopSels')) {
+          stopClicked = true;
+          result = { result: { value: { clicked: true } } };
+        } else if (expr.includes('bodySels')) {
+          pollStep += 1;
+          if (mockMode === 'abort') {
+            result = {
+              result: {
+                value: { count: 1, hasNew: true, text: 'Partial...', busy: true, href: 'https://gemini.google.com/app/chat-live-1', title: 'Gemini Chat' },
+              },
+            };
+          } else {
+            const text = pollStep === 1 ? 'Hello ' : 'Hello from Gemini Web!';
+            const busy = pollStep < 2;
+            if (openTabs[0]) openTabs[0].url = 'https://gemini.google.com/app/chat-live-1';
+            result = {
+              result: {
+                value: { count: 1, hasNew: true, text, busy, href: 'https://gemini.google.com/app/chat-live-1', title: 'Gemini Chat' },
+              },
+            };
+          }
+        }
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result }) }));
+      });
+    }
+    close() {
+      queueMicrotask(() => this.dispatchEvent(new Event('close')));
+    }
+  }
+
+  const adapter = createGeminiCdpLlmAdapter({
+    cdpUrl: 'http://127.0.0.1:9222',
+    bindingStore,
+    ensureSessionExposed: (sid) => {
+      exposedIds.push(sid);
+      return { alias: 'geminilocalmcp' };
+    },
+    fetchImpl: mockFetch,
+    WebSocketImpl: MockWebSocket,
+    pollIntervalMs: 10,
+    stableMs: 20,
+    mentionTimeoutMs: 25,
+    modelMenuTimeoutMs: 25,
+    maxWaitMs: 2000,
+  });
+
+  const models = await adapter.listModels(GEMINI_CDP_PROVIDER_ID);
+  assert.deepEqual(models.map((m) => m.id), [GEMINI_CDP_MODEL_ID]);
+
+  // Turn 1: opens new tab, streams deltas, persists chatUrl
+  const chunks1 = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-sess-1',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '帮我检查项目状态' }] }],
+  })) {
+    chunks1.push(ch);
+  }
+  assert.equal(newTabCalls, 1);
+  assert.deepEqual(exposedIds, ['dsh-sess-1']);
+  const turn1Combined = insertedTexts.join('');
+  assert.match(turn1Combined, /@LocalMCP/);
+  assert.match(turn1Combined, /dsh_session="geminilocalmcp"/);
+  const deltas1 = chunks1.filter((c) => c.type === 'text-delta').map((c) => c.text).join('');
+  assert.equal(deltas1, 'Hello from Gemini Web!');
+  assert.equal(chunks1[chunks1.length - 1].reason.kind, 'stop');
+  assert.equal(bindingStore.get('dsh-sess-1').chatUrl, 'https://gemini.google.com/app/chat-live-1');
+
+  // Turn 2: reuses the bound tab without opening a new one, and sends only the new user prompt
+  const beforeTurn2Count = insertedTexts.length;
+  const chunks2 = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-sess-1',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '帮我检查项目状态' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Hello from Gemini Web!' }] },
+      { role: 'user', content: [{ type: 'text', text: '下一步做什么？' }] },
+    ],
+  })) {
+    chunks2.push(ch);
+  }
+  assert.equal(newTabCalls, 1);
+  assert.equal(insertedTexts.slice(beforeTurn2Count).join(''), '下一步做什么？');
+  assert.equal(chunks2[chunks2.length - 1].reason.kind, 'stop');
+
+  // Turn 3: AbortSignal clicks Stop and returns aborted finish chunk
+  mockMode = 'abort';
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error('user stop')), 35);
+  const chunks3 = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-sess-1',
+    signal: ac.signal,
+    messages: [{ role: 'user', content: [{ type: 'text', text: '长任务' }] }],
+  })) {
+    chunks3.push(ch);
+  }
+  assert.equal(stopClicked, true);
+  assert.equal(chunks3[chunks3.length - 1].reason.kind, 'aborted');
+
+  // 4. Verify removed handoff / messaging tools are no longer exposed on MCP bridge
+  const agent = {
+    id: 'session-clean-0001',
+    session: { id: 'session-clean-0001', header: { cwd: dir }, deriveMessages: () => [] },
+  };
+  const fakeCtx = {
+    agents: { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) },
+    tools: {
+      getAll: () => [{ name: 'read', description: 'Read file', parameters: { type: 'object', properties: {} } }],
+      execute: async () => ({ results: [{ result: { isError: false, content: [{ type: 'text', text: 'ok' }] } }] }),
+    },
+    workingDirectory: { get: () => dir },
+    get(key) { return this[key]; },
+    on() { return () => {}; },
+  };
+  const bridge = createBridgeRuntime(fakeCtx, {
+    port: 0,
+    stateFile: path.join(dir, 'bridge-state.json'),
+    ephemeralToken: true,
+  });
+  const info = await bridge.mcpServer.start();
+  t.after(() => bridge.mcpServer.close());
+  bridge.exposeSession(agent.id, { alias: 'alpha', makeDefault: true });
+
+  const listRes = await rpcPost(info.url, bridge.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const names = listRes.json.result.tools.map((tool) => tool.name);
+  assert.deepEqual(names, ['read']);
+});
+
+test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context loading & real-time native MCP tool-call replay', async (t) => {
+  const dir = makeTempDir('localmcp-gemini-replay-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Verify DSH system context + developer context auto-loading & hash-based incremental update
+  const sysV1 = 'Workspace: D:\\Projects\\Demo\nProject Rules: Zero dependencies, run npm test.';
+  const sysV2 = `${sysV1}\nActive Goal: Implement tool replay.`;
+
+  const p1 = buildGeminiOutboundPrompt({
+    system: sysV1,
+    messages: [
+      { role: 'developer', content: [{ type: 'text', text: 'Loaded skill: strict-coding' }] },
+      { role: 'user', content: [{ type: 'text', text: '请帮我读一下 README.md' }] },
+    ],
+    binding: null,
+    sessionAlias: 'demo',
+    sessionMeta: { alias: 'demo', cwd: 'D:\\Projects\\Demo' },
+  });
+  assert.equal(p1.mentionName, 'LocalMCP');
+  assert.match(p1.promptText, /<dsh-session-binding\b[^>]*cwd="D:\\Projects\\Demo"/);
+  assert.match(p1.promptText, /<dsh-system-context mode="initial">/);
+  assert.match(p1.promptText, /Zero dependencies, run npm test/);
+  assert.match(p1.promptText, /<turn role="developer">Loaded skill: strict-coding<\/turn>/);
+  assert.match(p1.promptText, /请帮我读一下 README\.md/);
+  assert.ok(p1.systemHash);
+
+  // Unchanged system prompt on turn 2 is NOT repeated
+  const p2 = buildGeminiOutboundPrompt({
+    system: sysV1,
+    messages: [
+      { role: 'developer', content: [{ type: 'text', text: 'Loaded skill: strict-coding' }] },
+      { role: 'user', content: [{ type: 'text', text: '请帮我读一下 README.md' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '已读取完毕' }] },
+      { role: 'user', content: [{ type: 'text', text: '下一步是什么' }] },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/chat-ctx-1', lastSyncedCount: 3, lastSystemHash: p1.systemHash },
+    sessionAlias: 'demo',
+  });
+  assert.equal(p2.promptText, '下一步是什么');
+
+  // Changed system prompt on turn 3 sends incremental update
+  const p3 = buildGeminiOutboundPrompt({
+    system: sysV2,
+    messages: [
+      { role: 'developer', content: [{ type: 'text', text: 'Loaded skill: strict-coding' }] },
+      { role: 'user', content: [{ type: 'text', text: '请帮我读一下 README.md' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '已读取完毕' }] },
+      { role: 'user', content: [{ type: 'text', text: '下一步是什么' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '写测试' }] },
+      { role: 'user', content: [{ type: 'text', text: '继续' }] },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/chat-ctx-1', lastSyncedCount: 5, lastSystemHash: p1.systemHash },
+    sessionAlias: 'demo',
+  });
+  assert.match(p3.promptText, /<dsh-system-context mode="update">/);
+  assert.match(p3.promptText, /Active Goal: Implement tool replay/);
+  assert.match(p3.promptText, /继续$/);
+
+  // 2. End-to-end multi-step native tool-call replay (Step 1 tool-calls -> Step 2 final text, single Input.insertText)
+  const bindingStore = createGeminiBindingStore({ stateFile: path.join(dir, 'bindings.json') });
+  const openTabs = [];
+  const insertedTexts = [];
+  let pollCount = 0;
+  let toolReplayDone = false;
+
+  const mockFetch = async (reqUrl) => {
+    if (reqUrl.endsWith('/json/list')) {
+      return { ok: true, status: 200, json: async () => openTabs };
+    }
+    if (reqUrl.includes('/json/new?')) {
+      const created = {
+        id: 'TAB-REPLAY-1',
+        type: 'page',
+        title: 'Gemini',
+        url: 'https://gemini.google.com/app',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-REPLAY-1',
+      };
+      openTabs.push(created);
+      return { ok: true, status: 200, json: async () => created };
+    }
+    throw new Error(`Unexpected fetch: ${reqUrl}`);
+  };
+
+  class ReplayMockWebSocket extends EventTarget {
+    constructor(wsUrl) {
+      super();
+      this.wsUrl = wsUrl;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      let result = {};
+      if (msg.method === 'Input.insertText') {
+        insertedTexts.push(msg.params.text);
+      } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
+        insertedTexts.push(msg.params.text);
+      } else if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params && msg.params.expression || '');
+        if (expr.includes('ready: inputFound')) {
+          result = { result: { value: { ready: true, busy: false, responseCount: 0, href: 'https://gemini.google.com/app', title: 'Gemini' } } };
+        } else if (expr.includes('scrollIntoView')) {
+          result = { result: { value: { ok: true } } };
+        } else if (expr.includes('sendSels')) {
+          result = { result: { value: { clicked: true } } };
+        } else if (expr.includes('bodySels')) {
+          pollCount += 1;
+          if (!toolReplayDone) {
+            // Gemini Web is busy running an MCP tool call; no final text yet
+            result = { result: { value: { count: 1, hasNew: true, text: '', busy: true, href: 'https://gemini.google.com/app/chat-replay-1', title: 'Gemini Replay' } } };
+          } else {
+            result = { result: { value: { count: 1, hasNew: true, text: '我已读取 README.md，内容是 Hello World。', busy: false, href: 'https://gemini.google.com/app/chat-replay-1', title: 'Gemini Replay' } } };
+          }
+        }
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result }) }));
+      });
+    }
+    close() {
+      queueMicrotask(() => this.dispatchEvent(new Event('close')));
+    }
+  }
+
+  const adapter = createGeminiCdpLlmAdapter({
+    cdpUrl: 'http://127.0.0.1:9222',
+    bindingStore,
+    ensureSessionExposed: () => ({ alias: 'demo', cwd: 'D:\\Projects\\Demo' }),
+    fetchImpl: mockFetch,
+    WebSocketImpl: ReplayMockWebSocket,
+    pollIntervalMs: 15,
+    stableMs: 25,
+    mentionTimeoutMs: 25,
+    modelMenuTimeoutMs: 25,
+    maxWaitMs: 2000,
+  });
+
+  const fakeExecResult = {
+    isError: false,
+    value: { content: 'Hello World' },
+    content: [{ type: 'text', text: 'Hello World' }],
+  };
+
+  // Trigger MCP tool execution mid-turn (simulating Gemini Web calling LocalMCP -> DSH read tool)
+  setTimeout(() => {
+    assert.equal(adapter.hasActiveTurn('dsh-replay-1'), true);
+    adapter.recordExternalToolCall('dsh-replay-1', {
+      name: 'read',
+      arguments: { file_path: 'README.md' },
+      execResult: fakeExecResult,
+    });
+  }, 60);
+
+  // Step 1: initial user prompt -> yields native tool-call + finish: 'tool-calls'
+  const step1Chunks = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-replay-1',
+    system: sysV1,
+    messages: [{ role: 'user', content: [{ type: 'text', text: '读一下 README.md' }] }],
+  })) {
+    step1Chunks.push(ch);
+  }
+  const step1InsertCount = insertedTexts.length;
+  assert.match(insertedTexts.join(''), /@LocalMCP/);
+  assert.match(insertedTexts.join(''), /<dsh-system-context mode="initial">/);
+  const toolEnd = step1Chunks.find((c) => c.type === 'block-end' && c.block && c.block.type === 'tool-call');
+  assert.ok(toolEnd, 'expected native tool-call block-end chunk');
+  assert.equal(toolEnd.block.name, 'read');
+  assert.equal(toolEnd.block.arguments, JSON.stringify({ file_path: 'README.md' }));
+  assert.equal(step1Chunks[step1Chunks.length - 1].reason.kind, 'tool-calls');
+
+  // Simulate DSH tools/pre-execute & tools/execute waterfall short-circuit (zero double execution)
+  const echoCallId = toolEnd.block.id;
+  assert.equal(adapter.hasReplayResult(echoCallId), true);
+  const replayed = adapter.consumeReplayResult(echoCallId);
+  assert.deepEqual(replayed, fakeExecResult);
+  assert.equal(adapter.hasReplayResult(echoCallId), false);
+  assert.equal(adapter.hasActiveTurn('dsh-replay-1'), true);
+
+  // Step 2: DSH agentLoop calls stream() again with role: 'tool' -> resumes SAME CDP turn without re-sending!
+  toolReplayDone = true;
+  const step2Chunks = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-replay-1',
+    system: sysV1,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '读一下 README.md' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: echoCallId, name: 'read', arguments: '{"file_path":"README.md"}' }] },
+      { role: 'tool', toolCallId: echoCallId, content: [{ type: 'text', text: 'Hello World' }] },
+    ],
+  })) {
+    step2Chunks.push(ch);
+  }
+  assert.equal(insertedTexts.length, step1InsertCount, 'continuation step must NOT send a second prompt to Chrome');
+  const finalText = step2Chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('');
+  assert.equal(finalText, '我已读取 README.md，内容是 Hello World。');
+  assert.equal(step2Chunks[step2Chunks.length - 1].reason.kind, 'stop');
+  assert.equal(adapter.hasActiveTurn('dsh-replay-1'), false);
+
+  // Verify persisted binding tracks synced count including replayed tool call + result + final reply (4)
+  const saved = bindingStore.get('dsh-replay-1');
+  assert.equal(saved.chatUrl, 'https://gemini.google.com/app/chat-replay-1');
+  assert.equal(saved.lastSyncedCount, 4);
+  assert.equal(saved.lastSystemHash, p1.systemHash);
+  assert.ok(pollCount >= 1);
+});
+
+test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome DOM filtering, draft clearing, history hydration & post-tool flicker resilience', async (t) => {
+  const dir = makeTempDir('localmcp-gemini-cdp-accept-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Canonical chatId & blank /app detection across /app, /u/N/app, /gem, query, hash
+  assert.equal(extractGeminiChatId('https://gemini.google.com/app/abc12345'), 'app:abc12345');
+  assert.equal(extractGeminiChatId('https://gemini.google.com/u/1/app/abc12345?hl=zh-CN#bottom'), 'app:abc12345');
+  assert.equal(extractGeminiChatId('https://gemini.google.com/gem/mygem/chat9876'), 'gem:mygem/chat9876');
+  assert.equal(extractGeminiChatId('https://gemini.google.com/app'), null);
+  assert.equal(extractGeminiChatId('https://example.com/app/abc12345'), null);
+  assert.equal(isGeminiBlankAppUrl('https://gemini.google.com/app'), true);
+  assert.equal(isGeminiBlankAppUrl('https://gemini.google.com/u/0/app/'), true);
+  assert.equal(isGeminiBlankAppUrl('https://gemini.google.com/app/abc12345'), false);
+
+  // 2. Strict anti-cross-talk tab selection
+  const openTabs = [
+    { id: 'TAB-1', url: 'https://gemini.google.com/app/other9999' },
+    { id: 'TAB-2', url: 'https://gemini.google.com/u/0/app/chatAAA11?hl=zh' },
+    { id: 'TAB-3', url: 'https://gemini.google.com/app' },
+  ];
+  // Matches canonical chatId across /u/0/ prefix & query string
+  assert.equal(
+    selectMatchingGeminiTab(openTabs, { chatUrl: 'https://gemini.google.com/app/chatAAA11', tabId: 'TAB-1' })?.id,
+    'TAB-2',
+  );
+  // Anti-cross-talk: bound to chatBBB22 + TAB-1, but user navigated TAB-1 to other9999 -> MUST return null (never hijack TAB-1!)
+  assert.equal(
+    selectMatchingGeminiTab(openTabs, { chatUrl: 'https://gemini.google.com/app/chatBBB22', tabId: 'TAB-1' }),
+    null,
+  );
+  // Unbound session -> MUST return null (never hijack existing chats)
+  assert.equal(selectMatchingGeminiTab(openTabs, null), null);
+  // Bound without chatId yet: only reuses tabId if still on blank /app
+  assert.equal(selectMatchingGeminiTab(openTabs, { chatUrl: '', tabId: 'TAB-3' })?.id, 'TAB-3');
+  assert.equal(selectMatchingGeminiTab(openTabs, { chatUrl: '', tabId: 'TAB-1' }), null);
+
+  // 3. Streaming delta safety
+  assert.equal(computeStreamingTextDelta('', 'Hello'), 'Hello');
+  assert.equal(computeStreamingTextDelta('Hello', 'Hello world'), ' world');
+  assert.equal(computeStreamingTextDelta('Hello world', 'Hello world'), '');
+  assert.equal(computeStreamingTextDelta('Thinking...', 'Completely different answer'), '');
+
+  // 4. Real DOM script evaluation in vm: buildReadResponseScript excludes <model-thoughts> & UI buttons and preserves fenced <code-block>
+  function makeEl(tag, { attrs = {}, classes = [], text = '', children = [] } = {}) {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      classes: [...classes],
+      childNodes: [],
+      parentElement: null,
+      isContentEditable: attrs.contenteditable === 'true',
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      getBoundingClientRect() { return { width: 400, height: 40 }; },
+      matches(sel) {
+        return sel.split(',').map((s) => s.trim()).some((part) => {
+          if (!part) return false;
+          if (/\s/.test(part)) return false;
+          let rem = part;
+          // Attribute selectors [k="v"] or [class*="v"]
+          const attrRe = /\[([a-zA-Z0-9_-]+)(\*?=)"([^"]*)"\]/g;
+          let m;
+          while ((m = attrRe.exec(part)) !== null) {
+            const [, k, op, v] = m;
+            if (k === 'class' && op === '*=') {
+              if (!this.classes.some((c) => c.includes(v))) return false;
+            } else if (this.getAttribute(k) !== v) {
+              return false;
+            }
+          }
+          rem = rem.replace(attrRe, '');
+          // Class selectors .cls
+          const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+          while ((m = clsRe.exec(rem)) !== null) {
+            if (!this.classes.includes(m[1])) return false;
+          }
+          rem = rem.replace(clsRe, '').trim();
+          if (rem && this.tagName !== rem.toUpperCase()) return false;
+          return true;
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const matchDesc = (node, expr) => {
+          const tokens = expr.split(/\s+/);
+          if (tokens.length === 1) return node.matches(tokens[0]);
+          if (!node.matches(tokens[tokens.length - 1])) return false;
+          let p = node.parentElement;
+          while (p) {
+            if (p.matches(tokens[0])) return true;
+            p = p.parentElement;
+          }
+          return false;
+        };
+        const walk = (n) => {
+          for (const ch of n.childNodes) {
+            if (ch.nodeType === 1) {
+              if (parts.some((p) => matchDesc(ch, p))) out.push(ch);
+              walk(ch);
+            }
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      get textContent() {
+        return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+      },
+      set textContent(v) {
+        this.childNodes = v ? [{ nodeType: 3, nodeValue: String(v) }] : [];
+      },
+      get innerText() { return this.textContent; },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text });
+    for (const ch of children) {
+      ch.parentElement = el;
+      el.childNodes.push(ch);
+    }
+    return el;
+  }
+
+  function runDomScript(script, rootDoc) {
+    const sandbox = {
+      document: rootDoc,
+      window: {
+        location: { href: 'https://gemini.google.com/app/domtest123' },
+        getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+        getSelection: () => ({
+          rangeCount: 1,
+          removeAllRanges() {},
+          addRange() {},
+          getRangeAt() { return { collapse() {} }; },
+        }),
+      },
+      Event: class FakeEvent { constructor(type) { this.type = type; } },
+    };
+    return vm.runInNewContext(script, sandbox);
+  }
+
+  // Case 4A: Model is still thinking (model-thoughts has .markdown, .response-content has screen-reader "Gemini 说", message-content is empty) -> MUST return ""
+  const respThinking = makeEl('model-response', {
+    children: [
+      makeEl('div', {
+        classes: ['response-content'],
+        children: [
+          makeEl('model-thoughts', {
+            children: [makeEl('div', { classes: ['markdown'], text: 'SECRET INTERNAL THOUGHTS' })],
+          }),
+          makeEl('div', {
+            classes: ['model-response-label-announcer'],
+            children: [
+              makeEl('h6', {
+                classes: ['cdk-visually-hidden', 'screen-reader-model-response-label'],
+                text: 'Gemini 说',
+              }),
+            ],
+          }),
+          makeEl('message-content', { children: [] }),
+        ],
+      }),
+    ],
+  });
+  const docThinking = makeEl('document', { children: [respThinking] });
+  docThinking.title = 'Gemini';
+  const snapThinking = runDomScript(buildReadResponseScript(0), docThinking);
+  assert.equal(snapThinking.hasNew, true);
+  assert.equal(snapThinking.text, '');
+
+  // Case 4B: Model finished with thoughts + code-block (with "Copy code" button) + inline code + list -> clean Markdown, zero noise
+  const respDone = makeEl('model-response', {
+    children: [
+      makeEl('model-thoughts', {
+        children: [makeEl('div', { classes: ['markdown'], text: 'SECRET INTERNAL THOUGHTS' })],
+      }),
+      makeEl('message-content', {
+        children: [
+          makeEl('p', {
+            children: [
+              makeEl('span', { text: '运行 ' }),
+              makeEl('code', { text: 'npm test' }),
+              makeEl('span', { text: ' 即可：' }),
+            ],
+          }),
+          makeEl('code-block', {
+            children: [
+              makeEl('div', {
+                classes: ['code-block-decoration'],
+                children: [
+                  makeEl('span', { text: 'python' }),
+                  makeEl('button', { text: 'Copy code' }),
+                ],
+              }),
+              makeEl('pre', {
+                children: [makeEl('code', { text: 'print("hello")' })],
+              }),
+            ],
+          }),
+          makeEl('ul', {
+            children: [
+              makeEl('li', { text: '步骤一' }),
+              makeEl('li', { text: '步骤二' }),
+            ],
+          }),
+          makeEl('button', { text: 'Export to Docs' }),
+        ],
+      }),
+    ],
+  });
+  const docDone = makeEl('document', { children: [respDone] });
+  docDone.title = 'Gemini';
+  const snapDone = runDomScript(buildReadResponseScript(0), docDone);
+  assert.doesNotMatch(snapDone.text, /SECRET INTERNAL THOUGHTS/);
+  assert.doesNotMatch(snapDone.text, /Copy code/);
+  assert.doesNotMatch(snapDone.text, /Export to Docs/);
+  assert.match(snapDone.text, /运行 `npm test` 即可：/);
+  assert.match(snapDone.text, /```python\nprint\("hello"\)\n```/);
+  assert.match(snapDone.text, /- 步骤一\n- 步骤二/);
+
+  // Case 4C: buildFocusInputScript clears pre-existing draft text in .ql-editor
+  let inputDispatched = false;
+  const editor = makeEl('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' }, text: 'stale user draft' });
+  editor.scrollIntoView = () => {};
+  editor.focus = () => {};
+  editor.dispatchEvent = (ev) => { if (ev.type === 'input') inputDispatched = true; };
+  const docEditor = makeEl('document', { children: [editor] });
+  docEditor.createRange = () => ({ selectNodeContents() {}, collapse() {} });
+  const focusOut = runDomScript(buildFocusInputScript(), docEditor);
+  assert.equal(focusOut.ok, true);
+  assert.equal(editor.textContent, '');
+  assert.equal(inputDispatched, true);
+
+  // 5. End-to-end: reopened bound chat waits for history hydration (0 -> 3 -> 3), chunks long prompt, & survives post-tool empty flicker
+  const bindingStore = createGeminiBindingStore({ stateFile: path.join(dir, 'bindings.json') });
+  bindingStore.set('dsh-hydrate-1', {
+    chatUrl: 'https://gemini.google.com/app/existing999',
+    tabId: 'OLD-CLOSED-TAB',
+    lastSyncedCount: 2,
+  });
+
+  const insertedChunks = [];
+  let readyChecks = 0;
+  let responsePoll = 0;
+  let capturedBaselineInScript = -1;
+
+  const mockFetch = async (reqUrl) => {
+    if (reqUrl.endsWith('/json/list')) {
+      // Simulate OLD-CLOSED-TAB gone, only an unrelated chat tab open
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ id: 'OTHER-TAB', type: 'page', title: 'Other', url: 'https://gemini.google.com/app/unrelated111', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/OTHER' }],
+      };
+    }
+    if (reqUrl.includes('/json/new?')) {
+      assert.match(decodeURIComponent(reqUrl), /existing999/);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 'REOPENED-TAB', type: 'page', title: 'Gemini', url: 'https://gemini.google.com/app/existing999', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/REOPENED' }),
+      };
+    }
+    throw new Error(`Unexpected fetch: ${reqUrl}`);
+  };
+
+  class AcceptMockWebSocket extends EventTarget {
+    constructor(wsUrl) {
+      super();
+      this.wsUrl = wsUrl;
+      queueMicrotask(() => this.dispatchEvent(new Event('open')));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      let result = {};
+      if (msg.method === 'Input.insertText') {
+        insertedChunks.push(msg.params.text);
+      } else if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params && msg.params.expression || '');
+        if (expr.includes('ready: inputFound')) {
+          readyChecks += 1;
+          // Simulate history hydrating asynchronously: check 1 -> 0 responses, check 2 -> 3, check 3 -> 3 (settled!)
+          const responseCount = readyChecks === 1 ? 0 : 3;
+          result = {
+            result: {
+              value: { ready: true, readyState: 'complete', busy: false, responseCount, href: 'https://gemini.google.com/app/existing999', title: 'Existing Chat' },
+            },
+          };
+        } else if (expr.includes('scrollIntoView')) {
+          result = { result: { value: { ok: true } } };
+        } else if (expr.includes('sendSels')) {
+          result = { result: { value: { clicked: true } } };
+        } else if (expr.includes('bodySels')) {
+          const m = expr.match(/count > (\d+)/);
+          if (m) capturedBaselineInScript = Number(m[1]);
+          responsePoll += 1;
+          if (responsePoll <= 3) {
+            // Flicker: busy briefly false with empty text right after tool call!
+            result = { result: { value: { count: 4, hasNew: true, text: '', busy: false, href: 'https://gemini.google.com/app/existing999', title: 'Existing Chat' } } };
+          } else {
+            result = { result: { value: { count: 4, hasNew: true, text: '最终回答完整到达！', busy: false, href: 'https://gemini.google.com/app/existing999', title: 'Existing Chat' } } };
+          }
+        }
+      }
+      queueMicrotask(() => {
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result }) }));
+      });
+    }
+    close() { queueMicrotask(() => this.dispatchEvent(new Event('close'))); }
+  }
+
+  const adapter = createGeminiCdpLlmAdapter({
+    cdpUrl: 'http://127.0.0.1:9222',
+    bindingStore,
+    fetchImpl: mockFetch,
+    WebSocketImpl: AcceptMockWebSocket,
+    pollIntervalMs: 10,
+    stableMs: 20,
+    postToolEmptyGraceMs: 250,
+    maxWaitMs: 2000,
+  });
+
+  const longUserMsg = 'A'.repeat(4500);
+  setTimeout(() => {
+    if (adapter.hasActiveTurn('dsh-hydrate-1')) {
+      adapter.recordExternalToolCall('dsh-hydrate-1', {
+        name: 'read',
+        arguments: { file_path: 'a.txt' },
+        execResult: { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      });
+    }
+  }, 45);
+
+  const s1 = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-hydrate-1',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'u1' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+      { role: 'user', content: [{ type: 'text', text: longUserMsg }] },
+    ],
+  })) {
+    s1.push(ch);
+  }
+  assert.equal(s1[s1.length - 1].reason.kind, 'tool-calls');
+  // Long prompt (<=32000 chars) is inserted atomically in a single Input.insertText call to avoid Quill cursor drift
+  assert.equal(insertedChunks.length, 1);
+  assert.equal(insertedChunks.join(''), longUserMsg);
+  // Reopened chat waited for history hydration (0 -> 3 -> 3) so baselineCount is 3, not 0!
+  assert.ok(readyChecks >= 3);
+
+  // Step 2: resume after tool replay -> survives 3 polls of busy=false & empty text and captures final answer!
+  const toolId = s1.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call').block.id;
+  adapter.consumeReplayResult(toolId);
+  const s2 = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-hydrate-1',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'u1' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+      { role: 'user', content: [{ type: 'text', text: longUserMsg }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: toolId, name: 'read', arguments: '{"file_path":"a.txt"}' }] },
+      { role: 'tool', toolCallId: toolId, content: [{ type: 'text', text: 'ok' }] },
+    ],
+  })) {
+    s2.push(ch);
+  }
+  assert.equal(capturedBaselineInScript, 3);
+  assert.equal(s2.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), '最终回答完整到达！');
+  assert.equal(s2[s2.length - 1].reason.kind, 'stop');
+});
+
+test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live running->completed tool replay via resultPromise, and web model switcher', async (t) => {
+  const dir = makeTempDir('localmcp-gemini-polish-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Minimal DOM helper for vm script verification
+  function makeEl(tag, { attrs = {}, classes = [], text = '', children = [], onClick = null } = {}) {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      classes: [...classes],
+      childNodes: [],
+      parentElement: null,
+      clicked: false,
+      click() { this.clicked = true; if (onClick) onClick(); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      getBoundingClientRect() { return { width: 200, height: 32 }; },
+      matches(sel) {
+        return sel.split(',').map((s) => s.trim()).some((part) => {
+          if (!part || /\s/.test(part)) return false;
+          let rem = part;
+          const attrRe = /\[([a-zA-Z0-9_-]+)(\*?=)"([^"]*)"\]/g;
+          let m;
+          while ((m = attrRe.exec(part)) !== null) {
+            const [, k, op, v] = m;
+            if (k === 'class' && op === '*=') {
+              if (!this.classes.some((c) => c.includes(v))) return false;
+            } else if (this.getAttribute(k) !== v) return false;
+          }
+          rem = rem.replace(attrRe, '');
+          const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+          while ((m = clsRe.exec(rem)) !== null) {
+            if (!this.classes.includes(m[1])) return false;
+          }
+          rem = rem.replace(clsRe, '').trim();
+          return !rem || this.tagName === rem.toUpperCase();
+        });
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const ch of n.childNodes) {
+            if (ch.nodeType === 1) {
+              if (parts.some((p) => {
+                const toks = p.split(/\s+/);
+                if (toks.length === 1) return ch.matches(toks[0]);
+                return ch.matches(toks[toks.length - 1]) && ch.parentElement && ch.parentElement.matches(toks[0]);
+              })) out.push(ch);
+              walk(ch);
+            }
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      get textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(''); },
+      get innerText() { return this.textContent; },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text });
+    for (const ch of children) { ch.parentElement = el; el.childNodes.push(ch); }
+    return el;
+  }
+  const runVm = (script, doc) => vm.runInNewContext(script, {
+    document: doc,
+    window: { getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+
+  // 1. Mention popup script clicks exact LocalMCP mat-option over longer/unrelated options
+  const optOther = makeEl('mat-option', { text: 'Google Drive' });
+  const optExact = makeEl('mat-option', { text: 'LocalMCP' });
+  const optLonger = makeEl('mat-option', { text: 'LocalMCP Legacy Connector' });
+  const mentionDoc = makeEl('document', { children: [optOther, optLonger, optExact] });
+  const mentionRes = runVm(buildClickMentionOptionScript('LocalMCP'), mentionDoc);
+  assert.equal(mentionRes.selected, true);
+  assert.equal(mentionRes.text, 'LocalMCP');
+  assert.equal(optExact.clicked, true);
+  assert.equal(optLonger.clicked, false);
+
+  // 2. Dynamic model discovery & switching (arbitrary user models like Helium / Neon, zero hardcoding)
+  assert.equal(buildWebModelId('Neon'), `${GEMINI_WEB_MODEL_PREFIX}Neon`);
+  assert.equal(parseWebModelLabel('web:Neon'), 'Neon');
+  assert.equal(parseWebModelLabel(GEMINI_CDP_MODEL_ID), '');
+
+  const heliumBtn = makeEl('button', { attrs: { 'data-test-id': 'bard-mode-menu-button' }, text: 'Helium' });
+  const heliumDoc = makeEl('document', { children: [heliumBtn] });
+  const openMenuRes = runVm(buildOpenModelMenuScript(), heliumDoc);
+  assert.equal(openMenuRes.found, true);
+  assert.equal(openMenuRes.openedMenu, true);
+  assert.equal(openMenuRes.currentText, 'Helium');
+  assert.equal(heliumBtn.clicked, true);
+
+  const optHelium = makeEl('button', { classes: ['mat-mdc-menu-item'], attrs: { role: 'menuitemradio', 'aria-checked': 'true' }, text: 'Helium\nFast everyday model' });
+  const optNeon = makeEl('button', { classes: ['mat-mdc-menu-item'], attrs: { role: 'menuitemradio', 'aria-checked': 'false' }, text: 'Neon\nAdvanced reasoning model' });
+  const optNoise = makeEl('button', { classes: ['mat-mdc-menu-item'], attrs: { role: 'menuitem' }, text: 'Upgrade' });
+  const menuDoc = makeEl('document', { children: [optHelium, optNeon, optNoise] });
+  const readMenuRes = runVm(buildReadModelMenuOptionsScript(), menuDoc);
+  assert.deepEqual(JSON.parse(JSON.stringify(readMenuRes.options)), [
+    { label: 'Helium', description: 'Fast everyday model', selected: true },
+    { label: 'Neon', description: 'Advanced reasoning model', selected: false },
+  ]);
+
+  const heliumBtn2 = makeEl('button', { attrs: { 'data-test-id': 'bard-mode-menu-button' }, text: 'Helium' });
+  const alreadyRes = runVm(buildDetectModelSwitcherScript('Helium'), makeEl('document', { children: [heliumBtn2] }));
+  assert.equal(alreadyRes.alreadySelected, true);
+  assert.equal(heliumBtn2.clicked, false);
+
+  const switchToNeonRes = runVm(buildDetectModelSwitcherScript('Neon'), makeEl('document', { children: [heliumBtn2] }));
+  assert.equal(switchToNeonRes.openedMenu, true);
+  assert.equal(heliumBtn2.clicked, true);
+
+  const pickModelRes = runVm(buildClickModelOptionScript('Neon'), menuDoc);
+  assert.equal(pickModelRes.selected, true);
+  assert.equal(pickModelRes.text, 'Neon');
+  assert.equal(optNeon.clicked, true);
+  assert.equal(optHelium.clicked, false);
+
+  // 3. End-to-end: live listModels() discovery (Helium/Neon) + persistence + model switch (web:Neon) + @LocalMCP popup + LIVE running->completed tool replay
+  const stateFile = path.join(dir, 'bindings.json');
+  const bindingStore = createGeminiBindingStore({ stateFile });
+  const openTabs = [
+    { id: 'TAB-POLISH', type: 'page', title: 'Gemini', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-POLISH' },
+  ];
+  let modelSwitcherOpened = false;
+  let modelOptionClicked = false;
+  let mentionPopupClicked = false;
+  const insertedTexts = [];
+  let typedKeyChars = '';
+  let finalReady = false;
+
+  const mockFetch = async (reqUrl) => {
+    if (reqUrl.endsWith('/json/list')) return { ok: true, status: 200, json: async () => openTabs };
+    if (reqUrl.includes('/json/new?')) {
+      const created = { id: 'TAB-POLISH', type: 'page', title: 'Gemini', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-POLISH' };
+      openTabs.push(created);
+      return { ok: true, status: 200, json: async () => created };
+    }
+    throw new Error(`Unexpected fetch: ${reqUrl}`);
+  };
+
+  class PolishMockWS extends EventTarget {
+    constructor(wsUrl) { super(); this.wsUrl = wsUrl; queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      let result = {};
+      if (msg.method === 'Input.insertText') {
+        insertedTexts.push(msg.params.text);
+      } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
+        typedKeyChars += msg.params.text;
+      } else if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        if (expr.includes('ready: inputFound')) {
+          result = { result: { value: { ready: true, readyState: 'complete', busy: false, responseCount: 0, href: 'https://gemini.google.com/app', title: 'Gemini' } } };
+        } else if (expr.includes('ignoreRe') && expr.includes('menuitemradio')) {
+          result = {
+            result: {
+              value: {
+                options: [
+                  { label: 'Helium', description: 'Fast everyday model', selected: true },
+                  { label: 'Neon', description: 'Advanced reasoning model', selected: false },
+                ],
+              },
+            },
+          };
+        } else if (expr.includes('bard-mode-menu-button')) {
+          modelSwitcherOpened = true;
+          result = { result: { value: { found: true, alreadySelected: false, openedMenu: true, currentText: 'Helium' } } };
+        } else if (expr.includes('menuitemradio')) {
+          modelOptionClicked = true;
+          result = { result: { value: { selected: true, text: 'Neon' } } };
+        } else if (expr.includes('targetLower')) {
+          mentionPopupClicked = true;
+          result = { result: { value: { selected: true, text: 'LocalMCP' } } };
+        } else if (expr.includes('scrollIntoView')) {
+          result = { result: { value: { ok: true } } };
+        } else if (expr.includes('sendSels')) {
+          result = { result: { value: { clicked: true } } };
+        } else if (expr.includes('bodySels')) {
+          result = {
+            result: {
+              value: finalReady
+                ? { count: 1, hasNew: true, text: '已切到 Neon 并完成执行。', busy: false, href: 'https://gemini.google.com/app/polish-chat-1', title: 'Gemini Neon' }
+                : { count: 1, hasNew: true, text: '', busy: true, href: 'https://gemini.google.com/app/polish-chat-1', title: 'Gemini Neon' },
+            },
+          };
+        }
+      }
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result }) })));
+    }
+    close() { queueMicrotask(() => this.dispatchEvent(new Event('close'))); }
+  }
+
+  const adapter = createGeminiCdpLlmAdapter({
+    cdpUrl: 'http://127.0.0.1:9222',
+    bindingStore,
+    ensureSessionExposed: () => ({ alias: 'demo', cwd: 'D:\\Demo' }),
+    fetchImpl: mockFetch,
+    WebSocketImpl: PolishMockWS,
+    pollIntervalMs: 10,
+    stableMs: 20,
+    mentionTimeoutMs: 100,
+    modelMenuTimeoutMs: 100,
+    maxWaitMs: 2000,
+  });
+
+  // Live model discovery via listModels() finds default + Helium + Neon and persists in bindingStore
+  const listedModels = await adapter.listModels(GEMINI_CDP_PROVIDER_ID);
+  assert.deepEqual(listedModels.map((m) => m.id), [GEMINI_CDP_MODEL_ID, 'web:Helium', 'web:Neon']);
+  assert.equal(listedModels[1].name, 'Gemini Web · Helium');
+  assert.equal(listedModels[2].name, 'Gemini Web · Neon');
+  const reloadedStore = createGeminiBindingStore({ stateFile });
+  assert.deepEqual(
+    reloadedStore.getMeta('discoveredWebModels').models.map((m) => m.label),
+    ['Helium', 'Neon'],
+  );
+  modelSwitcherOpened = false;
+
+  // Deferred promise simulating a slow MCP tool (resolves 60ms AFTER it starts!)
+  let resolveSlowTool;
+  let toolFinished = false;
+  const slowToolPromise = new Promise((resolve) => {
+    resolveSlowTool = (val) => { toolFinished = true; resolve(val); };
+  });
+
+  setTimeout(() => {
+    adapter.recordExternalToolCall('dsh-polish-1', {
+      name: 'pwsh',
+      arguments: { command: 'npm test' },
+      resultPromise: slowToolPromise,
+    });
+    setTimeout(() => resolveSlowTool({ isError: false, content: [{ type: 'text', text: '96/96 passed' }] }), 60);
+  }, 60);
+
+  const s1 = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: 'web:Neon',
+    sessionId: 'dsh-polish-1',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '跑一下测试' }] }],
+  })) {
+    s1.push(ch);
+  }
+  // Verify Neon model switched + @LocalMCP popup clicked + tool-call yielded BEFORE slowToolPromise finished!
+  assert.equal(modelSwitcherOpened, true);
+  assert.equal(modelOptionClicked, true);
+  assert.equal(mentionPopupClicked, true);
+  assert.equal(typedKeyChars, '@LocalMCP');
+  assert.equal(insertedTexts[0], ' ');
+  assert.equal(s1[s1.length - 1].reason.kind, 'tool-calls');
+  assert.equal(toolFinished, false, 'tool-call must be echoed to DSH immediately while tool is still running!');
+
+  // DSH tools/execute awaits the live promise and receives exact result once done
+  const liveCallId = s1.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call').block.id;
+  const liveResult = await adapter.consumeReplayResult(liveCallId);
+  assert.equal(toolFinished, true);
+  assert.equal(liveResult.content[0].text, '96/96 passed');
+
+  // Resume Step 2 -> final text
+  finalReady = true;
+  const s2 = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: 'web:Neon',
+    sessionId: 'dsh-polish-1',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '跑一下测试' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: liveCallId, name: 'pwsh', arguments: '{"command":"npm test"}' }] },
+      { role: 'tool', toolCallId: liveCallId, content: [{ type: 'text', text: '96/96 passed' }] },
+    ],
+  })) {
+    s2.push(ch);
+  }
+  assert.equal(s2.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), '已切到 Neon 并完成执行。');
+  assert.equal(s2[s2.length - 1].reason.kind, 'stop');
+});
+
+test('Gemini Web CDP UX polish: native reasoning stream, rich Markdown DOM fidelity, silent first-turn model discovery, page error fast-fail & focusBoundTab', async (t) => {
+  const dir = makeTempDir('localmcp-gemini-ux-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  function makeEl(tag, { attrs = {}, classes = [], text = '', children = [] } = {}) {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      classes: [...classes],
+      childNodes: [],
+      parentElement: null,
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      getBoundingClientRect() { return { width: 200, height: 32 }; },
+      matches(sel) {
+        return sel.split(',').map((s) => s.trim()).some((part) => {
+          if (!part || /\s/.test(part)) return false;
+          let rem = part;
+          const attrRe = /\[([a-zA-Z0-9_-]+)(\*?=)"([^"]*)"\]/g;
+          let m;
+          while ((m = attrRe.exec(part)) !== null) {
+            const [, k, op, v] = m;
+            if (k === 'class' && op === '*=') {
+              if (!this.classes.some((c) => c.includes(v))) return false;
+            } else if (this.getAttribute(k) !== v) return false;
+          }
+          rem = rem.replace(attrRe, '');
+          const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+          while ((m = clsRe.exec(rem)) !== null) {
+            if (!this.classes.includes(m[1])) return false;
+          }
+          rem = rem.replace(clsRe, '').trim();
+          return !rem || this.tagName === rem.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const ch of n.childNodes) {
+            if (ch.nodeType === 1) {
+              if (parts.some((p) => {
+                const toks = p.split(/\s+/);
+                if (toks.length === 1) return ch.matches(toks[0]);
+                return ch.matches(toks[toks.length - 1]) && ch.parentElement && ch.parentElement.matches(toks[0]);
+              })) out.push(ch);
+              walk(ch);
+            }
+          }
+        };
+        walk(this);
+        return out;
+      },
+      get textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(''); },
+      get innerText() { return this.textContent; },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text });
+    for (const ch of children) { ch.parentElement = el; el.childNodes.push(ch); }
+    return el;
+  }
+
+  // 1. Rich Markdown + separated thoughts extraction
+  const thoughtsEl = makeEl('model-thoughts', {
+    children: [
+      makeEl('button', { text: 'Show thinking' }),
+      makeEl('div', { text: 'Show thinking' }),
+      makeEl('p', { text: '先检查依赖再输出表格。' }),
+    ],
+  });
+  const tableEl = makeEl('table', {
+    children: [
+      makeEl('tr', { children: [makeEl('th', { text: '模型' }), makeEl('th', { text: '状态' })] }),
+      makeEl('tr', { children: [makeEl('td', { text: 'Neon' }), makeEl('td', { text: '可用' })] }),
+    ],
+  });
+  const olEl = makeEl('ol', {
+    children: [
+      makeEl('li', { children: [makeEl('strong', { text: '第一步' }), makeEl('span', { text: '：检查 ' }), makeEl('a', { attrs: { href: 'https://example.com' }, text: '文档' })] }),
+      makeEl('li', { children: [makeEl('em', { text: '第二步' }), makeEl('span', { text: '：运行测试' })] }),
+    ],
+  });
+  const bodyEl = makeEl('message-content', {
+    children: [
+      makeEl('blockquote', { text: '重要提示' }),
+      olEl,
+      tableEl,
+    ],
+  });
+  const respEl = makeEl('model-response', { children: [thoughtsEl, bodyEl] });
+  const doc = makeEl('document', { children: [respEl] });
+  const readSnap = vm.runInNewContext(buildReadResponseScript(0), {
+    document: doc,
+    window: { location: { href: 'https://gemini.google.com/app/ux-1' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+  assert.equal(readSnap.thoughts, '先检查依赖再输出表格。');
+  assert.ok(!readSnap.text.includes('先检查依赖再输出表格'), 'thoughts must not leak into text');
+  assert.match(readSnap.text, /> 重要提示/);
+  assert.match(readSnap.text, /1\. \*\*第一步\*\*：检查 \[文档\]\(https:\/\/example\.com\)/);
+  assert.match(readSnap.text, /2\. \*第二步\*：运行测试/);
+  assert.match(readSnap.text, /\| 模型 \| 状态 \|\n\| --- \| --- \|\n\| Neon \| 可用 \|/);
+
+  // 2. End-to-end: native reasoning streaming + silent first-turn model discovery + focusBoundTab
+  const stateFile = path.join(dir, 'bindings.json');
+  const bindingStore = createGeminiBindingStore({ stateFile });
+  const openTabs = [
+    { id: 'TAB-UX', type: 'page', title: 'Gemini', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/TAB-UX' },
+  ];
+  let broughtToFront = false;
+  let pollStep = 0;
+  let failWithPageError = false;
+
+  const mockFetch = async (reqUrl) => {
+    if (reqUrl.endsWith('/json/list')) return { ok: true, status: 200, json: async () => openTabs };
+    if (reqUrl.includes('/json/new?')) return { ok: true, status: 200, json: async () => openTabs[0] };
+    throw new Error(`Unexpected fetch: ${reqUrl}`);
+  };
+
+  class UxMockWS extends EventTarget {
+    constructor(wsUrl) { super(); this.wsUrl = wsUrl; queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      let result = {};
+      if (msg.method === 'Page.bringToFront') {
+        broughtToFront = true;
+      } else if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        if (expr.includes('ready: inputFound')) {
+          result = { result: { value: { ready: true, readyState: 'complete', busy: false, responseCount: 0, needsLogin: false, href: openTabs[0].url, title: 'Gemini' } } };
+        } else if (expr.includes('ignoreRe') && expr.includes('menuitemradio')) {
+          result = { result: { value: { options: [{ label: 'Helium', description: 'Fast', selected: true }, { label: 'Neon', description: 'Deep', selected: false }] } } };
+        } else if (expr.includes('bard-mode-menu-button')) {
+          result = { result: { value: { found: true, openedMenu: true, currentText: 'Helium' } } };
+        } else if (expr.includes('scrollIntoView')) {
+          result = { result: { value: { ok: true } } };
+        } else if (expr.includes('sendSels')) {
+          result = { result: { value: { clicked: true } } };
+        } else if (expr.includes('bodySels')) {
+          if (failWithPageError) {
+            result = { result: { value: { count: 0, hasNew: false, text: '', thoughts: '', busy: false, pageError: 'Something went wrong. Please try again.', href: openTabs[0].url, title: 'Gemini' } } };
+          } else {
+            pollStep += 1;
+            openTabs[0].url = 'https://gemini.google.com/app/ux-chat-99';
+            if (pollStep === 1) {
+              result = { result: { value: { count: 1, hasNew: true, text: '', thoughts: '正在分析你的代码…', busy: true, pageError: '', href: openTabs[0].url, title: 'UX Chat' } } };
+            } else {
+              result = { result: { value: { count: 1, hasNew: true, text: '分析完成，一切正常。', thoughts: '正在分析你的代码…完成。', busy: false, pageError: '', href: openTabs[0].url, title: 'UX Chat' } } };
+            }
+          }
+        }
+      }
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: msg.id, result }) })));
+    }
+    close() { queueMicrotask(() => this.dispatchEvent(new Event('close'))); }
+  }
+
+  const adapter = createGeminiCdpLlmAdapter({
+    cdpUrl: 'http://127.0.0.1:9222',
+    bindingStore,
+    fetchImpl: mockFetch,
+    WebSocketImpl: UxMockWS,
+    pollIntervalMs: 10,
+    stableMs: 20,
+    mentionTimeoutMs: 25,
+    modelMenuTimeoutMs: 50,
+    maxWaitMs: 2000,
+  });
+
+  const chunks = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-ux-1',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '分析一下' }] }],
+  })) {
+    chunks.push(ch);
+  }
+  const reasoningEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'reasoning');
+  const textEnd = chunks.find((c) => c.type === 'block-end' && c.block?.type === 'text');
+  assert.ok(reasoningEnd, `expected native reasoning block, got chunks: ${JSON.stringify(chunks)}`);
+  assert.equal(reasoningEnd.block.text, '正在分析你的代码…完成。');
+  assert.ok(textEnd, 'expected text block after reasoning');
+  assert.equal(textEnd.block.text, '分析完成，一切正常。');
+  assert.equal(chunks[chunks.length - 1].reason.kind, 'stop');
+
+  // First live turn silently discovered Helium & Neon without manual /localmcp cdp models
+  assert.deepEqual(
+    bindingStore.getMeta('discoveredWebModels').models.map((m) => m.label),
+    ['Helium', 'Neon'],
+  );
+
+  // focusBoundTab brings the bound tab to front
+  const focusRes = await adapter.focusBoundTab('dsh-ux-1');
+  assert.equal(focusRes.focused, true);
+  assert.equal(broughtToFront, true);
+
+  // Page error fails fast instead of waiting until maxWaitMs
+  failWithPageError = true;
+  const errChunks = [];
+  for await (const ch of adapter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-ux-1',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '再试一次' }] }],
+  })) {
+    errChunks.push(ch);
+  }
+  const lastErr = errChunks[errChunks.length - 1];
+  assert.equal(lastErr.reason.kind, 'error');
+  assert.match(lastErr.reason.failure.message, /Something went wrong/);
+});
+
+test('Gemini Web CDP real-DOM calibration: gem-mode-menu 2-line models, upsell/thinking_level filter, data-mode-id click, mention sidebar guard, message-actions noise & sessionId prompt', () => {
+  function makeEl(tag, { classes = [], attrs = {}, text = '', children = [] } = {}) {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      classes: [...classes],
+      attrs: { ...attrs },
+      childNodes: [],
+      parentElement: null,
+      clicked: false,
+      classList: { contains: (c) => el.classes.includes(c) },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      getBoundingClientRect() { return { width: 120, height: 32 }; },
+      click() { this.clicked = true; },
+      matches(sel) {
+        return sel.split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+          let rem = part;
+          const attrRe = /\[([^\]=]+)(?:(\*?=)"([^"]*)")?\]/g;
+          let m;
+          while ((m = attrRe.exec(part)) !== null) {
+            const [, k, op, v] = m;
+            if (!op) {
+              if (this.getAttribute(k) === null) return false;
+            } else if (op === '*=') {
+              if (!String(this.getAttribute(k) || '').includes(v)) return false;
+            } else if (this.getAttribute(k) !== v) return false;
+          }
+          rem = rem.replace(attrRe, '');
+          const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+          while ((m = clsRe.exec(rem)) !== null) {
+            if (!this.classes.includes(m[1])) return false;
+          }
+          rem = rem.replace(clsRe, '').trim();
+          return !rem || this.tagName === rem.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const ch of n.childNodes) {
+            if (ch.nodeType === 1) {
+              if (parts.some((p) => {
+                const toks = p.split(/\s+/);
+                if (toks.length === 1) return ch.matches(toks[0]);
+                return ch.matches(toks[toks.length - 1]) && ch.closest(toks[0]);
+              })) out.push(ch);
+              walk(ch);
+            }
+          }
+        };
+        walk(this);
+        return out;
+      },
+      get textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(''); },
+      get innerText() { return this.textContent; },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text });
+    for (const ch of children) { ch.parentElement = el; el.childNodes.push(ch); }
+    return el;
+  }
+  const runVm = (script, doc) => vm.runInNewContext(script, {
+    document: doc,
+    window: { location: { href: 'https://gemini.google.com/app/live-dom-1' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+
+  // 1. Real Chrome 159 <gem-menu data-test-id="gem-mode-menu"> structure
+  const itemAuto = makeEl('gem-menu-item', { attrs: { role: 'menuitemradio', 'data-mode-id': '8c46e95b1a07cecc', 'aria-checked': 'false' }, text: '自动\n根据需求调整回答' });
+  const itemHelium = makeEl('gem-menu-item', { attrs: { role: 'menuitemradio', 'data-mode-id': '56fdd199312815e2', 'aria-checked': 'false' }, text: '日常帮助\nHelium' });
+  const itemNeon = makeEl('gem-menu-item', { classes: ['selected'], attrs: { role: 'menuitemradio', 'data-mode-id': 'e6fa609c3fa255c0', 'aria-checked': 'true' }, text: '更深入的分析\nNeon' });
+  const itemUpsell = makeEl('gem-menu-item', { attrs: { role: 'menuitemradio', 'data-mode-id': 'upsell_MODE_CATEGORY_ULTRA', 'aria-checked': 'false' }, text: '代码和复杂工作\nCarbon' });
+  const itemThinking = makeEl('gem-menu-item', { attrs: { role: 'menuitem', value: 'thinking_level' }, text: '思考等级' });
+  const modeMenu = makeEl('gem-menu', { attrs: { role: 'menu', 'data-test-id': 'gem-mode-menu' }, children: [itemAuto, itemHelium, itemNeon, itemUpsell, itemThinking] });
+  const modeDoc = makeEl('document', { children: [modeMenu] });
+
+  const readRes = runVm(buildReadModelMenuOptionsScript(), modeDoc);
+  assert.deepEqual(JSON.parse(JSON.stringify(readRes.options)), [
+    { label: '自动', description: '根据需求调整回答', selected: false, modeId: '8c46e95b1a07cecc' },
+    { label: 'Helium', description: '日常帮助', selected: false, modeId: '56fdd199312815e2' },
+    { label: 'Neon', description: '更深入的分析', selected: true, modeId: 'e6fa609c3fa255c0' },
+  ]);
+
+  // Clicking by modeId clicks exact Helium option; clicking by label also parses 2-line item
+  const clickById = runVm(buildClickModelOptionScript('Helium', '56fdd199312815e2'), modeDoc);
+  assert.equal(clickById.selected, true);
+  assert.equal(itemHelium.clicked, true);
+  assert.equal(itemUpsell.clicked, false);
+
+  const clickByLabel = runVm(buildClickModelOptionScript('Neon'), modeDoc);
+  assert.equal(clickByLabel.selected, true);
+  assert.equal(clickByLabel.text, 'Neon');
+  assert.equal(itemNeon.clicked, true);
+
+  // 2. Real @LocalMCP popup vs sidebar chat named "LocalMCP"
+  const sidebarChat = makeEl('button', { attrs: { role: 'menuitem' }, text: 'LocalMCP' });
+  const sidebar = makeEl('side-navigation-v2', { children: [sidebarChat] });
+  const popupItem = makeEl('button', { attrs: { role: 'menuitem' }, text: 'LocalMCP' });
+  const popupPanel = makeEl('div', { classes: ['cdk-overlay-pane', 'at-mentions-menu-redesign-panel'], children: [popupItem] });
+  const mentionDoc = makeEl('document', { children: [sidebar, popupPanel] });
+  const mentionPick = runVm(buildClickMentionOptionScript('LocalMCP'), mentionDoc);
+  assert.equal(mentionPick.selected, true);
+  assert.equal(popupItem.clicked, true);
+  assert.equal(sidebarChat.clicked, false, 'must NEVER click a sidebar history item named LocalMCP');
+
+  // Even if popup hasn't opened yet, sidebar item must NEVER be clicked
+  const noPopupSidebar = makeEl('button', { attrs: { role: 'menuitem' }, text: 'LocalMCP' });
+  const noPopupDoc = makeEl('document', { children: [makeEl('side-navigation-v2', { children: [noPopupSidebar] })] });
+  const noPopupPick = runVm(buildClickMentionOptionScript('LocalMCP'), noPopupDoc);
+  assert.equal(noPopupPick.selected, false);
+  assert.equal(noPopupSidebar.clicked, false);
+
+  // 3. Real <model-response> with <thinking-overlay> and <message-actions> noise
+  const thinkingOverlay = makeEl('thinking-overlay', { children: [makeEl('p', { text: '这是 thinking-overlay 里的真实思考' })] });
+  const msgActions = makeEl('message-actions', { text: '用户原话不应泄漏进正文' });
+  const realBody = makeEl('message-content', {
+    children: [
+      makeEl('div', { classes: ['markdown', 'markdown-main-panel'], children: [makeEl('p', { text: '这是纯净的正文回复。' })] }),
+    ],
+  });
+  const realResp = makeEl('model-response', { children: [thinkingOverlay, realBody, msgActions] });
+  const realSnap = runVm(buildReadResponseScript(0), makeEl('document', { children: [realResp] }));
+  assert.equal(realSnap.thoughts, '这是 thinking-overlay 里的真实思考');
+  assert.equal(realSnap.text, '这是纯净的正文回复。');
+  assert.ok(!realSnap.text.includes('用户原话不应泄漏进正文'));
+
+  // 4. buildGeminiOutboundPrompt includes both sessionAlias and sessionId when distinct
+  const outbound = buildGeminiOutboundPrompt({
+    messages: [{ role: 'user', content: '你好' }],
+    sessionId: 'sess-real-9876',
+    sessionAlias: 'geminilocalmcp',
+    sessionMeta: { cwd: 'D:\\Program\\Geminilocalmcp' },
+  });
+  assert.match(outbound.promptText, /<dsh-session-binding\b[^>]*session="geminilocalmcp"/);
+  assert.match(outbound.promptText, /session_id="sess-real-9876"/);
+  assert.match(outbound.promptText, /dsh_session="geminilocalmcp"/);
+});
+
+test('Gemini Web CDP zero-regex auxiliary routing: classifies structural auxiliary calls, routes to API model, and protects CDP tabs', async () => {
+  let fetchCalls = 0;
+  const routedCalls = [];
+  const adapterWithRouter = createGeminiCdpLlmAdapter({
+    cdpUrl: 'http://127.0.0.1:9222',
+    bindingStore: createGeminiBindingStore({ stateFile: null }),
+    isMainRequest: (opts) => isDeepFrozenLoopRequest(opts),
+    routeAuxiliary: async (opts, cls) => {
+      routedCalls.push({ purpose: cls.purpose, reason: cls.reason, sessionId: opts.sessionId || '' });
+      return (async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: `ROUTED:${cls.purpose || cls.reason}` };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: `ROUTED:${cls.purpose || cls.reason}` } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error('CDP must NOT be called for auxiliary/stateless calls!');
+    },
+  });
+
+  // 1. Structural classification checks (zero prompt-text regexes)
+  const frozenMain = Object.freeze({
+    sessionId: 'dsh-main-1',
+    messages: Object.freeze([{ role: 'user', content: [{ type: 'text', text: 'hello' }] }]),
+  });
+  assert.equal(isDeepFrozenLoopRequest(frozenMain), true);
+  assert.equal(classifyLlmRequest(frozenMain, { isMainRequest: isDeepFrozenLoopRequest }).kind, 'main');
+  assert.equal(classifyLlmRequest({ messages: [] }).kind, 'auxiliary');
+  assert.equal(classifyLlmRequest({ sessionId: 's1', purpose: 'timeline-report', messages: [] }).kind, 'auxiliary');
+  assert.equal(classifyLlmRequest({ sessionId: 's1', messages: [] }, { isMainRequest: isDeepFrozenLoopRequest }).kind, 'auxiliary');
+
+  // 2. Auxiliary call WITH same sessionId (e.g. Timeline report / custom plugin hook) routes to API model, 0 CDP calls
+  const routedChunks = [];
+  for await (const ch of adapterWithRouter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-active-sess-1',
+    purpose: 'timeline-report',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Write a Timeline report' }] }],
+  })) {
+    routedChunks.push(ch);
+  }
+  assert.equal(fetchCalls, 0, 'must open ZERO Chrome tabs when auxiliary request is shunted to API model');
+  assert.equal(routedCalls.length, 1);
+  assert.equal(routedChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'ROUTED:timeline-report');
+  assert.equal(routedChunks[routedChunks.length - 1].reason.kind, 'stop');
+
+  // 3. Hand-built (non-frozen) plugin call with same sessionId and no purpose still routes via isMainRequest -> false
+  const pluginChunks = [];
+  for await (const ch of adapterWithRouter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    sessionId: 'dsh-active-sess-1',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'custom plugin background task' }] }],
+  })) {
+    pluginChunks.push(ch);
+  }
+  assert.equal(fetchCalls, 0);
+  assert.equal(routedCalls.length, 2);
+  assert.equal(pluginChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'ROUTED:host_classified');
+
+  // 4. Without an API fallback router: title purpose synthesizes local title; other auxiliary calls quietly skip
+  const adapterNoRouter = createGeminiCdpLlmAdapter({
+    cdpUrl: 'http://127.0.0.1:9222',
+    bindingStore: createGeminiBindingStore({ stateFile: null }),
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error('CDP must NOT be called for auxiliary/stateless calls!');
+    },
+  });
+  const titleChunks = [];
+  for await (const ch of adapterNoRouter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    purpose: 'session-title',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '帮我重构登录模块的鉴权逻辑' }] }],
+  })) {
+    titleChunks.push(ch);
+  }
+  assert.equal(fetchCalls, 0);
+  const titleText = titleChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('');
+  assert.equal(titleText, '帮我重构登录模块的鉴权逻辑');
+  assert.equal(titleChunks[titleChunks.length - 1].reason.kind, 'stop');
+
+  const bgChunks = [];
+  for await (const ch of adapterNoRouter.stream({
+    provider: GEMINI_CDP_PROVIDER_ID,
+    model: GEMINI_CDP_MODEL_ID,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'summarize internal telemetry' }] }],
+  })) {
+    bgChunks.push(ch);
+  }
+  assert.equal(fetchCalls, 0, 'must open ZERO Chrome tabs for stateless non-title background call');
+  assert.equal(bgChunks[bgChunks.length - 1].reason.kind, 'error');
+  assert.match(bgChunks[bgChunks.length - 1].reason.failure.message, /后台辅助请求/);
+});
+
+test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahead, dsh-ahead, and bilateral divergence', () => {
+  const wrapped = '@LocalMCP [DSH 会话绑定: demo | 工作目录: D:\\app]\n\n[DSH 系统上下文]\nrules\n[DSH 系统上下文结束]\n\n[此前在其他模型中产生的上下文同步]\n用户: hi\n[上下文同步结束]\n\n帮我检查一下日志';
+  assert.equal(stripDshPromptWrappers(wrapped), '帮我检查一下日志');
+
+  const baseLedger = {
+    watermark: { dshTurnCount: 1, webTurnCount: 1 },
+    entries: [],
+  };
+  const turn1 = { userText: '第一轮问题', assistantText: '第一轮回答' };
+  const webExtra = { userText: '网页端单独追问', assistantText: '网页端单独回复' };
+  const dshExtra = { userText: 'DSH 切 DeepSeek 追问', assistantText: 'DeepSeek 回复' };
+
+  // 1. Web ahead (user chatted directly in Gemini Web) -> web_ahead, pulls webExtra
+  const webAhead = reconcileSyncLedger({
+    ledger: baseLedger,
+    webTurns: [turn1, webExtra],
+    dshTurns: [turn1],
+  });
+  assert.equal(webAhead.status, 'web_ahead');
+  assert.equal(webAhead.diverged, false);
+  assert.equal(webAhead.newWebTurns.length, 1);
+  assert.equal(webAhead.newWebTurns[0].userText, '网页端单独追问');
+
+  // 2. DSH ahead (user switched to another model in DSH) -> dsh_ahead
+  const dshAhead = reconcileSyncLedger({
+    ledger: baseLedger,
+    webTurns: [turn1],
+    dshTurns: [turn1, dshExtra],
+  });
+  assert.equal(dshAhead.status, 'dsh_ahead');
+  assert.equal(dshAhead.diverged, false);
+  assert.equal(dshAhead.newDshTurns.length, 1);
+
+  // 3. Bilateral divergence (both DSH and Web advanced since watermark) -> diverged
+  const diverged = reconcileSyncLedger({
+    ledger: baseLedger,
+    webTurns: [turn1, webExtra],
+    dshTurns: [turn1, dshExtra],
+  });
+  assert.equal(diverged.status, 'diverged');
+  assert.equal(diverged.diverged, true);
+  assert.equal(diverged.divergence.webAheadCount, 1);
+  assert.equal(diverged.divergence.dshAheadCount, 1);
+
+  // 4. Historical hash mismatch with 0 new turns on both sides must NOT trigger a false-positive divergence
+  const edited = reconcileSyncLedger({
+    ledger: {
+      watermark: { dshTurnCount: 1, webTurnCount: 1 },
+      entries: [{ webTurnIdx: 0, userHash: 'old_hash_mismatch', assistantHash: 'old_hash' }],
+    },
+    webTurns: [turn1],
+    dshTurns: [turn1],
+  });
+  assert.equal(edited.status, 'in_sync');
+  assert.equal(edited.diverged, false);
+  assert.equal(edited.historyEdited, true);
+
+  // 5. Retroactive Markdown formatting during streaming (e.g. **bold**) must NOT duplicate chars or freeze subsequent deltas
+  const poll1 = '刚才从 DSH 发过来的这条消息本身出现了严重的';
+  const poll2 = '刚才从 DSH 发过来的这条消息本身出现了**严重的串位和截断**（你的真实发言被顶掉了';
+  const poll3 = '刚才从 DSH 发过来的这条消息本身出现了**严重的串位和截断**（你的真实发言被顶掉了，且正文被截断）';
+  let emitted = '';
+  const d1 = computeStreamingTextDelta(emitted, poll1);
+  emitted += d1;
+  const d2 = computeStreamingTextDelta(emitted, poll2);
+  emitted += d2;
+  const d3 = computeStreamingTextDelta(emitted, poll3);
+  emitted += d3;
+  assert.equal(d2, '串位和截断**（你的真实发言被顶掉了');
+  assert.equal(d3, '，且正文被截断）');
+  assert.ok(!emitted.includes('严重的重的'), 'must not duplicate characters around retroactive markdown markers');
+
+  // 6. Trailing <system-reminder> user message must not hijack latestUserText
+  assert.equal(isSyntheticSystemUserMessage('<system-reminder>\nTime sampled\n</system-reminder>'), true);
+  assert.equal(isSyntheticSystemUserMessage('真实的用户问题'), false);
+  const outboundWithReminder = buildGeminiOutboundPrompt({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '真实的用户问题' }] },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled: 2026-12-28\n</system-reminder>' }] },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/abc12345', lastSyncedCount: 0 },
+  });
+  assert.equal(outboundWithReminder.promptText, '真实的用户问题');
+
+  // 7. Trailing time-context / developer / system-reminder after a tool result MUST still be recognized as tool continuation
+  assert.equal(isToolContinuationMessages([
+    { role: 'user', content: [{ type: 'text', text: 'check files' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'lmcp_echo_1', name: 'read', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'lmcp_echo_1', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'developer', content: [{ type: 'text', text: 'time-context\nTime sampled while preparing turn 21, step 15' }] },
+  ]), true);
+  assert.equal(isToolContinuationMessages([
+    { role: 'tool', toolCallId: 'lmcp_echo_1', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>\nTime sampled\n</system-reminder>' }] },
+  ]), true);
+  assert.equal(isToolContinuationMessages([
+    { role: 'tool', toolCallId: 'lmcp_echo_1', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: '新的真实用户提问' }] },
+  ]), false);
+
+  // 8. Own lmcp_echo_* tool results must NOT be synced back into [此前在其他模型中产生的上下文同步]
+  const outboundNoEchoTool = buildGeminiOutboundPrompt({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '第一问' }] },
+      { role: 'assistant', source: { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }, content: [{ type: 'text', text: '第一答' }] },
+      { role: 'tool', toolCallId: 'lmcp_echo_abc123', content: [{ type: 'text', text: 'HUGE_FILE_DUMP_FROM_LOCALMCP' }] },
+      { role: 'user', content: [{ type: 'text', text: '第二问' }] },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/abc12345', lastSyncedCount: 0 },
+  });
+  assert.ok(!outboundNoEchoTool.promptText.includes('HUGE_FILE_DUMP_FROM_LOCALMCP'));
+
+  // 9. Virtual-scroll ID anchoring: if baselineIds contains the last node's id, hasNew MUST stay false even when count > baselineCount
+  const makeSimpleEl = (id, text) => ({
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    id,
+    childNodes: [{ nodeType: 3, nodeValue: text }],
+    innerText: text,
+    textContent: text,
+    getBoundingClientRect: () => ({ width: 100, height: 20 }),
+    getAttribute: () => null,
+    matches: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const docVirtualScroll = {
+    title: 'Gemini',
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === 'model-response' ? [makeSimpleEl('old-1', 'old1'), makeSimpleEl('old-2', 'old2')] : []),
+  };
+  const snapVirtual = vm.runInNewContext(buildReadResponseScript(1, ['old-2']), {
+    document: docVirtualScroll,
+    window: { location: { href: 'https://gemini.google.com/app/test' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+  assert.equal(snapVirtual.hasNew, false);
+  assert.equal(snapVirtual.text, '');
+
+  // 9b. Hidden recycled DOM node (innerText === '') and historical text head fingerprint MUST both be rejected
+  const hiddenRecycledEl = {
+    ...makeSimpleEl('new-id-99', '确实不应该继续走打地鼠式正则拦截的路——这是一段历史回复'),
+    innerText: '',
+  };
+  const snapHidden = vm.runInNewContext(buildReadResponseScript(1, ['old-1'], []), {
+    document: {
+      title: 'Gemini',
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === 'model-response' ? [makeSimpleEl('old-1', 'old1'), hiddenRecycledEl] : []),
+    },
+    window: { location: { href: 'https://gemini.google.com/app/test' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+  assert.equal(snapHidden.text, '', 'hidden recycled DOM node with empty innerText must return empty text');
+
+  const visibleRecycledEl = makeSimpleEl('new-id-100', '确实不应该继续走打地鼠式正则拦截的路——这是一段历史回复，补充内容');
+  const snapRecycledHead = vm.runInNewContext(buildReadResponseScript(1, ['old-1'], ['确实不应该继续走打地鼠式正则拦截的路——这是一段历史回复']), {
+    document: {
+      title: 'Gemini',
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === 'model-response' ? [makeSimpleEl('old-1', 'old1'), visibleRecycledEl] : []),
+    },
+    window: { location: { href: 'https://gemini.google.com/app/test' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+  assert.equal(snapRecycledHead.text, '', 'recycled historical response matching baselineTextHeads must be rejected');
+
+  // 10. Mid-turn context injection queue: classifies passive vs substantive injections, preserves continuation even with subagent/steering notices, and handles injection-only turns
+  assert.equal(isPassiveSnapshotInjection('time-context\nTime sampled while preparing turn 21, step 15'), true);
+  assert.equal(isPassiveSnapshotInjection('子代理 worker-1 已完成代码审查，发现 2 处问题'), false);
+  const seen = new Set();
+  const extracted = extractMidTurnInjections([
+    { role: 'user', content: [{ type: 'text', text: '旧消息' }] },
+    { role: 'tool', toolCallId: 'lmcp_echo_99', content: [{ type: 'text', text: 'tool out' }] },
+    { role: 'developer', content: [{ type: 'text', text: 'time-context\nTime sampled while preparing turn 22' }] },
+    { role: 'developer', content: [{ type: 'text', text: '子代理 reviewer 已完成，结论：LGTM' }] },
+    { role: 'developer', content: [{ type: 'text', text: '子代理 reviewer 已完成，结论：LGTM' }] },
+  ], 1, seen);
+  assert.equal(extracted.passive.length, 1);
+  assert.equal(extracted.active.length, 1, 'duplicate mid-turn injection must be deduplicated');
+  assert.match(extracted.active[0].text, /子代理 reviewer/);
+
+  const formattedInj = formatQueuedInjectionsPrompt(extracted.active);
+  assert.match(formattedInj, /<dsh-runtime-injection\b[^>]*non_user="true"/);
+  assert.match(formattedInj, /并非用户本人新输入的普通对话/);
+  assert.match(formattedInj, /子代理 reviewer/);
+  assert.equal(stripDshPromptWrappers(`${formattedInj}\n\n真实用户问题`), '真实用户问题');
+
+  // Active turn continuation MUST stay true even when a substantive subagent/steering message arrives right after an lmcp_echo_* tool result
+  const activeTurnStub = { emittedToolCallIds: new Set(['lmcp_echo_99']), lastObservedMsgCount: 1 };
+  assert.equal(isToolContinuationMessages([
+    { role: 'user', content: [{ type: 'text', text: '主任务' }] },
+    { role: 'tool', toolCallId: 'lmcp_echo_99', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', content: [{ type: 'text', text: '[子代理 worker-1 汇报] 测试全部通过' }] },
+  ], activeTurnStub), true);
+
+  // Injection-only turn (subagent finishes after assistant replied, no new human user message) sends labeled injection instead of re-sending old user prompt
+  const outboundInjOnly = buildGeminiOutboundPrompt({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '很久以前的老问题' }] },
+      { role: 'assistant', source: { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }, content: [{ type: 'text', text: '之前的回答' }] },
+      { role: 'developer', content: [{ type: 'text', text: '子代理 worker-2 已完成：构建成功' }] },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/abc12345', lastSyncedCount: 2 },
+  });
+  assert.match(outboundInjOnly.promptText, /<dsh-runtime-injection\b[^>]*non_user="true"/);
+  assert.match(outboundInjOnly.promptText, /并非用户本人新输入的普通对话/);
+  assert.match(outboundInjOnly.promptText, /子代理 worker-2 已完成/);
+  assert.ok(!outboundInjOnly.promptText.includes('很久以前的老问题'));
+
+  // 11. User image attachments emit ordered <dsh-image-manifest source="user-attachment"> & outboundImages for CDP upload
+  const outboundWithImage = buildGeminiOutboundPrompt({
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'image', attachment: { attachmentId: 'att_img_1', name: 'screenshot.png', width: 1280, height: 720, mediaType: 'image/png', bytes: 1024 } },
+          { type: 'text', text: '帮我看看这个界面有什么问题' },
+        ],
+      },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/abc12345', lastSyncedCount: 0 },
+    sessionAlias: 'geminilocalmcp',
+    resolveAttachmentPath: (kind, ref) => (kind === 'image' && ref.attachmentId === 'att_img_1' ? 'C:\\Users\\demo\\.dsh\\attachments\\screenshot.png' : ''),
+  });
+  assert.equal(outboundWithImage.outboundImages.length, 1);
+  assert.equal(outboundWithImage.outboundImages[0].hostPath, 'C:\\Users\\demo\\.dsh\\attachments\\screenshot.png');
+  assert.match(outboundWithImage.promptText, /<dsh-image-manifest source="user-attachment" count="1" delivery="cdp-native-upload">/);
+  assert.match(outboundWithImage.promptText, /1\. index=1 \| name="screenshot\.png" \| path="C:\\Users\\demo\\\.dsh\\attachments\\screenshot\.png" \| size="1280x720" \| mime="image\/png"/);
+  assert.match(outboundWithImage.promptText, /帮我看看这个界面有什么问题/);
+  assert.equal(stripDshPromptWrappers(outboundWithImage.promptText), '帮我看看这个界面有什么问题');
+
+  // 12. Ordered multi-image read_image manifest maps 1..N uploaded images to exact local paths & callIds
+  const readManifest = formatImageDeliveryManifest([
+    { name: 'a.png', path: 'D:\\work\\a.png', width: 800, height: 600, mimeType: 'image/png', callId: 'call_1', status: 'uploaded' },
+    { name: 'b.jpg', path: 'D:\\work\\b.jpg', width: 640, height: 480, mimeType: 'image/jpeg', callId: 'call_2', status: 'uploaded' },
+  ], { source: 'read_image', delivery: 'cdp-native-upload', nonUser: true });
+  assert.match(readManifest, /<dsh-image-manifest source="read_image" count="2" delivery="cdp-native-upload" non_user="true">/);
+  assert.match(readManifest, /1\. index=1 \| name="a\.png" \| path="D:\\work\\a\.png" \| size="800x600" \| mime="image\/png" \| call_id="call_1"/);
+  assert.match(readManifest, /2\. index=2 \| name="b\.jpg" \| path="D:\\work\\b\.jpg" \| size="640x480" \| mime="image\/jpeg" \| call_id="call_2"/);
+  assert.equal(stripDshPromptWrappers(`${readManifest}\n\n后续正文`), '后续正文');
+});
+
+test('Gemini Web CDP: body text still extracted inside ancestor with "thought"/"tool-call" class & launchDedicatedChrome uses fixed profile dir', async (t) => {
+  const dir = makeTempDir('localmcp-gemini-dedicated-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Ancestor wrapper with "has-thoughts" or "with-tool-call" class must NOT suppress real message-content body text
+  function makeEl(tag, { classes = [], attrs = {}, text = '', children = [] } = {}) {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      classes: [...classes],
+      attrs: { ...attrs },
+      childNodes: [],
+      parentElement: null,
+      classList: { contains: (c) => el.classes.includes(c) },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      getBoundingClientRect() { return { width: 200, height: 40 }; },
+      matches(sel) {
+        return sel.split(',').map((s) => s.trim()).filter(Boolean).some((part) => {
+          let rem = part;
+          const attrRe = /\[([^\]=]+)(?:(\*?=)"([^"]*)")?\]/g;
+          let m;
+          while ((m = attrRe.exec(part)) !== null) {
+            const [, k, op, v] = m;
+            if (!op) { if (this.getAttribute(k) === null) return false; }
+            else if (op === '*=') { if (!String(this.getAttribute(k) || '').includes(v)) return false; }
+            else if (this.getAttribute(k) !== v) return false;
+          }
+          rem = rem.replace(attrRe, '');
+          const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+          while ((m = clsRe.exec(rem)) !== null) {
+            if (!this.classes.includes(m[1])) return false;
+          }
+          rem = rem.replace(clsRe, '').trim();
+          return !rem || this.tagName === rem.toUpperCase();
+        });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches && cur.matches(sel)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map((s) => s.trim()).filter(Boolean);
+        const walk = (n) => {
+          for (const ch of n.childNodes) {
+            if (ch.nodeType === 1) {
+              if (parts.some((p) => {
+                const toks = p.split(/\s+/);
+                if (toks.length === 1) return ch.matches(toks[0]);
+                return ch.matches(toks[toks.length - 1]) && ch.closest(toks[0]);
+              })) out.push(ch);
+              walk(ch);
+            }
+          }
+        };
+        walk(this);
+        return out;
+      },
+      get textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(''); },
+      get innerText() { return this.textContent; },
+    };
+    if (text) el.childNodes.push({ nodeType: 3, nodeValue: text });
+    for (const ch of children) { ch.parentElement = el; el.childNodes.push(ch); }
+    return el;
+  }
+  const resp = makeEl('model-response', {
+    classes: ['response-with-thoughts', 'has-tool-call-result'],
+    children: [
+      makeEl('thinking-overlay', { children: [makeEl('p', { text: '内部思考内容' })] }),
+      makeEl('message-content', {
+        children: [makeEl('div', { classes: ['markdown', 'markdown-main-panel'], children: [makeEl('p', { text: '这是工具调用后的完整正文。' })] })],
+      }),
+    ],
+  });
+  const snap = vm.runInNewContext(buildReadResponseScript(0), {
+    document: makeEl('document', { children: [resp] }),
+    window: { location: { href: 'https://gemini.google.com/app/c3efa0c0fdaa0475' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+  assert.equal(snap.thoughts, '内部思考内容');
+  assert.equal(snap.text, '这是工具调用后的完整正文。');
+
+  // 2. launchDedicatedChrome spawns detached Chrome with fixed --user-data-dir and loopback --remote-debugging-port
+  const fakeBin = path.join(dir, 'chrome-fake.exe');
+  fs.writeFileSync(fakeBin, 'fake', 'utf8');
+  const profileDir = path.join(dir, 'profile');
+  assert.equal(resolveDedicatedChromeProfileDir(profileDir), path.resolve(profileDir));
+
+  let spawned = null;
+  let pollCount = 0;
+  const launchRes = await launchDedicatedChrome({
+    cdpUrl: 'http://127.0.0.1:9333',
+    profileDir,
+    chromeBin: fakeBin,
+    readyTimeoutMs: 2000,
+    fetchImpl: async () => {
+      pollCount += 1;
+      if (pollCount === 1) throw new Error('ECONNREFUSED');
+      return { ok: true, status: 200, json: async () => [{ id: 'T1', type: 'page', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/page/T1' }] };
+    },
+    spawnImpl: (exe, args, opts) => {
+      spawned = { exe, args, opts };
+      return { pid: 42424, unref() {} };
+    },
+  });
+  assert.equal(launchRes.launched, true);
+  assert.equal(launchRes.pid, 42424);
+  assert.equal(spawned.exe, fakeBin);
+  assert.ok(spawned.args.includes('--remote-debugging-port=9333'));
+  assert.ok(spawned.args.includes('--remote-debugging-address=127.0.0.1'));
+  assert.ok(spawned.args.includes(`--user-data-dir=${path.resolve(profileDir)}`));
+  assert.equal(spawned.opts.detached, true);
+});
+
+test('createWebTurnWriter: blocks open-turn concurrent writes (seq=561 repro), deduplicates deferred pulls, flushes atomically post-idle & rejects busy manual sync', async () => {
+  const sid = 'session-race-repro-561';
+  const bindingStore = createGeminiBindingStore({ stateFile: null });
+  bindingStore.set(sid, {
+    chatUrl: 'https://gemini.google.com/app/race561',
+    title: 'Race Repro',
+    lastSyncedCount: 2,
+    syncLedger: {
+      version: 1,
+      entries: [{ origin: 'dsh', userHash: 'u0', assistantHash: 'a0' }],
+      watermark: { webTurnCount: 1, dshTurnCount: 1 },
+      diverged: false,
+      divergence: null,
+      lastSyncedAt: '2026-12-28T00:00:00.000Z',
+    },
+  });
+
+  // Simulate live DSH session with turn 17 currently open at seq=561 / step 1 started
+  let seq = 561;
+  let openTurnStartSeq = 561;
+  let lastTurn = 17;
+  let lastStepBoundary = { kind: 'start', turn: 17, step: 1 };
+  let appendBatchCalls = 0;
+  let flushCalls = 0;
+  const appendedEvents = [];
+  const committedMessages = [
+    { role: 'user', content: [{ type: 'text', text: '第1轮问题' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '第1轮回答' }] },
+  ];
+
+  const fakeSession = {
+    id: sid,
+    deriveMessages: () => committedMessages.slice(),
+    append(inputs) {
+      appendBatchCalls += 1;
+      for (const ev of inputs) {
+        const [kind, payload] = ev;
+        if (kind === 'turn/start' && openTurnStartSeq != null) {
+          throw new Error(`MODEL_SWITCH_COMPACTION_FAILED: nested turn/start while openTurnStartSeq=${openTurnStartSeq}`);
+        }
+        seq += 1;
+        if (kind === 'turn/start') {
+          openTurnStartSeq = seq;
+          lastTurn = payload.turn;
+        } else if (kind === 'step/start') {
+          lastStepBoundary = { kind: 'start', turn: payload.turn, step: payload.step };
+        } else if (kind === 'step/end') {
+          lastStepBoundary = { kind: 'end', turn: payload.turn, step: payload.step };
+        } else if (kind === 'turn/end') {
+          openTurnStartSeq = null;
+        } else if (kind === 'user/message' && payload) {
+          committedMessages.push(payload.message || payload);
+        } else if (kind === 'assistant/message' && payload && payload.message) {
+          committedMessages.push(payload.message);
+        }
+        appendedEvents.push(ev);
+      }
+    },
+  };
+
+  const fakeAgent = { id: sid, status: 'running', session: fakeSession };
+  const activeAgentSteps = new Map([[sid, 1]]);
+  let activeCdpTurn = true;
+
+  const fakeCtx = {
+    sessions: {
+      get: (id) => (id === sid ? fakeSession : undefined),
+      flush: async () => { flushCalls += 1; },
+    },
+    agents: {
+      get: (id) => (id === sid ? fakeAgent : undefined),
+      turnBoundaryOf: () => ({ openTurnStartSeq, lastTurn, lastStepBoundary }),
+    },
+    get(key) { return this[key]; },
+    logger: { warn() {}, info() {} },
+  };
+
+  const writer = createWebTurnWriter(fakeCtx, {
+    geminiBindingStore: bindingStore,
+    activeAgentSteps,
+    hasActiveTurn: () => activeCdpTurn,
+  });
+
+  // 1. Open turn at seq=561: pull_before_push defers & deduplicates without touching session.append
+  assert.equal(writer.isSessionTurnOpen(sid), true);
+  const webTurn = { userText: '网页端追问', assistantText: '网页端回复' };
+  const pull1 = await writer.appendWebTurnsToDshSession(sid, [webTurn], { deferIfOpen: true });
+  assert.equal(pull1.appendedCount, 0);
+  assert.equal(pull1.deferredCount, 1);
+  assert.equal(appendBatchCalls, 0);
+
+  const pullDup = await writer.appendWebTurnsToDshSession(sid, [webTurn], { deferIfOpen: true });
+  assert.equal(pullDup.appendedCount, 0);
+  assert.equal(pullDup.deferredCount, 0);
+  assert.equal(appendBatchCalls, 0);
+
+  // 2. Manual sync (deferIfOpen: false) during active turn returns skippedBusy and does NOT enqueue
+  const manualBusy = await writer.appendWebTurnsToDshSession(
+    sid,
+    [{ userText: '手动同步测试', assistantText: '不应落盘' }],
+    { deferIfOpen: false },
+  );
+  assert.equal(manualBusy.appendedCount, 0);
+  assert.equal(manualBusy.deferredCount, 0);
+  assert.equal(manualBusy.skippedBusy, true);
+  assert.equal(appendBatchCalls, 0);
+
+  // 3. Verify every individual busy guard, including falsy openTurnStartSeq === 0
+  openTurnStartSeq = 0;
+  lastStepBoundary = { kind: 'end', turn: 17, step: 1 };
+  activeAgentSteps.delete(sid);
+  activeCdpTurn = false;
+  fakeAgent.status = 'idle';
+  assert.equal(writer.isSessionTurnOpen(sid), true);
+
+  // 4. Close turn 17 completely; two racing flushDeferredWebTurns calls commit exactly ONE atomic batch
+  openTurnStartSeq = null;
+  assert.equal(writer.isSessionTurnOpen(sid), false);
+  const [flushA, flushB] = await Promise.all([
+    writer.flushDeferredWebTurns(sid),
+    writer.flushDeferredWebTurns(sid),
+  ]);
+  assert.equal(flushA.appendedCount + flushB.appendedCount, 1);
+  assert.equal(appendBatchCalls, 1);
+  assert.equal(flushCalls, 1);
+  assert.deepEqual(
+    appendedEvents.map((e) => e[0]),
+    ['turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end'],
+  );
+  assert.equal(appendedEvents[0][1].turn, 18);
+  assert.equal(appendedEvents[3][1].message.source.model, 'gemini-web-sync');
+
+  // Ledger DSH watermark & lastSyncedCount advance atomically after deferred flush
+  const updatedBinding = bindingStore.get(sid);
+  assert.equal(updatedBinding.syncLedger.watermark.dshTurnCount, 2);
+  assert.equal(updatedBinding.lastSyncedCount, 4);
+
+  // 5. Adapter manual syncSessionFromWeb rejects busy sessions immediately without mutating ledger
+  const adapter = createGeminiCdpLlmAdapter({
+    bindingStore,
+    isSessionBusy: () => true,
+    fetchImpl: async () => { throw new Error('should not contact CDP when busy'); },
+  });
+  const syncRes = await adapter.syncSessionFromWeb(sid, { mode: 'pull' });
+  assert.equal(syncRes.ok, false);
+  assert.equal(syncRes.status, 'busy');
+  assert.equal(bindingStore.get(sid).syncLedger.watermark.dshTurnCount, 2);
+
+  writer.dispose();
+});
+
+test('Gemini Web Sync: unified model selector badges (Auto / Current / none) & providerInfo.name', async () => {
+  const bindingStore = createGeminiBindingStore({ stateFile: null });
+  bindingStore.setMeta('discoveredWebModels', {
+    updatedAt: '2026-12-28T00:00:00.000Z',
+    models: [
+      { label: '2.5 Pro', selected: true, description: 'Reasoning model' },
+      { label: '2.5 Flash', selected: false, description: 'Fast everyday model' },
+      { label: 'Deep Research', selected: false, description: '' },
+    ],
+  });
+
+  const adapter = createGeminiCdpLlmAdapter({
+    bindingStore,
+    fetchImpl: async () => { throw new Error('offline'); },
+  });
+
+  assert.deepEqual(adapter.providerInfo(GEMINI_CDP_PROVIDER_ID), {
+    id: GEMINI_CDP_PROVIDER_ID,
+    name: 'Gemini Web',
+  });
+
+  const models = await adapter.listModels(GEMINI_CDP_PROVIDER_ID);
+  assert.equal(models.length, 4);
+
+  // Follow-web default option uses neutral Auto badge
+  assert.equal(models[0].id, GEMINI_CDP_MODEL_ID);
+  assert.equal(models[0].name, 'Gemini Web (跟随网页)');
+  assert.deepEqual(models[0].badge, { text: { zh: '自动跟随', en: 'Auto' }, tone: 'neutral' });
+
+  // Currently selected web model uses success Current badge
+  assert.equal(models[1].id, buildWebModelId('2.5 Pro'));
+  assert.equal(models[1].name, 'Gemini Web · 2.5 Pro');
+  assert.deepEqual(models[1].badge, { text: { zh: '网页当前', en: 'Current' }, tone: 'success' });
+
+  // Non-selected discovered models omit badge completely (no legacy Web / CDP badges)
+  assert.equal(models[2].id, buildWebModelId('2.5 Flash'));
+  assert.equal(Object.prototype.hasOwnProperty.call(models[2], 'badge'), false);
+  assert.equal(models[3].id, buildWebModelId('Deep Research'));
+  assert.equal(Object.prototype.hasOwnProperty.call(models[3], 'badge'), false);
+
+  // resolveModel returns matching badge semantics
+  const resolvedDefault = await adapter.resolveModel(GEMINI_CDP_PROVIDER_ID, GEMINI_CDP_MODEL_ID);
+  assert.deepEqual(resolvedDefault.badge, { text: { zh: '自动跟随', en: 'Auto' }, tone: 'neutral' });
+  const resolvedCurrent = await adapter.resolveModel(GEMINI_CDP_PROVIDER_ID, buildWebModelId('2.5 Pro'));
+  assert.deepEqual(resolvedCurrent.badge, { text: { zh: '网页当前', en: 'Current' }, tone: 'success' });
+  const resolvedOther = await adapter.resolveModel(GEMINI_CDP_PROVIDER_ID, buildWebModelId('2.5 Flash'));
+  assert.equal(Object.prototype.hasOwnProperty.call(resolvedOther, 'badge'), false);
+});
+
+test('DSH Plugin Host/Client RPC contract parity (17 methods) & /gemini + /localmcp slash commands', async (t) => {
+  const dir = makeTempDir('localmcp-contract-parity-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Verify Host rpc-contract.js exports and 17-method descriptors
+  assert.equal(PACKAGE_NAME, 'localmcp-dsh-session-bridge');
+  assert.equal(REMOTE_SERVICE_NAME, 'localmcpBridge');
+  assert.equal(BRIDGE_RPC_METHODS.length, 17);
+  assert.equal(BRIDGE_REMOTE_INVOCATIONS.length, 17);
+  assert.deepEqual(
+    BRIDGE_REMOTE_INVOCATIONS.map((d) => [d.method, d.parameters.length === 1]),
+    BRIDGE_RPC_METHODS,
+  );
+  assert.equal(buildBridgeRemoteInvocations(BRIDGE_RPC_METHODS).length, 17);
+
+  // 2. Verify Client client.js declares the exact same 17 [method, hasRequest] tuples
+  const clientSrc = fs.readFileSync(path.resolve('dsh-plugin/client.js'), 'utf8');
+  const match = clientSrc.match(/const BRIDGE_RPC_METHODS = (\[[\s\S]*?\]);/);
+  assert.ok(match, 'client.js must declare BRIDGE_RPC_METHODS');
+  const clientMethods = JSON.parse(JSON.stringify(vm.runInNewContext(`(${match[1]})`, {})));
+  assert.deepEqual(clientMethods, BRIDGE_RPC_METHODS);
+
+  // 3. Apply Host plugin with mock ctx and verify remote service methods + /gemini & /localmcp command parity
+  const disposers = [];
+  const registeredCommands = new Map();
+  const providedServices = new Map();
+  let registeredLlm = null;
+  let typertSpec = null;
+
+  const fakeAgent = {
+    id: 'session-cmd-1111',
+    status: 'idle',
+    session: { id: 'session-cmd-1111', header: { cwd: dir }, deriveMessages: () => [] },
+  };
+  const mockCtx = {
+    agents: {
+      list: () => [fakeAgent],
+      get: (id) => (id === fakeAgent.id ? fakeAgent : undefined),
+      turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0, lastStepBoundary: null }),
+    },
+    tools: {
+      getAll: () => [{ name: 'read', description: 'Read file', parameters: { type: 'object', properties: {} } }],
+      execute: async () => ({ results: [{ result: { isError: false, content: [{ type: 'text', text: 'ok' }] } }] }),
+    },
+    commands: {
+      register(def) {
+        registeredCommands.set(def.name, def);
+        return () => registeredCommands.delete(def.name);
+      },
+    },
+    llm: {
+      registerAdapter(providers, adapter) {
+        registeredLlm = { providers, adapter };
+        return () => {};
+      },
+    },
+    typert: {
+      register(spec) {
+        typertSpec = spec;
+        return () => {};
+      },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+    get(key) { return this[key]; },
+    on() { return () => {}; },
+    effect(fn) {
+      const d = fn();
+      if (typeof d === 'function') disposers.push(d);
+      return () => {};
+    },
+    inject(_deps, cb) {
+      cb(mockCtx);
+    },
+    provide(key, value) {
+      providedServices.set(key, value);
+      return () => providedServices.delete(key);
+    },
+  };
+
+  applyBridgePlugin(mockCtx, {
+    port: 0,
+    ephemeralToken: true,
+    geminiBindingsFile: path.join(dir, 'bindings.json'),
+  });
+  t.after(() => {
+    for (const d of disposers) {
+      try { d(); } catch (_) { /* ignore */ }
+    }
+  });
+
+  // Wait briefly for the ephemeral MCP HTTP server startup promise inside ctx.effect
+  await new Promise((r) => setTimeout(r, 80));
+
+  // Every RPC method declared in rpc-contract.js exists on provided localmcpBridge remote service
+  const remoteService = providedServices.get(REMOTE_SERVICE_NAME);
+  assert.ok(remoteService, 'localmcpBridge remote service should be provided');
+  for (const [method] of BRIDGE_RPC_METHODS) {
+    assert.equal(typeof remoteService[method], 'function', `Missing remote service method: ${method}`);
+  }
+  assert.ok(typertSpec && typertSpec.package === PACKAGE_NAME);
+  assert.equal(typertSpec.invocations.length, 17);
+
+  // Native LLM adapter uses unified Gemini Web branding
+  assert.ok(registeredLlm && registeredLlm.providers.includes(GEMINI_CDP_PROVIDER_ID));
+  assert.equal(registeredLlm.adapter.providerInfo(GEMINI_CDP_PROVIDER_ID).name, 'Gemini Web');
+
+  // /gemini primary command & /localmcp compatibility alias share the exact same handler
+  const geminiCmd = registeredCommands.get('gemini');
+  const localmcpCmd = registeredCommands.get('localmcp');
+  assert.ok(geminiCmd, '/gemini command must be registered');
+  assert.ok(localmcpCmd, '/localmcp compatibility alias must be registered');
+  assert.equal(geminiCmd.handler, localmcpCmd.handler);
+
+  const statusA = await geminiCmd.handler({ agent: fakeAgent, rawArgs: 'status' });
+  const statusB = await localmcpCmd.handler({ agent: fakeAgent, rawArgs: 'status' });
+  assert.equal(statusA.kind, 'success');
+  assert.equal(statusB.kind, 'success');
+  assert.match(statusA.text, /会话工具桥接 MCP/);
+  assert.match(statusA.text, /Gemini 网页同步/);
+  assert.equal(statusB.text, statusA.text);
 });

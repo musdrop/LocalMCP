@@ -1,7 +1,7 @@
 {
   "name": "localmcp-dsh-session-bridge",
-  "version": "0.2.1",
-  "description": "Expose one or more DeepSeek Harness sessions' real tool environments through a single loopback Streamable HTTP MCP endpoint with multi-session routing for LocalMCP Gateway and Web AI.",
+  "version": "0.3.0",
+  "description": "Gemini Web Sync brings Gemini Web to DSH with 1:1 chat binding, bidirectional context sync, native image uploads, dynamic model discovery, and a built-in session tool bridge MCP with live tool echo.",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -9,7 +9,9 @@
   "exports": {
     ".": "./index.js",
     "./mcp-server": "./mcp-server.js",
-    "./handoff": "./handoff.js",
+    "./bridge/session-pool": "./bridge/session-pool.js",
+    "./rpc-contract": "./rpc-contract.js",
+    "./gemini-cdp-llm": "./gemini-cdp-llm.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -33,9 +35,13 @@
   "files": [
     "index.js",
     "mcp-server.js",
-    "handoff.js",
+    "gemini-cdp-llm.js",
     "rpc-contract.js",
     "client.js",
+    "bridge",
+    "cdp",
+    "sync",
+    "llm",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

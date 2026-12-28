@@ -34,18 +34,28 @@ function makeUnary(method, hasRequest = false) {
   };
 }
 
-export const BRIDGE_REMOTE_INVOCATIONS = [
-  makeUnary('getState', false),
-  makeUnary('getToken', false),
-  makeUnary('exposeSession', true),
-  makeUnary('removeSession', true),
-  makeUnary('setDefaultSession', true),
-  makeUnary('renameSessionAlias', true),
-  makeUnary('clearExposed', false),
-  makeUnary('bindSession', true),
-  makeUnary('unbind', false),
-  makeUnary('rotateToken', false),
-  makeUnary('clearRecentCalls', false),
-  makeUnary('setSyncMode', true),
-  makeUnary('clearHandoff', true),
+export const BRIDGE_RPC_METHODS = [
+  ['getState', false],
+  ['getToken', false],
+  ['exposeSession', true],
+  ['removeSession', true],
+  ['setDefaultSession', true],
+  ['renameSessionAlias', true],
+  ['clearExposed', false],
+  ['bindSession', true],
+  ['unbind', false],
+  ['rotateToken', false],
+  ['clearRecentCalls', false],
+  ['launchCdpBrowser', false],
+  ['refreshCdpModels', false],
+  ['focusCdpTab', true],
+  ['unbindCdpSession', true],
+  ['setAuxRouting', true],
+  ['syncCdpSession', true],
 ];
+
+export function buildBridgeRemoteInvocations(methods = BRIDGE_RPC_METHODS) {
+  return methods.map(([method, hasRequest]) => makeUnary(method, hasRequest));
+}
+
+export const BRIDGE_REMOTE_INVOCATIONS = buildBridgeRemoteInvocations(BRIDGE_RPC_METHODS);

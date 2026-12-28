@@ -4,7 +4,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 
-export const BRIDGE_VERSION = '0.2.1';
+export const BRIDGE_VERSION = '0.3.0';
 const PROTOCOL_VERSION = '2025-06-18';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
@@ -77,10 +77,10 @@ export function createSessionMcpHttpServer(options = {}) {
 
   const getServerInfo = typeof options.getServerInfo === 'function'
     ? options.getServerInfo
-    : () => ({ name: 'DSH Session MCP', version: BRIDGE_VERSION });
+    : () => ({ name: 'LocalMCP', version: BRIDGE_VERSION });
   const getInstructions = typeof options.getInstructions === 'function'
     ? options.getInstructions
-    : () => 'DeepSeek Harness Session MCP Bridge.';
+    : () => '';
   const getHealthMeta = typeof options.getHealthMeta === 'function'
     ? options.getHealthMeta
     : () => ({});
@@ -95,7 +95,7 @@ export function createSessionMcpHttpServer(options = {}) {
     : () => 1;
 
   const sessions = new Map();
-  const statelessSession = { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '', clientName: '' };
+  const statelessSession = { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName: '' };
   let server = null;
   let activePort = 0;
 
@@ -132,7 +132,8 @@ export function createSessionMcpHttpServer(options = {}) {
         ? params.clientInfo.name.trim()
         : '';
       if (clientName) statelessSession.clientName = clientName;
-      sessions.set(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '', clientName });
+      sessions.set(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName });
+      const instructions = getInstructions();
       const reqVersion = typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
         ? params.protocolVersion.trim()
         : PROTOCOL_VERSION;
@@ -143,7 +144,7 @@ export function createSessionMcpHttpServer(options = {}) {
           protocolVersion: reqVersion,
           capabilities: { tools: { listChanged: true } },
           serverInfo: getServerInfo(),
-          instructions: getInstructions(),
+          ...(typeof instructions === 'string' && instructions.trim() ? { instructions } : {}),
         },
       }, { 'Mcp-Session-Id': sid });
       return;
@@ -186,7 +187,7 @@ export function createSessionMcpHttpServer(options = {}) {
         let sessObj = statelessSession;
         if (reqSessionId) {
           if (!sessions.has(reqSessionId)) {
-            sessions.set(reqSessionId, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), lastContextKey: '', clientName: '' });
+            sessions.set(reqSessionId, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName: '' });
           }
           sessObj = sessions.get(reqSessionId);
         }
@@ -274,7 +275,7 @@ export function createSessionMcpHttpServer(options = {}) {
 
         if (!checkAuth(req)) {
           writeJson(res, 401, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unauthorized: invalid or missing Bearer token' } }, {
-            'WWW-Authenticate': 'Bearer realm="DSH Session MCP"',
+            'WWW-Authenticate': 'Bearer realm="LocalMCP"',
           });
           return;
         }

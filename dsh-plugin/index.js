@@ -1,1217 +1,267 @@
-// DeepSeek Harness Host plugin: LocalMCP Session Bridge (v0.2.1 — Plan B).
-// Single loopback Streamable HTTP MCP endpoint (/mcp) hosting an explicit multi-session
-// shared pool:
-//   - No fragile "auto-follow" mode; users explicitly add/remove any live DSH sessions.
-//   - Real session metadata (short sessionId, cwd, optional execution host, title, lastActiveAt)
-//     read purely from DSH core services with zero dependency on optional plugins.
-//   - Built-in read-only `session_info` tool listing all exposed sessions.
-//   - Transparent optional `dsh_session` routing parameter injected on every proxied tool
-//     (and stripped before executing the underlying DSH tool) so Web AI can work across
-//     multiple DSH sessions concurrently over ONE MCP connection without switching connectors.
-//   - Minimal session context header prepended on first call or session/directory change.
-
+// Gemini Web host: native DSH synchronization, model adapter and session tool bridge.
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
-import { BRIDGE_VERSION, createSessionMcpHttpServer } from './mcp-server.js';
+import { createBridgeRuntime } from './bridge/session-pool.js';
+import { hashText, normalizeForHash } from './sync/envelope.js';
 import { BRIDGE_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from './rpc-contract.js';
 import {
-  buildSessionHandoff,
-  buildSessionHandoffTool,
-  buildSessionHistoryTool,
-  buildSessionSyncTool,
-  buildStaticInstructions,
-  createHandoffStore,
-  extractSessionHistory,
-  getSandboxSummary,
-  getSessionLatestSeq,
-} from './handoff.js';
+  DEFAULT_DEDICATED_CDP_URL,
+  GEMINI_CDP_PROVIDER_ID,
+  createGeminiBindingStore,
+  createGeminiCdpLlmAdapter,
+  isDeepFrozenLoopRequest,
+  launchDedicatedChrome,
+  listGeminiTabs,
+  resolveDedicatedChromeProfileDir,
+} from './gemini-cdp-llm.js';
+import { createAuxiliaryModelRouter } from './llm/router.js';
 
+export { createBridgeRuntime };
+export { BRIDGE_VERSION } from './mcp-server.js';
 export const name = PACKAGE_NAME;
 export const inject = ['agents', 'tools'];
 
-const ALIAS_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u;
-const SYNTHETIC_BRIDGE_TOOLS = new Set([
-  'session_info',
-  'session_handoff',
-  'session_history',
-  'session_sync',
-]);
+export function createWebTurnWriter(ctx, {
+  geminiBindingStore,
+  activeAgentSteps = new Map(),
+  hasActiveTurn = () => false,
+} = {}) {
+  const writeLocks = new Map();
+  const deferredWebTurns = new Map();
+  const flushTimers = new Map();
+  let disposed = false;
 
-const READONLY_DSH_TOOLS = new Set([
-  'read',
-  'read_image',
-  'glob',
-  'grep',
-  'list_agents',
-  'list_subagent_models',
-  'get_goal',
-  'timeline_read',
-  'timeline_pull',
-  'terminal_list',
-  'terminal_read',
-  'user_terminal_list',
-  'user_terminal_read',
-  'job_list',
-  'job_output',
-  'schedule_list',
-  'schedule_view',
-  'web_search',
-  'web_fetch',
-  'cordis_inspect',
-  'rw_machines',
-  'session_info',
-  'session_handoff',
-  'session_history',
-]);
-
-const DESTRUCTIVE_DSH_TOOLS = new Set([
-  'pwsh',
-  'bash',
-  'cua_run_code',
-  'job_kill',
-  'terminal_signal',
-  'terminal_close',
-  'plugin_manager',
-  'schedule_edit',
-]);
-
-function resolveBridgeStateFile(overrideFile) {
-  if (overrideFile) return path.resolve(overrideFile);
-  const home = process.env.DSH_HOME
-    ? path.resolve(process.env.DSH_HOME)
-    : path.join(os.homedir(), '.dsh');
-  return path.join(home, 'localmcp-session-bridge.json');
-}
-
-function loadOrCreateBridgeState(overrideFile, port) {
-  const file = resolveBridgeStateFile(overrideFile);
-  try {
-    if (fs.existsSync(file)) {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (parsed && typeof parsed === 'object' && typeof parsed.token === 'string' && parsed.token.length >= 32) {
-        return { file, token: parsed.token };
-      }
-    }
-  } catch (_) { /* regenerate below */ }
-
-  const token = crypto.randomBytes(24).toString('hex');
-  saveBridgeState(file, { token, port });
-  return { file, token };
-}
-
-function saveBridgeState(file, data) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    const body = JSON.stringify({ ...data, updatedAt: Date.now() }, null, 2) + '\n';
-    fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+  function getLiveSession(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
     try {
-      fs.renameSync(tmp, file);
+      const sessionsSvc = typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions;
+      if (sessionsSvc && typeof sessionsSvc.get === 'function') {
+        const s = sessionsSvc.get(sid);
+        if (s) return s;
+      }
+    } catch (_) { /* fallback below */ }
+    try {
+      const agent = ctx.agents && typeof ctx.agents.get === 'function' ? ctx.agents.get(sid) : null;
+      return (agent && agent.session) || null;
     } catch (_) {
-      fs.writeFileSync(file, body, { encoding: 'utf8', mode: 0o600 });
-      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (__) { /* ignore */ }
-    }
-  } catch (_) { /* best-effort */ }
-}
-
-function maskToken(tok) {
-  const s = String(tok || '');
-  if (!s) return '';
-  if (s.length <= 12) return '••••••••';
-  return `${s.slice(0, 6)}••••••••${s.slice(-4)}`;
-}
-
-function summarizeArgs(args) {
-  try {
-    const raw = JSON.stringify(args || {});
-    return raw.length > 140 ? raw.slice(0, 137) + '...' : raw;
-  } catch (_) {
-    return '{}';
-  }
-}
-
-function basenameAny(p) {
-  const s = String(p || '').replace(/[\\/]+$/, '');
-  if (!s) return '';
-  const parts = s.split(/[\\/]/).filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : s;
-}
-
-function formatShortSessionId(sessionId) {
-  const raw = String(sessionId || '').trim();
-  if (!raw) return '';
-  const stripped = raw.replace(/^session[-_]/i, '');
-  const core = stripped || raw;
-  return core.slice(0, 8).toLowerCase();
-}
-
-function slugifyAlias(raw, fallback) {
-  const cleaned = String(raw || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^[-_]+|[-_]+$/g, '')
-    .slice(0, 24);
-  if (cleaned && /^[a-z0-9]/.test(cleaned)) return cleaned;
-  return fallback;
-}
-
-function inferAnnotations(toolDef) {
-  const toolName = String((toolDef && toolDef.name) || '');
-  const isReadOnly = READONLY_DSH_TOOLS.has(toolName)
-    || Boolean(toolDef && typeof toolDef.isConcurrencySafe === 'function' && /^list_|^get_|^read/.test(toolName));
-  const isDestructive = DESTRUCTIVE_DSH_TOOLS.has(toolName);
-  return {
-    readOnlyHint: isReadOnly,
-    destructiveHint: isDestructive,
-    openWorldHint: toolName === 'web_search' || toolName === 'web_fetch' || toolName === 'pwsh' || toolName === 'bash',
-  };
-}
-
-const STATIC_DSH_SESSION_HINT = 'Optional target DSH session alias, shortId, or sessionId. Call session_info to list exposed sessions; omit to use the default exposed session.';
-
-function projectDshToolToMcp(toolDef, { sessionHint = STATIC_DSH_SESSION_HINT } = {}) {
-  const rawParams = (toolDef && toolDef.parameters && typeof toolDef.parameters === 'object')
-    ? toolDef.parameters
-    : { type: 'object', properties: {} };
-  const baseProps = (rawParams.properties && typeof rawParams.properties === 'object')
-    ? rawParams.properties
-    : {};
-
-  // Inject optional `dsh_session` routing parameter without mutating DSH's original schema.
-  const injectedSchema = {
-    ...rawParams,
-    type: rawParams.type || 'object',
-    properties: {
-      ...baseProps,
-      dsh_session: {
-        type: 'string',
-        description: sessionHint,
-      },
-    },
-  };
-
-  const desc = typeof toolDef.description === 'string' ? toolDef.description : '';
-
-  return {
-    name: toolDef.name,
-    description: desc,
-    inputSchema: injectedSchema,
-    annotations: inferAnnotations(toolDef),
-  };
-}
-
-function buildSessionInfoTool() {
-  return {
-    name: 'session_info',
-    description: 'Inspect connected DeepSeek Harness (DSH) sessions (sessionId, shortId, alias, title, working directory, last active time, and exposed tool count). Pass dsh_session="<alias, shortId, or sessionId>" to any tool to target a specific exposed session concurrently over this single MCP connection.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        dsh_session: {
-          type: 'string',
-          description: 'Optional DSH session alias, shortId, or full sessionId to focus on. Omit to inspect the default session alongside all exposed sessions.',
-        },
-      },
-      additionalProperties: false,
-    },
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      openWorldHint: false,
-    },
-  };
-}
-
-async function convertDshBlocksToMcpContent(blocks, attachmentsSvc, signal) {
-  const out = [];
-  for (const block of Array.isArray(blocks) ? blocks : []) {
-    if (!block || typeof block !== 'object') continue;
-    if (block.type === 'text' && typeof block.text === 'string') {
-      out.push({ type: 'text', text: block.text });
-    } else if (block.type === 'image' && block.attachment) {
-      if (attachmentsSvc && typeof attachmentsSvc.readImage === 'function') {
-        try {
-          const stored = await attachmentsSvc.readImage(block.attachment, signal);
-          if (stored && stored.data) {
-            out.push({
-              type: 'image',
-              data: Buffer.from(stored.data).toString('base64'),
-              mimeType: (stored.ref && stored.ref.mediaType) || block.attachment.mediaType || 'image/png',
-            });
-            continue;
-          }
-        } catch (_) { /* fall back to text metadata */ }
-      }
-      out.push({
-        type: 'text',
-        text: `[Image attachment: ${block.attachment.name || block.attachment.attachmentId || 'image'} (${block.attachment.mediaType || 'image'})]`,
-      });
-    } else {
-      try {
-        out.push({ type: 'text', text: JSON.stringify(block) });
-      } catch (_) { /* skip unserializable */ }
+      return null;
     }
   }
-  if (out.length === 0) {
-    out.push({ type: 'text', text: '(empty tool result)' });
-  }
-  return out;
-}
 
-/**
- * Core multi-session bridge runtime (exported for direct unit/e2e testing as well as Host plugin use).
- */
-export function createBridgeRuntime(ctx, config = {}) {
-  const port = Number.isInteger(config.port) && config.port >= 0 && config.port <= 65535
-    ? config.port
-    : 19876;
-  const requireAuth = config.requireAuth !== false;
-  const excludedSet = new Set(Array.isArray(config.excludedTools) ? config.excludedTools : ['plugin_manager']);
-  const stateFileRec = config.ephemeralToken
-    ? { file: null, token: String(config.token || crypto.randomBytes(24).toString('hex')) }
-    : loadOrCreateBridgeState(config.stateFile, port);
-
-  let token = config.token ? String(config.token) : stateFileRec.token;
-  // Ordered map of explicitly exposed DSH sessions: sessionId -> { sessionId, alias, addedAt }
-  const exposedMap = new Map();
-  // Live per-session latest activity timestamps fed by DSH core session events
-  const activityAtMap = new Map();
-  let defaultSessionId = null;
-  let catalogEpoch = 1;
-  let serverError = null;
-  const recentCalls = [];
-  const MAX_RECENT_CALLS = 40;
-  const handoffStateFile = config.handoffStateFile
-    ? path.resolve(config.handoffStateFile)
-    : (stateFileRec.file ? path.join(path.dirname(stateFileRec.file), 'localmcp-session-handoff.json') : null);
-  const handoffStore = createHandoffStore({
-    stateFile: handoffStateFile,
-    initialSyncMode: config.syncMode || 'auto',
-  });
-
-  function bumpEpoch() {
-    catalogEpoch += 1;
+  function extractTextFromDshMessage(msg) {
+    if (!msg) return '';
+    if (typeof msg.content === 'string') return msg.content.trim();
+    if (!Array.isArray(msg.content)) return '';
+    return msg.content
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text.trim())
+      .filter(Boolean)
+      .join('\n')
+      .trim();
   }
 
-  function recordCall(rec) {
-    recentCalls.unshift(rec);
-    if (recentCalls.length > MAX_RECENT_CALLS) recentCalls.length = MAX_RECENT_CALLS;
-  }
-
-  function getService(key) {
-    if (typeof ctx.get === 'function') {
-      try { return ctx.get(key); } catch (_) { /* ignore */ }
-    }
-    return ctx[key];
-  }
-
-  function listLiveAgents() {
+  function getDshConversationTurns(sessionId) {
+    const session = getLiveSession(sessionId);
+    if (!session || typeof session.deriveMessages !== 'function') return [];
+    let messages = [];
     try {
-      const agents = ctx.agents.list();
-      return Array.isArray(agents) ? agents : [];
+      messages = session.deriveMessages() || [];
     } catch (_) {
       return [];
     }
-  }
-
-  function isRootAgent(agent) {
-    if (!agent) return false;
-    try {
-      const subagentsSvc = getService('subagents');
-      if (subagentsSvc && typeof subagentsSvc.rootOf === 'function') {
-        const root = subagentsSvc.rootOf(agent);
-        if (root && root.id !== undefined) {
-          return String(root.id) === String(agent.id);
+    const pairs = [];
+    let pendingUser = null;
+    for (const m of messages) {
+      if (!m) continue;
+      if (m.role === 'user') {
+        const text = extractTextFromDshMessage(m);
+        if (!text) continue;
+        if (pendingUser !== null) {
+          pairs.push({ index: pairs.length, userText: pendingUser, assistantText: '' });
+        }
+        pendingUser = text;
+      } else if (m.role === 'assistant') {
+        const text = extractTextFromDshMessage(m);
+        if (!text) continue;
+        if (pendingUser !== null) {
+          pairs.push({ index: pairs.length, userText: pendingUser, assistantText: text });
+          pendingUser = null;
+        } else if (pairs.length > 0) {
+          pairs[pairs.length - 1].assistantText = `${pairs[pairs.length - 1].assistantText}\n\n${text}`.trim();
         }
       }
-    } catch (_) { /* fall back to header check */ }
+    }
+    return pairs;
+  }
+
+  function readTurnBoundary(session) {
     try {
-      const header = agent.session && agent.session.header;
-      if (header && header.parentSession) return false;
-      if (header && header.meta && header.meta.parentSession) return false;
-      return true;
-    } catch (_) {
-      return true;
+      return session && typeof ctx.agents?.turnBoundaryOf === 'function' ? ctx.agents.turnBoundaryOf(session) : {};
+    } catch (err) {
+      // A failed projection is not evidence of a closed turn.
+      ctx.logger?.warn?.(`[gemini] Cannot verify turn boundary for ${session.id}: ${err.message}`);
+      return null;
     }
   }
 
-  function describeAgent(agent) {
-    const id = String(agent.id);
-    const shortId = formatShortSessionId(id);
-    let cwd = '';
-    let localCwd = '';
-    let remoteHost = null;
-    let title = '';
-    let lastActiveAt = null;
+  function isSessionTurnOpen(sessionId, b = readTurnBoundary(getLiveSession(sessionId))) {
+    const sid = String(sessionId || '').trim();
+    return !b || b.openTurnStartSeq != null || b.lastStepBoundary?.kind === 'start'
+      || (activeAgentSteps.get(sid) || 0) > 0 || hasActiveTurn(sid) || ctx.agents?.get?.(sid)?.status === 'running';
+  }
 
-    try {
-      const wdSvc = getService('workingDirectory');
-      if (wdSvc && agent.session) {
-        if (typeof wdSvc.host === 'function') {
-          const hostSel = wdSvc.host(agent.session);
-          if (hostSel && typeof hostSel === 'object') {
-            if (hostSel.id) remoteHost = String(hostSel.id);
-            if (typeof hostSel.cwd === 'string' && hostSel.cwd) cwd = hostSel.cwd;
-          }
-        }
-        if (typeof wdSvc.get === 'function') {
-          const got = wdSvc.get(agent.session);
-          if (typeof got === 'string' && got) localCwd = got;
-        }
+  function enqueue(sid, turns) {
+    const pending = deferredWebTurns.get(sid) || new Map();
+    const before = pending.size;
+    for (const t of turns) {
+      const user = t.userHash || hashText(normalizeForHash(t.userText));
+      const assistant = t.assistantHash || hashText(normalizeForHash(t.assistantText));
+      const key = `${user}:${assistant}`;
+      if (!pending.has(key)) pending.set(key, t);
+    }
+    deferredWebTurns.set(sid, pending);
+    return pending.size - before;
+  }
+
+  function advanceDeferredWatermark(sid, nextDshTurnCount, turns) {
+    // pull_before_push already committed the web entries. Only advance DSH counters.
+    const binding = geminiBindingStore?.get(sid);
+    const ledger = binding?.syncLedger;
+    if (!ledger) return;
+    const dshTurnCount = Math.max(ledger.watermark?.dshTurnCount || 0, nextDshTurnCount);
+    const addedMessages = turns.reduce((n, t) => n + Number(Boolean(t.userText)) + Number(Boolean(t.assistantText)), 0);
+    geminiBindingStore.set(sid, {
+      syncLedger: { ...ledger, watermark: { ...ledger.watermark, dshTurnCount } },
+      ...(Number.isInteger(binding.lastSyncedCount) ? { lastSyncedCount: binding.lastSyncedCount + addedMessages } : {}),
+    });
+  }
+
+  function buildTurnEvents(turns, lastTurn) {
+    const events = [];
+    for (const t of turns) {
+      lastTurn += 1;
+      events.push(['turn/start', { turn: lastTurn }]);
+      if (t.userText) {
+        events.push([
+          'user/message',
+          {
+            id: `websync_u_${crypto.randomBytes(6).toString('hex')}`,
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: t.userText }],
+          },
+          { surfaceOp: 'append' },
+        ]);
       }
-    } catch (_) { /* fallback below */ }
+      if (t.assistantText) {
+        events.push(['step/start', { turn: lastTurn, step: 1 }]);
+        events.push([
+          'assistant/message',
+          {
+            turn: lastTurn,
+            step: 1,
+            message: {
+              id: `websync_a_${crypto.randomBytes(6).toString('hex')}`,
+              role: 'assistant',
+              source: { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'gemini-web-sync' },
+              content: [{ type: 'text', text: t.assistantText }],
+            },
+            stream: [],
+          },
+          { surfaceOp: 'append' },
+        ]);
+        events.push(['step/end', { turn: lastTurn, step: 1 }]);
+      }
+      events.push(['turn/end', { turn: lastTurn, reason: { kind: 'completed' } }]);
+    }
+    return events;
+  }
 
-    if (!localCwd) {
+  async function appendWebTurnsToDshSession(sessionId, webTurns, meta = {}) {
+    const sid = String(sessionId || '').trim();
+    const lock = writeLocks.get(sid) || { tail: Promise.resolve() };
+    writeLocks.set(sid, lock);
+    const write = lock.tail.then(async () => {
+      if (disposed || writeLocks.get(sid) !== lock) throw new Error('DSH 会话已关闭。');
+      // Read the pending queue under the same lock as normal pulls. Two idle signals
+      // cannot consume the same batch, and a failed append leaves the queue intact.
+      const queued = meta?.flushDeferred ? deferredWebTurns.get(sid) : null;
+      const turns = queued ? [...queued.values()] : (Array.isArray(webTurns) ? webTurns : []).filter((t) => t && (t.userText || t.assistantText));
+      if (!turns.length) return { appendedCount: 0, nextDshTurnCount: getDshConversationTurns(sid).length };
+      const session = getLiveSession(sid);
+      if (typeof session?.append !== 'function') throw new Error('未找到可写入的 DSH 会话。');
+      // Session.append is synchronous. Commit all complete turns in one batch: no
+      // awaits or partial pull commits between the final boundary check and append.
+      const boundary = readTurnBoundary(session);
+      if (isSessionTurnOpen(sid, boundary)) {
+        const result = { appendedCount: 0, nextDshTurnCount: getDshConversationTurns(sid).length };
+        return meta?.deferIfOpen
+          ? { ...result, deferredCount: enqueue(sid, turns) }
+          : { ...result, deferredCount: 0, skippedBusy: true };
+      }
+      const lastTurn = Number.isInteger(boundary.lastTurn) ? boundary.lastTurn : getDshConversationTurns(sid).length;
+      session.append(buildTurnEvents(turns, lastTurn));
+      const nextDshTurnCount = getDshConversationTurns(sid).length;
+      if (queued) {
+        deferredWebTurns.delete(sid);
+        advanceDeferredWatermark(sid, nextDshTurnCount, turns);
+      }
       try {
-        const header = agent.session && agent.session.header;
-        if (header && typeof header.cwd === 'string' && header.cwd) localCwd = header.cwd;
-        else if (header && header.meta && typeof header.meta.cwd === 'string' && header.meta.cwd) localCwd = header.meta.cwd;
-      } catch (_) { /* ignore */ }
-    }
-    if (!cwd) cwd = localCwd;
-
-    try {
-      const titleSvc = getService('sessionTitle');
-      if (titleSvc && typeof titleSvc.get === 'function' && agent.session) {
-        const snap = titleSvc.get(agent.session);
-        if (snap && typeof snap.title === 'string' && snap.title.trim()) {
-          title = snap.title.trim();
-        }
-      }
-    } catch (_) { /* ignore */ }
-
-    if (!title) {
-      try {
-        const header = agent.session && agent.session.header;
-        if (header && typeof header.title === 'string' && header.title.trim()) title = header.title.trim();
-      } catch (_) { /* ignore */ }
-    }
-
-    // Last active time from DSH core sessionQuery.getListMetadata -> live event cache -> session header
-    try {
-      const querySvc = getService('sessionQuery');
-      if (querySvc && typeof querySvc.getListMetadata === 'function' && agent.session) {
-        const meta = querySvc.getListMetadata(agent.session);
-        if (meta && typeof meta.lastPromptAt === 'number' && Number.isFinite(meta.lastPromptAt) && meta.lastPromptAt > 0) {
-          lastActiveAt = meta.lastPromptAt;
-        }
-      }
-    } catch (_) { /* optional */ }
-
-    const trackedActivity = activityAtMap.get(id);
-    if (typeof trackedActivity === 'number' && Number.isFinite(trackedActivity) && trackedActivity > (lastActiveAt || 0)) {
-      lastActiveAt = trackedActivity;
-    }
-
-    if (!lastActiveAt) {
-      try {
-        const header = agent.session && agent.session.header;
-        const cand = header && (header.updatedAt ?? header.createdAt ?? header.timestamp ?? header.time);
-        if (typeof cand === 'number' && Number.isFinite(cand) && cand > 0) {
-          lastActiveAt = cand;
-        } else if (typeof cand === 'string' && cand) {
-          const parsed = Date.parse(cand);
-          if (Number.isFinite(parsed) && parsed > 0) lastActiveAt = parsed;
-        }
-      } catch (_) { /* ignore */ }
-    }
-
-    const dirName = basenameAny(cwd);
-    return {
-      sessionId: id,
-      shortId,
-      cwd,
-      localCwd,
-      dirName,
-      remoteHost,
-      title,
-      lastActiveAt,
-      isRoot: isRootAgent(agent),
-    };
-  }
-
-  function countToolsForAgent(agent) {
-    try {
-      const defs = ctx.tools.getAll(agent) || [];
-      return defs.filter((d) => d && typeof d.name === 'string' && !excludedSet.has(d.name) && !SYNTHETIC_BRIDGE_TOOLS.has(d.name)).length;
-    } catch (_) {
-      return 0;
-    }
-  }
-
-  function allocateAlias(info, preferredAlias, excludeSessionId = null) {
-    const taken = new Set();
-    for (const [sid, entry] of exposedMap.entries()) {
-      if (sid !== excludeSessionId) taken.add(entry.alias.toLowerCase());
-    }
-    const shortFallback = `s-${info.sessionId.slice(0, 6).toLowerCase().replace(/[^a-z0-9]/g, '') || 'dsh'}`;
-    const rawPref = String(preferredAlias || '').trim();
-    let base = rawPref && ALIAS_RE.test(rawPref)
-      ? rawPref
-      : (rawPref ? slugifyAlias(rawPref, '') : '');
-    if (!base) {
-      const dirSlug = slugifyAlias(info.dirName, '');
-      if (info.remoteHost) {
-        const hostSlug = slugifyAlias(info.remoteHost, 'remote');
-        base = dirSlug ? `${hostSlug}-${dirSlug}`.slice(0, 26) : hostSlug;
-      } else {
-        base = dirSlug || shortFallback;
-      }
-    }
-    if (!taken.has(base.toLowerCase())) return base;
-    for (let i = 2; i <= 99; i += 1) {
-      const cand = `${base.slice(0, 26)}-${i}`;
-      if (!taken.has(cand.toLowerCase())) return cand;
-    }
-    return `${shortFallback}-${Date.now().toString(36).slice(-4)}`;
-  }
-
-  function pruneDeadExposed() {
-    let changed = false;
-    for (const sid of Array.from(exposedMap.keys())) {
-      if (!ctx.agents.get(sid)) {
-        exposedMap.delete(sid);
-        changed = true;
-      }
-    }
-    if (defaultSessionId && !exposedMap.has(defaultSessionId)) {
-      const firstKey = exposedMap.keys().next().value || null;
-      defaultSessionId = firstKey;
-      changed = true;
-    } else if (!defaultSessionId && exposedMap.size > 0) {
-      defaultSessionId = exposedMap.keys().next().value || null;
-      changed = true;
-    }
-    if (changed) bumpEpoch();
-  }
-
-  function getExposedRecords() {
-    pruneDeadExposed();
-    const out = [];
-    for (const [sid, entry] of exposedMap.entries()) {
-      const agent = ctx.agents.get(sid);
-      if (!agent) continue;
-      const info = describeAgent(agent);
-      out.push({
-        ...info,
-        alias: entry.alias,
-        addedAt: entry.addedAt,
-        isDefault: sid === defaultSessionId,
-        toolCount: countToolsForAgent(agent),
-        agent,
-      });
-    }
-    // Put default session first for predictable ordering
-    out.sort((a, b) => (a.isDefault === b.isDefault ? a.addedAt - b.addedAt : (a.isDefault ? -1 : 1)));
-    return out;
-  }
-
-  function resolveExposedTarget(selector) {
-    const list = getExposedRecords();
-    if (list.length === 0) return { record: null, list, error: null };
-    const raw = String(selector || '').trim();
-    if (!raw) {
-      return { record: list.find((s) => s.isDefault) || list[0], list, error: null };
-    }
-    const lower = raw.toLowerCase();
-
-    // 1. Exact alias match
-    const byAlias = list.find((s) => s.alias.toLowerCase() === lower);
-    if (byAlias) return { record: byAlias, list, error: null };
-
-    // 2. Exact shortId match (accepts "#34b04c7d" or "34b04c7d")
-    const cleanShort = lower.replace(/^#/, '');
-    if (cleanShort.length >= 4) {
-      const byShort = list.filter((s) => s.shortId === cleanShort || s.shortId.startsWith(cleanShort));
-      if (byShort.length === 1) return { record: byShort[0], list, error: null };
-      if (byShort.length > 1) {
-        return {
-          record: null,
-          list,
-          error: `Ambiguous dsh_session shortId "${raw}". Matches: ${byShort.map((s) => `${s.alias} (#${s.shortId}, ${s.sessionId})`).join(', ')}`,
-        };
-      }
-    }
-
-    // 3. Exact sessionId match
-    const byId = list.find((s) => s.sessionId === raw || s.sessionId.toLowerCase() === lower);
-    if (byId) return { record: byId, list, error: null };
-
-    // 4. Unique sessionId prefix match (>= 4 chars)
-    if (lower.length >= 4) {
-      const prefixMatches = list.filter((s) => s.sessionId.toLowerCase().startsWith(lower));
-      if (prefixMatches.length === 1) return { record: prefixMatches[0], list, error: null };
-      if (prefixMatches.length > 1) {
-        return {
-          record: null,
-          list,
-          error: `Ambiguous dsh_session prefix "${raw}". Matches: ${prefixMatches.map((s) => `${s.alias} (${s.sessionId})`).join(', ')}`,
-        };
-      }
-    }
-
-    // 5. Exact directory / dirName match (only if unique)
-    const dirMatches = list.filter((s) =>
-      (s.cwd && s.cwd.toLowerCase() === lower)
-      || (s.dirName && s.dirName.toLowerCase() === lower)
-    );
-    if (dirMatches.length === 1) return { record: dirMatches[0], list, error: null };
-
-    const summary = list
-      .map((s) => `- ${s.alias} (#${s.shortId})${s.isDefault ? ' (default)' : ''}: ${s.cwd || '(no cwd)'}${s.remoteHost ? ` [remote:${s.remoteHost}]` : ''} [id: ${s.sessionId}]`)
-      .join('\n');
-    return {
-      record: null,
-      list,
-      error: `Exposed DSH session "${raw}" not found. Currently exposed sessions:\n${summary}`,
-    };
-  }
-
-  function getProjectedTools() {
-    const exposed = getExposedRecords();
-    if (exposed.length === 0) return [];
-
-    // Keep dsh_session descriptions static across session pool changes so MCP clients
-    // do not see 50+ tool schema mutations and reset per-tool authorization state.
-    const sessionHint = STATIC_DSH_SESSION_HINT;
-
-    const mergedDefs = new Map(); // toolName -> { def, owners: string[] }
-    for (const rec of exposed) {
-      let defs = [];
-      try {
-        defs = ctx.tools.getAll(rec.agent) || [];
+        const sessionsSvc = typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions;
+        await sessionsSvc?.flush?.(session);
       } catch (err) {
-        ctx.logger?.warn?.(`[localmcp-bridge] failed to list tools for agent ${rec.sessionId}: ${err && err.message ? err.message : String(err)}`);
+        ctx.logger?.warn?.(`[gemini] Session ${sid} was appended but flush failed: ${err.message}`);
       }
-      for (const def of defs) {
-        if (!def || typeof def.name !== 'string') continue;
-        if (excludedSet.has(def.name) || SYNTHETIC_BRIDGE_TOOLS.has(def.name)) continue;
-        const existing = mergedDefs.get(def.name);
-        if (existing) {
-          existing.owners.push(rec.alias);
-        } else {
-          mergedDefs.set(def.name, { def, owners: [rec.alias] });
-        }
-      }
-    }
-
-    const projected = [
-      buildSessionInfoTool(),
-      buildSessionHandoffTool(sessionHint),
-      buildSessionHistoryTool(sessionHint),
-      buildSessionSyncTool(sessionHint),
-    ];
-    for (const { def } of mergedDefs.values()) {
-      projected.push(projectDshToolToMcp(def, { sessionHint }));
-    }
-    return projected;
-  }
-
-  function buildSessionNoticeLine(rec, exposedList) {
-    const loc = rec.remoteHost ? ` (remote:${rec.remoteHost})` : '';
-    const cwdPart = rec.cwd || '(unknown cwd)';
-    if (exposedList.length > 1) {
-      const aliases = exposedList.map((s) => `${s.alias} (#${s.shortId})`).join(', ');
-      return `[DSH Session: ${rec.alias} (#${rec.shortId}) | cwd: ${cwdPart}${loc} | ${exposedList.length} exposed: ${aliases}; pass dsh_session to target another]`;
-    }
-    return `[DSH Session: ${rec.alias} (#${rec.shortId}) | cwd: ${cwdPart}${loc}]`;
-  }
-
-  const mcpServer = createSessionMcpHttpServer({
-    port,
-    token,
-    requireAuth,
-    getCatalogEpoch: () => catalogEpoch,
-    getServerInfo: () => ({ name: 'DSH Session MCP', version: BRIDGE_VERSION }),
-    // De-sessionized static collaboration protocol: avoids cross-session leakage & stale handshake snapshots.
-    getInstructions: () => buildStaticInstructions(),
-    getHealthMeta: () => {
-      const exposed = getExposedRecords();
-      const defaultRec = exposed.find((s) => s.isDefault) || exposed[0] || null;
-      return {
-        mode: 'multi-session-pool',
-        exposedCount: exposed.length,
-        defaultSessionId: defaultRec ? defaultRec.sessionId : null,
-        defaultAlias: defaultRec ? defaultRec.alias : null,
-        exposedSessions: exposed.map((s) => ({
-          alias: s.alias,
-          sessionId: s.sessionId,
-          shortId: s.shortId,
-          dirName: s.dirName,
-          ...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
-          isDefault: s.isDefault,
-        })),
-        toolCount: getProjectedTools().length,
-      };
-    },
-    listTools: () => getProjectedTools(),
-    executeTool: async (toolName, toolArgs, { signal, sessionState }) => {
-      const argsObj = (toolArgs && typeof toolArgs === 'object' && !Array.isArray(toolArgs)) ? toolArgs : {};
-      const rawTarget = typeof argsObj.dsh_session === 'string' ? argsObj.dsh_session.trim() : '';
-
-      // 1. Built-in read-only `session_info`
-      if (toolName === 'session_info') {
-        const startedAt = Date.now();
-        const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
-        const { record, list, error } = resolveExposedTarget(rawTarget);
-        if (list.length === 0) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
-          };
-        }
-        if (error || !record) {
-          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
-        }
-        const defaultRec = list.find((s) => s.isDefault) || list[0];
-        const formatSessionPayload = (s) => {
-          const sb = getSandboxSummary(getService, s.agent);
-          return {
-            alias: s.alias,
-            sessionId: s.sessionId,
-            shortId: s.shortId,
-            title: s.title || null,
-            cwd: s.cwd || null,
-            lastActiveAt: s.lastActiveAt ? new Date(s.lastActiveAt).toISOString() : null,
-            ...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
-            isDefault: s.isDefault,
-            toolCount: s.toolCount,
-            latest_seq: getSessionLatestSeq(s.agent),
-            sandboxMode: sb ? sb.sandbox_mode : null,
-          };
-        };
-        const payload = {
-          mode: list.length > 1 ? 'multi-session' : 'single-session',
-          defaultSession: defaultRec.alias,
-          focused: formatSessionPayload(record),
-          exposedSessions: list.map(formatSessionPayload),
-          routingHint: list.length > 1
-            ? 'Pass dsh_session="<alias, shortId, or sessionId>" on any tool call to target a specific exposed DSH session concurrently. Omit dsh_session to use the default session.'
-            : 'Single session exposed. You can call tools directly without passing dsh_session.',
-        };
-        if (sessionState) {
-          sessionState.lastContextKey = `${record.sessionId}|${record.cwd}|${record.remoteHost || 'local'}|${list.length}`;
-        }
-        recordCall({
-          id: callId,
-          sessionId: record.sessionId,
-          sessionAlias: record.alias,
-          tool: toolName,
-          argsSummary: summarizeArgs(argsObj),
-          startedAt,
-          durationMs: Date.now() - startedAt,
-          status: 'ok',
-          error: null,
-        });
-        return {
-          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-        };
-      }
-
-      // 1b. Built-in read-only `session_handoff` (Phase 1)
-      if (toolName === 'session_handoff') {
-        const startedAt = Date.now();
-        const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
-        const { record, list, error } = resolveExposedTarget(rawTarget);
-        if (list.length === 0) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
-          };
-        }
-        if (error || !record) {
-          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
-        }
-        try {
-          const payload = await buildSessionHandoff(getService, record, argsObj, { signal });
-          if (sessionState) {
-            sessionState.lastContextKey = `${record.sessionId}|${record.cwd}|${record.remoteHost || 'local'}|${list.length}`;
-          }
-          recordCall({
-            id: callId,
-            sessionId: record.sessionId,
-            sessionAlias: record.alias,
-            tool: toolName,
-            argsSummary: summarizeArgs(argsObj),
-            startedAt,
-            durationMs: Date.now() - startedAt,
-            status: 'ok',
-            error: null,
-          });
-          return {
-            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-          };
-        } catch (err) {
-          const msg = (err && err.message) || String(err);
-          recordCall({
-            id: callId,
-            sessionId: record.sessionId,
-            sessionAlias: record.alias,
-            tool: toolName,
-            argsSummary: summarizeArgs(argsObj),
-            startedAt,
-            durationMs: Date.now() - startedAt,
-            status: 'error',
-            error: msg,
-          });
-          return { isError: true, content: [{ type: 'text', text: msg }] };
-        }
-      }
-
-      // 1c. Built-in read-only `session_history` (Phase 1)
-      if (toolName === 'session_history') {
-        const startedAt = Date.now();
-        const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
-        const { record, list, error } = resolveExposedTarget(rawTarget);
-        if (list.length === 0) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
-          };
-        }
-        if (error || !record) {
-          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
-        }
-        try {
-          const payload = await extractSessionHistory(getService, record, argsObj);
-          recordCall({
-            id: callId,
-            sessionId: record.sessionId,
-            sessionAlias: record.alias,
-            tool: toolName,
-            argsSummary: summarizeArgs(argsObj),
-            startedAt,
-            durationMs: Date.now() - startedAt,
-            status: 'ok',
-            error: null,
-          });
-          return {
-            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-          };
-        } catch (err) {
-          const msg = (err && err.message) || String(err);
-          recordCall({
-            id: callId,
-            sessionId: record.sessionId,
-            sessionAlias: record.alias,
-            tool: toolName,
-            argsSummary: summarizeArgs(argsObj),
-            startedAt,
-            durationMs: Date.now() - startedAt,
-            status: 'error',
-            error: msg,
-          });
-          return { isError: true, content: [{ type: 'text', text: msg }] };
-        }
-      }
-
-      // 1d. Built-in write-back `session_sync` (Phase 2)
-      if (toolName === 'session_sync') {
-        const startedAt = Date.now();
-        const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
-        const { record, list, error } = resolveExposedTarget(rawTarget);
-        if (list.length === 0) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
-          };
-        }
-        if (error || !record) {
-          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
-        }
-        try {
-          const payload = handoffStore.recordSync({
-            sessionId: record.sessionId,
-            alias: record.alias,
-            summary: argsObj.summary,
-            decisions: argsObj.decisions,
-            modified_files: argsObj.modified_files,
-            next_steps: argsObj.next_steps,
-            source_client: argsObj.source_client || (sessionState && sessionState.clientName) || 'external-mcp',
-            mode: argsObj.mode,
-          });
-          recordCall({
-            id: callId,
-            sessionId: record.sessionId,
-            sessionAlias: record.alias,
-            tool: toolName,
-            argsSummary: summarizeArgs(argsObj),
-            startedAt,
-            durationMs: Date.now() - startedAt,
-            status: 'ok',
-            error: null,
-          });
-          return {
-            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-          };
-        } catch (err) {
-          const msg = (err && err.message) || String(err);
-          recordCall({
-            id: callId,
-            sessionId: record.sessionId,
-            sessionAlias: record.alias,
-            tool: toolName,
-            argsSummary: summarizeArgs(argsObj),
-            startedAt,
-            durationMs: Date.now() - startedAt,
-            status: 'error',
-            error: msg,
-          });
-          return { isError: true, content: [{ type: 'text', text: msg }] };
-        }
-      }
-
-      // 2. Proxied DSH tool call
-      if (excludedSet.has(toolName)) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `工具 "${toolName}" 已被 DSH 会话桥接插件禁止对外暴露。` }],
-        };
-      }
-
-      const { record, list, error } = resolveExposedTarget(rawTarget);
-      if (list.length === 0) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: '当前没有已接入共享的 DSH 会话。请在 DSH 底部状态条点击「接入本会话」或输入 /localmcp bind。' }],
-        };
-      }
-      if (error || !record) {
-        return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
-      }
-
-      // Verify target session owns the requested tool
-      let targetHasTool = true;
-      try {
-        const targetDefs = ctx.tools.getAll(record.agent) || [];
-        targetHasTool = targetDefs.some((d) => d && d.name === toolName);
-      } catch (_) { targetHasTool = true; }
-
-      if (!targetHasTool) {
-        const owners = [];
-        for (const s of list) {
-          try {
-            const defs = ctx.tools.getAll(s.agent) || [];
-            if (defs.some((d) => d && d.name === toolName)) owners.push(s.alias);
-          } catch (_) { /* ignore */ }
-        }
-        const hint = owners.length > 0
-          ? `Available in exposed session(s): ${owners.join(', ')}. Retry with dsh_session="${owners[0]}".`
-          : 'This tool is not available in any currently exposed DSH session.';
-        return {
-          isError: true,
-          content: [{ type: 'text', text: `Tool "${toolName}" is not available in DSH session "${record.alias}". ${hint}` }],
-        };
-      }
-
-      // Strip routing parameter so DSH's strict tool schema validator never rejects it
-      const cleanArgs = { ...argsObj };
-      delete cleanArgs.dsh_session;
-
-      const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
-      const startedAt = Date.now();
-      const argsSummary = summarizeArgs(cleanArgs);
-      const callRecord = {
-        id: callId,
-        sessionId: record.sessionId,
-        sessionAlias: record.alias,
-        tool: toolName,
-        argsSummary,
-        startedAt,
-        durationMs: 0,
-        status: 'running',
-        error: null,
-      };
-      recordCall(callRecord);
-
-      try {
-        const batch = await ctx.tools.execute({
-          calls: [{
-            type: 'tool-call',
-            id: callId,
-            name: toolName,
-            arguments: JSON.stringify(cleanArgs),
-          }],
-          agent: record.agent,
-          signal,
-        });
-        const first = batch && Array.isArray(batch.results) ? batch.results[0] : null;
-        const execResult = first && first.result ? first.result : null;
-        if (!execResult) {
-          callRecord.durationMs = Date.now() - startedAt;
-          callRecord.status = 'error';
-          callRecord.error = 'Empty tool batch result';
-          return { isError: true, content: [{ type: 'text', text: 'DSH tool executor returned no result.' }] };
-        }
-
-        const attachmentsSvc = getService('attachments');
-        const mcpContent = await convertDshBlocksToMcpContent(execResult.content, attachmentsSvc, signal);
-
-        // Prepend compact workspace header on first call or whenever session/cwd/host/pool changes
-        const ctxKey = `${record.sessionId}|${record.cwd}|${record.remoteHost || 'local'}|${list.length}`;
-        if (sessionState && sessionState.lastContextKey !== ctxKey) {
-          mcpContent.unshift({ type: 'text', text: buildSessionNoticeLine(record, list) });
-          sessionState.lastContextKey = ctxKey;
-        }
-
-        callRecord.durationMs = Date.now() - startedAt;
-        callRecord.status = execResult.isError ? 'error' : 'ok';
-        callRecord.error = execResult.isError && execResult.error ? execResult.error.message : null;
-        handoffStore.recordToolActivity({
-          sessionId: record.sessionId,
-          alias: record.alias,
-          toolName,
-          cleanArgs,
-          ok: !execResult.isError,
-          error: callRecord.error,
-        });
-        return {
-          content: mcpContent,
-          ...(execResult.isError ? { isError: true } : {}),
-        };
-      } catch (err) {
-        const msg = (err && err.message) || String(err);
-        callRecord.durationMs = Date.now() - startedAt;
-        callRecord.status = 'error';
-        callRecord.error = msg;
-        handoffStore.recordToolActivity({
-          sessionId: record.sessionId,
-          alias: record.alias,
-          toolName,
-          cleanArgs,
-          ok: false,
-          error: msg,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: msg }],
-        };
-      }
-    },
-  });
-
-  function buildBridgeState() {
-    const exposed = getExposedRecords();
-    const exposedIds = new Set(exposed.map((s) => s.sessionId));
-    const defaultRec = exposed.find((s) => s.isDefault) || exposed[0] || null;
-    const live = listLiveAgents()
-      .map((a) => describeAgent(a))
-      .map((info) => ({
-        id: info.sessionId,
-        shortId: info.shortId,
-        cwd: info.cwd,
-        dirName: info.dirName,
-        title: info.title,
-        lastActiveAt: info.lastActiveAt,
-        remoteHost: info.remoteHost,
-        isRoot: info.isRoot,
-        exposed: exposedIds.has(info.sessionId),
-      }));
-
-    return {
-      version: BRIDGE_VERSION,
-      mode: 'multi-session-pool',
-      listening: mcpServer.listening,
-      port: mcpServer.port || port,
-      url: mcpServer.url || `http://127.0.0.1:${port}/mcp`,
-      requireAuth,
-      tokenPreview: maskToken(token),
-      defaultSessionId: defaultRec ? defaultRec.sessionId : null,
-      defaultAlias: defaultRec ? defaultRec.alias : null,
-      exposedCount: exposed.length,
-      exposedSessions: exposed.map((s) => ({
-        sessionId: s.sessionId,
-        shortId: s.shortId,
-        alias: s.alias,
-        title: s.title,
-        cwd: s.cwd,
-        dirName: s.dirName,
-        lastActiveAt: s.lastActiveAt,
-        remoteHost: s.remoteHost,
-        isDefault: s.isDefault,
-        toolCount: s.toolCount,
-        addedAt: s.addedAt,
-      })),
-      // Legacy summary fields for smooth UI/diagnostic compatibility
-      activeSessionId: defaultRec ? defaultRec.sessionId : null,
-      activeCwd: defaultRec ? defaultRec.cwd : '',
-      toolCount: getProjectedTools().length,
-      sessions: live,
-      recentCalls: recentCalls.slice(0, 20),
-      handoff: handoffStore.getSummary(),
-      serverError,
-    };
-  }
-
-  function exposeSession(sessionId, { makeDefault = false, alias = '' } = {}) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) throw new Error('sessionId is required');
-    const agent = ctx.agents.get(sid);
-    if (!agent) throw new Error(`未找到运行中的 DSH 会话：${sid}`);
-    pruneDeadExposed();
-
-    const info = describeAgent(agent);
-    if (exposedMap.has(sid)) {
-      const existing = exposedMap.get(sid);
-      if (alias && alias.trim()) {
-        existing.alias = allocateAlias(info, alias.trim(), sid);
-      }
-      if (makeDefault || !defaultSessionId) defaultSessionId = sid;
-    } else {
-      const assignedAlias = allocateAlias(info, alias.trim());
-      exposedMap.set(sid, { sessionId: sid, alias: assignedAlias, addedAt: Date.now() });
-      if (makeDefault || !defaultSessionId || exposedMap.size === 1) {
-        defaultSessionId = sid;
-      }
-    }
-    bumpEpoch();
-    return buildBridgeState();
-  }
-
-  function removeSession(sessionId) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) throw new Error('sessionId is required');
-    if (exposedMap.delete(sid)) {
-      if (defaultSessionId === sid) {
-        defaultSessionId = exposedMap.keys().next().value || null;
-      }
-      bumpEpoch();
-    }
-    return buildBridgeState();
-  }
-
-  function setDefaultSession(sessionId) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) throw new Error('sessionId is required');
-    if (!exposedMap.has(sid)) {
-      return exposeSession(sid, { makeDefault: true });
-    }
-    defaultSessionId = sid;
-    bumpEpoch();
-    return buildBridgeState();
-  }
-
-  function renameSessionAlias(sessionId, rawAlias) {
-    const sid = String(sessionId || '').trim();
-    const cleaned = String(rawAlias || '').trim();
-    if (!sid || !exposedMap.has(sid)) throw new Error('该会话未接入共享池');
-    if (!cleaned || !ALIAS_RE.test(cleaned)) {
-      throw new Error('别名支持中英文、数字、下划线和短横线（1-32 字符，不能含空格）');
-    }
-    const lower = cleaned.toLowerCase();
-    for (const [otherId, entry] of exposedMap.entries()) {
-      if (otherId !== sid && entry.alias.toLowerCase() === lower) {
-        throw new Error(`别名 "${cleaned}" 已被其他已共享会话占用`);
-      }
-    }
-    exposedMap.get(sid).alias = cleaned;
-    bumpEpoch();
-    return buildBridgeState();
-  }
-
-  function clearExposed() {
-    if (exposedMap.size > 0 || defaultSessionId) {
-      exposedMap.clear();
-      defaultSessionId = null;
-      bumpEpoch();
-    }
-    return buildBridgeState();
-  }
-
-  function rotateToken() {
-    token = crypto.randomBytes(24).toString('hex');
-    mcpServer.setToken(token);
-    if (stateFileRec.file) {
-      saveBridgeState(stateFileRec.file, { token, port: mcpServer.port || port });
-    }
-    return { token, tokenPreview: maskToken(token), url: mcpServer.url || `http://127.0.0.1:${port}/mcp` };
-  }
-
-  function handleAgentDisposed(agent) {
-    if (!agent) return;
-    const id = String(agent.id);
-    activityAtMap.delete(id);
-    if (exposedMap.delete(id)) {
-      if (defaultSessionId === id) {
-        defaultSessionId = exposedMap.keys().next().value || null;
-      }
-      bumpEpoch();
+      return { appendedCount: turns.length, nextDshTurnCount };
+    });
+    // A rejected write must not poison later writes for the same session.
+    const tail = write.catch(() => {});
+    lock.tail = tail;
+    try {
+      return await write;
+    } finally {
+      if (lock.tail === tail && writeLocks.get(sid) === lock) writeLocks.delete(sid);
     }
   }
 
-  function recordSessionActivity(sessionId, updatedAt) {
-    const sid = String(sessionId || '').trim();
-    if (!sid || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= 0) return;
-    const prev = activityAtMap.get(sid) || 0;
-    if (updatedAt > prev) activityAtMap.set(sid, updatedAt);
-  }
-
-  function renderHandoffContext(sessionId) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) return '';
-    const entry = exposedMap.get(sid);
-    return handoffStore.renderContextForSession(sid, entry ? entry.alias : '');
-  }
-
-  function handleSessionEvent(sessionOrPayload, maybeEvent) {
-    let session = sessionOrPayload;
-    let event = maybeEvent;
-    if (!event && sessionOrPayload && typeof sessionOrPayload === 'object' && sessionOrPayload.event) {
-      session = sessionOrPayload.session;
-      event = sessionOrPayload.event;
+  async function flushDeferredWebTurns(sid) {
+    if (!deferredWebTurns.has(sid) || isSessionTurnOpen(sid)) {
+      return { appendedCount: 0, nextDshTurnCount: getDshConversationTurns(sid).length };
     }
-    if (!session || !event || event.type !== 'turn/end') return false;
-    const reason = event.data && event.data.reason;
-    if (!reason || reason.kind !== 'completed') return false;
-    const sid = session.id || session.sessionId;
-    if (!sid) return false;
-    return handoffStore.handleSessionTurnCompleted(sid);
+    return appendWebTurnsToDshSession(sid, [], { deferIfOpen: false, flushDeferred: true });
   }
 
-  function setSyncMode(mode) {
-    handoffStore.setSyncMode(mode);
-    return buildBridgeState();
+  function scheduleFlushDeferredWebTurns(sid) {
+    if (disposed || !deferredWebTurns.has(sid) || flushTimers.has(sid)) return;
+    // turn-stopping runs before turn/end. If still busy, the next idle event retries.
+    const timer = setTimeout(() => {
+      flushTimers.delete(sid);
+      flushDeferredWebTurns(sid).catch((err) => ctx.logger?.warn?.(`[gemini] Deferred write for ${sid} failed: ${err.message}`));
+    }, 10);
+    timer.unref?.();
+    flushTimers.set(sid, timer);
   }
 
-  function clearHandoff(sessionId) {
-    if (sessionId && String(sessionId).trim()) {
-      handoffStore.clearSession(String(sessionId).trim());
-    } else {
-      handoffStore.clearAll();
-    }
-    return buildBridgeState();
+  function clearSession(sid) {
+    clearTimeout(flushTimers.get(sid));
+    flushTimers.delete(sid);
+    deferredWebTurns.delete(sid);
+    writeLocks.delete(sid);
+  }
+
+  function dispose() {
+    disposed = true;
+    for (const timer of flushTimers.values()) clearTimeout(timer);
+    flushTimers.clear();
+    deferredWebTurns.clear();
+    writeLocks.clear();
   }
 
   return {
-    mcpServer,
-    port,
-    handoffStore,
-    get token() { return token; },
-    get serverError() { return serverError; },
-    set serverError(val) { serverError = val; },
-    stateFile: stateFileRec.file,
-    bumpEpoch,
-    buildBridgeState,
-    exposeSession,
-    removeSession,
-    setDefaultSession,
-    renameSessionAlias,
-    clearExposed,
-    rotateToken,
-    clearRecentCalls: () => { recentCalls.length = 0; return buildBridgeState(); },
-    setSyncMode,
-    clearHandoff,
-    renderHandoffContext,
-    handleSessionEvent,
-    handleAgentDisposed,
-    recordSessionActivity,
-    persistStateFile: (activePort) => {
-      if (stateFileRec.file) saveBridgeState(stateFileRec.file, { token, port: activePort || port });
-    },
+    isSessionTurnOpen, getDshConversationTurns, appendWebTurnsToDshSession,
+    flushDeferredWebTurns, scheduleFlushDeferredWebTurns, clearSession, dispose,
   };
 }
 
@@ -1230,7 +280,7 @@ export function apply(ctx, config = {}) {
         }
         runtime.serverError = null;
         runtime.persistStateFile(info.port);
-        ctx.logger?.info?.(`[localmcp-bridge] DSH Session MCP listening on ${info.url}`);
+        ctx.logger?.info?.(`[localmcp-bridge] 会话工具桥接 MCP 已启动：${info.url}`);
       })
       .catch((err) => {
         runtime.serverError = (err && err.message) || String(err);
@@ -1244,9 +294,7 @@ export function apply(ctx, config = {}) {
   }, 'localmcp-bridge: http-server');
 
   // Observe live agent disposal & tool catalog changes
-  ctx.on('agent/disposed', ({ agent }) => runtime.handleAgentDisposed(agent));
   ctx.on('tools/change', () => runtime.bumpEpoch());
-  ctx.on('session/event', (session, event) => runtime.handleSessionEvent(session, event));
   ctx.on('api-session/activity', (sessionId, updatedAt) => runtime.recordSessionActivity(sessionId, updatedAt));
   ctx.on('api-session/added', (summary) => {
     if (summary && summary.sessionId && typeof summary.updatedAt === 'number') {
@@ -1254,29 +302,175 @@ export function apply(ctx, config = {}) {
     }
   });
 
-  // Phase 2: Register session-scoped dynamic context for Web -> DSH handoff write-back
-  ctx.inject(['systemPrompt'], (scope) => {
-    scope.effect(() => {
-      const sp = scope.get('systemPrompt');
-      if (!sp || typeof sp.context !== 'function') return () => {};
-      return sp.context({
-        name: 'localmcp-external-handoff',
-        order: 900,
-        text: (assembleCtx) => {
-          const sid = assembleCtx && assembleCtx.session && assembleCtx.session.id;
-          return runtime.renderHandoffContext(sid);
-        },
-      });
-    }, 'localmcp-bridge: handoff-context');
+  // Zero-regex Host-level classification of main AgentLoop turns vs plugin auxiliary calls:
+  // DSH deep-freezes AgentLoop GenerateOptions (`markAgentLoopRequest`) and fires `agent/pre-step`
+  // strictly for main conversation steps; hand-built plugin calls (auto-title, Timeline, compaction,
+  // translation, future hooks) are neither frozen nor originated from `agent/pre-step`.
+  const activeAgentSteps = new Map();
+  let seenFrozenLoopRequest = false;
+  const markStepActive = (sid, signal) => {
+    if (!sid) return;
+    activeAgentSteps.set(sid, (activeAgentSteps.get(sid) || 0) + 1);
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', () => {
+        activeAgentSteps.delete(sid);
+      }, { once: true });
+    }
+  };
+  const clearStepActive = (sid) => {
+    if (!sid) return;
+    activeAgentSteps.delete(sid);
+  };
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
+    const isTargetCdp = payload && payload.modelSelection && payload.modelSelection.provider === GEMINI_CDP_PROVIDER_ID;
+    if (sid && isTargetCdp) markStepActive(sid, payload.signal);
+    return next();
+  });
+  ctx.on('agent/request-finish', async (payload, next) => {
+    const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
+    if (sid) clearStepActive(sid);
+    return next();
+  });
+  ctx.on('agent/turn-stopping', (payload) => {
+    const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
+    if (sid) {
+      clearStepActive(sid);
+      scheduleFlushDeferredWebTurns(sid);
+    }
+  });
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (agent?.id && status === 'idle') scheduleFlushDeferredWebTurns(String(agent.id));
   });
 
-  // Slash command: /localmcp [status|bind|add|default|unbind|clear|token|rotate|sync]
+  // Register native DSH LLM Adapter: Gemini Web (Chrome CDP)
+  const geminiBindingsFile = config.geminiBindingsFile
+    ? path.resolve(config.geminiBindingsFile)
+    : (runtime.stateFile ? path.join(path.dirname(runtime.stateFile), 'localmcp-gemini-cdp-bindings.json') : undefined);
+  const geminiBindingStore = createGeminiBindingStore({ stateFile: geminiBindingsFile });
+  const auxRouter = createAuxiliaryModelRouter({
+    ctx,
+    bindingStore: geminiBindingStore,
+    providerId: GEMINI_CDP_PROVIDER_ID,
+    defaultTabFallback: Boolean(config.auxiliaryTabFallback),
+  });
+  const getAuxRoutingConfig = () => auxRouter.getConfig();
+  const setAuxRoutingConfig = (next) => auxRouter.setConfig(next);
+  const listAvailableAuxModels = (llm) => auxRouter.listAvailableModels(llm);
+  const resolveAuxiliaryFallbackCandidates = (llm, auxRouting) => auxRouter.resolveCandidates(llm, auxRouting);
+  const routeAuxiliaryToApiModel = (options, cls, auxRouting) => auxRouter.routeAuxiliary(options, cls, auxRouting);
+
+  const writer = createWebTurnWriter(ctx, {
+    geminiBindingStore,
+    activeAgentSteps,
+    hasActiveTurn: (sid) => geminiAdapter.hasActiveTurn(sid),
+  });
+  const { getDshConversationTurns, isSessionTurnOpen, appendWebTurnsToDshSession, scheduleFlushDeferredWebTurns } = writer;
+  ctx.effect(() => writer.dispose, 'gemini: web-turn-writer');
+  const geminiAdapter = createGeminiCdpLlmAdapter({
+    cdpUrl: config.cdpUrl,
+    mcpMentionName: config.mcpMentionName,
+    auxiliaryTabFallback: config.auxiliaryTabFallback,
+    bindingStore: geminiBindingStore,
+    getAuxiliaryRouting: getAuxRoutingConfig,
+    getDshConversationTurns,
+    isSessionBusy: isSessionTurnOpen,
+    onWebTurnsPulled: appendWebTurnsToDshSession,
+    resolveAttachmentPath: (kind, ref) => {
+      if (!ref) return '';
+      try {
+        const attSvc = typeof ctx.get === 'function' ? ctx.get('attachments') : ctx.attachments;
+        if (!attSvc) return '';
+        if (kind === 'image' && typeof attSvc.imageHostPath === 'function') {
+          return String(attSvc.imageHostPath(ref) || '');
+        }
+        if (kind === 'file' && typeof attSvc.fileHostPath === 'function') {
+          return String(attSvc.fileHostPath(ref) || '');
+        }
+      } catch (_) { /* ignore */ }
+      return '';
+    },
+    ensureSessionExposed: (sessionId) => {
+      const st = runtime.exposeSession(sessionId, { makeDefault: false });
+      return st.exposedSessions.find((s) => s.sessionId === String(sessionId)) || null;
+    },
+    isMainRequest: (options) => {
+      if (isDeepFrozenLoopRequest(options)) {
+        seenFrozenLoopRequest = true;
+        return true;
+      }
+      if (seenFrozenLoopRequest) return false;
+      const sid = options && options.sessionId ? String(options.sessionId) : '';
+      return Boolean(sid && (activeAgentSteps.get(sid) || 0) > 0);
+    },
+    routeAuxiliary: routeAuxiliaryToApiModel,
+  });
+
+  // Real-time native echo/replay of MCP tool calls back into the active DSH Gemini Web CDP turn:
+  // 1. The instant a proxied DSH tool starts via LocalMCP, notify geminiAdapter with its live
+  //    resultPromise so DSH immediately renders a native "running" tool card.
+  // 2. Short-circuit `tools/pre-execute` and `tools/execute` for those synthetic replay callIds
+  //    (awaiting the live resultPromise) with zero double execution and zero duplicate prompts.
+  runtime.setToolStartedListener(({ sessionId, toolName, args, resultPromise }) => {
+    if (!geminiAdapter.hasActiveTurn(sessionId)) return;
+    geminiAdapter.recordExternalToolCall(sessionId, {
+      name: toolName,
+      arguments: args,
+      resultPromise,
+    });
+  });
+  runtime.setImageReadListener((imageMeta) => {
+    if (!imageMeta || !imageMeta.sessionId || !geminiAdapter.hasActiveTurn(imageMeta.sessionId)) {
+      return { queued: false, position: 0 };
+    }
+    return geminiAdapter.queueTurnImageDelivery(imageMeta.sessionId, {
+      ...imageMeta,
+      path: imageMeta.path,
+    });
+  });
+  ctx.on('agent/disposed', ({ agent }) => {
+    runtime.handleAgentDisposed(agent);
+    if (agent && agent.id) {
+      clearStepActive(String(agent.id));
+      writer.clearSession(String(agent.id));
+      geminiAdapter.disposeActiveTurn(agent.id).catch(() => {});
+    }
+  });
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec && exec.callId && geminiAdapter.hasReplayResult(exec.callId)) {
+      return { kind: 'allow' };
+    }
+    return next();
+  });
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec && exec.callId && geminiAdapter.hasReplayResult(exec.callId)) {
+      const cached = geminiAdapter.consumeReplayResult(exec.callId);
+      if (cached) return await cached;
+    }
+    return next();
+  });
+
+  ctx.inject(['llm'], (scope) => {
+    scope.effect(() => {
+      const llm = scope.get('llm');
+      if (!llm || typeof llm.registerAdapter !== 'function') return () => {};
+      const dispose = llm.registerAdapter([GEMINI_CDP_PROVIDER_ID], geminiAdapter);
+      return () => {
+        geminiAdapter.disposeAllActiveTurns().catch(() => {});
+        geminiAdapter.closeBrowserConnection();
+        if (typeof dispose === 'function') dispose();
+      };
+    }, 'localmcp-bridge: gemini-cdp-llm');
+  });
+
+  // /gemini and its legacy alias share the exact same handler.
   ctx.inject(['commands'], (scope) => {
-    scope.effect(() => scope.commands.register({
-      name: 'localmcp',
-      description: '管理 LocalMCP 会话桥接共享池与上下文交接（status / bind / add / default / unbind / clear / token / rotate / sync）',
-      input: { hint: '[status|bind|add|default|unbind|clear|token|rotate|sync]' },
-      handler: ({ agent, rawInput }) => {
+    const connectorHint = '请将 Gemini Web 中的连接器命名为 LocalMCP。搭配 LocalMCP 网关时，可在网关后台自动导入本机桥接凭据。';
+    const command = {
+      name: 'gemini',
+      description: '管理 Gemini 网页同步与会话工具桥接 MCP（status / bind / add / default / unbind / clear / token / rotate / cdp）',
+      input: { hint: '[status|bind|add|default|unbind|clear|token|rotate|cdp]' },
+      handler: async ({ agent, rawInput }) => {
         const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean);
         const sub = (parts[0] || 'status').toLowerCase();
         const extra = parts[1] || '';
@@ -1310,7 +504,7 @@ export function apply(ctx, config = {}) {
             kind: 'success',
             text: st.exposedCount > 0
               ? `已将当前会话移出共享池（剩余 ${st.exposedCount} 个共享会话，当前默认：${st.defaultAlias}）。`
-              : '已移出当前会话，共享池已清空并暂停对外暴露。需要恢复时运行 /localmcp bind。',
+              : '已移出当前会话，共享池已清空并暂停对外暴露。需要恢复时运行 /gemini bind。',
           };
         }
         if (sub === 'clear') {
@@ -1320,80 +514,341 @@ export function apply(ctx, config = {}) {
         if (sub === 'token') {
           return {
             kind: 'success',
-            text: `LocalMCP 外部 HTTP 上游配置：\nMCP 地址：${mcpServer.url || `http://127.0.0.1:${runtime.port}/mcp`}\nBearer Token：${runtime.token}`,
+            text: `会话工具桥接 MCP 配置：\nMCP 地址：${mcpServer.url || `http://127.0.0.1:${runtime.port}/mcp`}\nBearer Token：${runtime.token}\n${connectorHint}`,
           };
         }
         if (sub === 'rotate') {
           const res = runtime.rotateToken();
           return {
             kind: 'success',
-            text: `已重新生成 Bearer Token（请同步更新 LocalMCP 中的上游 Token，或在 LocalMCP 后台点击「自动读取本机 DSH 桥接凭据」）：\n${res.token}`,
+            text: `已重新生成会话工具桥接 MCP 的 Bearer Token，请同步更新凭据：\n${res.token}\n${connectorHint}`,
           };
         }
-        if (sub === 'sync') {
-          const action = extra.toLowerCase();
-          if (action === 'auto' || action === 'manual' || action === 'off') {
-            runtime.setSyncMode(action);
-            return { kind: 'success', text: `已将外部交接上下文同步模式切换为：${action}` };
+        if (sub === 'cdp') {
+          if (extra.toLowerCase() === 'launch' || extra.toLowerCase() === 'browser') {
+            try {
+              const res = await launchDedicatedChrome({ cdpUrl: config.cdpUrl || undefined });
+              return {
+                kind: 'success',
+                text: res.alreadyRunning
+                  ? `独立 CDP 调试浏览器已在运行（${res.cdpUrl}），固定配置目录：${res.profileDir}`
+                  : `已启动独立 CDP 调试浏览器（${res.cdpUrl}），固定配置目录：${res.profileDir}\n首次使用请在弹出的浏览器窗口中登录一次 Google / Gemini，之后无需再次登录也不会再弹出「允许远程调试」确认框。`,
+              };
+            } catch (err) {
+              return {
+                kind: 'error',
+                text: (err && err.message) || String(err),
+              };
+            }
           }
-          if (action === 'clear') {
-            runtime.clearHandoff(agent && agent.id);
-            return { kind: 'success', text: '已清空当前会话待注入的外部 MCP 交接缓冲。' };
-          }
-          if (action === 'preview') {
-            const text = runtime.renderHandoffContext(agent && agent.id);
+          if (extra.toLowerCase() === 'unbind') {
+            if (agent?.id) writer.clearSession(String(agent.id));
+            const removed = geminiBindingStore.delete(agent && agent.id);
             return {
               kind: 'success',
-              text: text || `当前会话暂无待注入的外部交接内容（同步模式：${runtime.handoffStore.syncMode}）。`,
+              text: removed
+                ? '已解除当前 DSH 会话与 Gemini 网页对话的绑定，下次使用 Gemini Web 发消息时将自动新建网页对话。'
+                : '当前 DSH 会话尚未绑定网页端 Gemini 对话。',
             };
           }
-          const sum = runtime.handoffStore.getSummary();
-          return {
-            kind: 'success',
-            text: `外部交接同步模式：${sum.syncMode}（待注入交接单：${sum.pendingSyncs}，待注入活动记录：${sum.pendingActivities}）。\n用法：/localmcp sync [auto|manual|off|preview|clear]`,
-          };
+          if (extra.toLowerCase() === 'open' || extra.toLowerCase() === 'focus') {
+            try {
+              const focused = await geminiAdapter.focusBoundTab(agent && agent.id);
+              if (!focused.focused) {
+                return {
+                  kind: 'success',
+                  text: '当前 DSH 会话尚未绑定网页端 Gemini 对话（选中 Gemini Web 模型发一次消息后即可自动绑定）。',
+                };
+              }
+              return {
+                kind: 'success',
+                text: `已在 Chrome 中切到当前绑定的 Gemini 标签页：${focused.title || 'Gemini'} — ${focused.url}`,
+              };
+            } catch (err) {
+              return {
+                kind: 'error',
+                text: (err && err.message) || String(err),
+              };
+            }
+          }
+          if (extra.toLowerCase() === 'models' || extra.toLowerCase() === 'refresh') {
+            try {
+              const models = await geminiAdapter.refreshWebModels();
+              if (!models || models.length === 0) {
+                return {
+                  kind: 'success',
+                  text: '未读取到网页模型列表，请确认已在 Chrome 打开 https://gemini.google.com/app 且已登录。仍可选择「Gemini Web (跟随网页)」。',
+                };
+              }
+              const lines = models.map((m, idx) => `  ${idx + 1}. ${m.label}${m.selected ? '（当前网页已选中）' : ''}${m.description ? ` — ${m.description}` : ''}`);
+              return {
+                kind: 'success',
+                text: [
+                  `已从 Chrome Gemini 网页端动态发现 ${models.length} 个模型（已同步至 DSH 模型选择器）：`,
+                  ...lines,
+                ].join('\n'),
+              };
+            } catch (err) {
+              return {
+                kind: 'error',
+                text: (err && err.message) || String(err),
+              };
+            }
+          }
+          try {
+            const res = await listGeminiTabs({ cdpUrl: (extra && extra !== 'status') ? extra : undefined });
+            const binding = agent ? geminiBindingStore.get(agent.id) : null;
+            const cachedModels = geminiBindingStore.getMeta('discoveredWebModels');
+            const modelNames = Array.isArray(cachedModels && cachedModels.models)
+              ? cachedModels.models.map((m) => m.label).filter(Boolean)
+              : [];
+            const bindLine = binding && binding.chatUrl
+              ? `当前会话已绑定 Gemini 对话：${binding.chatUrl}（输入 /gemini cdp unbind 可解绑重开）`
+              : '当前会话尚未绑定网页对话（在模型选择器选中 Gemini Web 发消息时会自动创建并绑定）。';
+            const modelsLine = modelNames.length > 0
+              ? `已发现的网页端模型（${modelNames.length}）：${modelNames.join('、')}（输入 /gemini cdp models 可强制刷新）`
+              : '已发现的网页端模型：尚未扫描（打开 Gemini 网页后输入 /gemini cdp models 即可自动同步实际模型列表）';
+            const tabLines = res.count > 0
+              ? res.tabs.map((t, idx) => `  ${idx + 1}. ${t.title || '(无标题)'} — ${t.url}`)
+              : ['  （当前无已打开的 Gemini 标签页，发消息时会自动新建）'];
+            return {
+              kind: 'success',
+              text: [
+                `本地 Chrome CDP 已连通（${res.cdpUrl}）`,
+                `独立调试浏览器配置目录：${resolveDedicatedChromeProfileDir()}（输入 /gemini cdp launch 可手动启动）`,
+                bindLine,
+                modelsLine,
+                `已打开的 Gemini 标签页（${res.count}）：`,
+                ...tabLines,
+              ].join('\n'),
+            };
+          } catch (err) {
+            return {
+              kind: 'error',
+              text: (err && err.message) || String(err),
+            };
+          }
         }
 
         const st = runtime.buildBridgeState();
+        const binding = agent ? geminiBindingStore.get(agent.id) : null;
         const sessionLines = st.exposedSessions.length > 0
           ? st.exposedSessions.map((s) => `  - ${s.alias} (#${s.shortId})${s.isDefault ? '（默认）' : ''} · ${s.cwd || '(无目录)'}${s.remoteHost ? ` [远程:${s.remoteHost}]` : ''} · ${s.toolCount} 工具`)
-          : ['  （暂无已接入会话，运行 /localmcp bind 接入当前会话）'];
+          : ['  （暂无已接入会话，运行 /gemini bind 接入当前会话）'];
         return {
           kind: 'success',
           text: [
-            `LocalMCP 会话桥接（单 MCP 多会话池）：${st.listening ? '运行中' : `未监听（${st.serverError || '启动中'}）`}`,
+            `会话工具桥接 MCP：${st.listening ? '运行中' : `未监听（${st.serverError || '启动中'}）`}`,
             `MCP 地址：${st.url}`,
-            `Bearer Token：${st.tokenPreview}（输入 /localmcp token 查看完整令牌）`,
+            `Bearer Token：${st.tokenPreview}（输入 /gemini token 查看完整令牌）`,
             `已接入共享会话（${st.exposedCount}）：`,
             ...sessionLines,
-            `上下文回写同步模式：${st.handoff.syncMode}（待注入：${st.handoff.pendingSyncs} 交接单 / ${st.handoff.pendingActivities} 活动）`,
+            `Gemini 网页同步：${binding && binding.chatUrl ? binding.chatUrl : '未绑定（输入 /gemini cdp 检查浏览器连接）'}`,
             `对外暴露工具总数：${st.toolCount}`,
           ].join('\n'),
         };
       },
-    }), 'localmcp-bridge: command');
+    };
+    scope.effect(() => scope.commands.register(command), 'gemini: command');
+    scope.effect(() => scope.commands.register({
+      ...command, name: 'localmcp', description: '/gemini 的兼容别名',
+    }), 'localmcp-bridge: command alias');
   });
 
   // Zero-dependency Typert Remote Service for DSH Client UI
+  const BROWSER_PROBE_TTL_MS = 2500;
+  let cachedBrowserProbe = null;
+  let cachedBrowserProbeAt = 0;
+
+  async function probeBrowserStatusCached(force = false) {
+    const now = Date.now();
+    if (!force && cachedBrowserProbe && (now - cachedBrowserProbeAt) < BROWSER_PROBE_TTL_MS) {
+      return cachedBrowserProbe;
+    }
+    try {
+      cachedBrowserProbe = await geminiAdapter.probeBrowserStatus();
+    } catch (_) {
+      cachedBrowserProbe = {
+        connected: false,
+        status: 'disconnected',
+        mode: 'none',
+        cdpUrl: config.cdpUrl || DEFAULT_DEDICATED_CDP_URL,
+        tabCount: 0,
+        geminiTabCount: 0,
+        needsLogin: false,
+        activeTurnSessionIds: [],
+      };
+    }
+    cachedBrowserProbeAt = Date.now();
+    return cachedBrowserProbe;
+  }
+
+  async function buildUiStateAsync({ forceProbe = false } = {}) {
+    const base = runtime.buildBridgeState();
+    const cachedModels = geminiBindingStore.getMeta('discoveredWebModels');
+    const models = Array.isArray(cachedModels && cachedModels.models)
+      ? cachedModels.models.map((m) => ({
+          label: m.label,
+          selected: Boolean(m.selected),
+          description: m.description || '',
+        }))
+      : [];
+    const bindings = {};
+    for (const b of geminiBindingStore.list()) {
+      if (b && b.sessionId) {
+        const ledger = b.syncLedger || null;
+        const div = (ledger && ledger.divergence) || null;
+        const realDiverged = Boolean(
+          ledger &&
+          ledger.diverged &&
+          div &&
+          div.webAheadCount > 0 &&
+          div.dshAheadCount > 0
+        );
+        bindings[b.sessionId] = {
+          chatUrl: b.chatUrl || '',
+          title: b.title || '',
+          updatedAt: b.updatedAt || '',
+          diverged: realDiverged,
+          divergence: realDiverged ? div : null,
+          webTurnCount: (ledger && ledger.watermark && ledger.watermark.webTurnCount) || 0,
+          dshTurnCount: (ledger && ledger.watermark && ledger.watermark.dshTurnCount) || 0,
+          lastSyncedAt: (ledger && ledger.lastSyncedAt) || '',
+        };
+      }
+    }
+    const browserInfo = await probeBrowserStatusCached(forceProbe);
+    const auxRouting = getAuxRoutingConfig();
+    const llm = typeof ctx.get === 'function' ? ctx.get('llm') : ctx.llm;
+    const availableAuxModels = llm ? await listAvailableAuxModels(llm).catch(() => []) : [];
+    const autoCandidates = llm ? await resolveAuxiliaryFallbackCandidates(llm, { mode: 'auto' }).catch(() => []) : [];
+    const autoTarget = autoCandidates[0] || null;
+    return {
+      ...base,
+      cdp: {
+        cdpUrl: browserInfo.cdpUrl || config.cdpUrl || DEFAULT_DEDICATED_CDP_URL,
+        profileDir: resolveDedicatedChromeProfileDir(),
+        browserStatus: browserInfo.status,
+        browserInfo,
+        modelCount: models.length,
+        models,
+        bindings,
+        auxRouting,
+        availableAuxModels,
+        autoAuxTarget: autoTarget ? `${autoTarget.provider} / ${autoTarget.model}` : '',
+      },
+    };
+  }
+
   class LocalMcpBridgeRemoteService {
-    getState() { return runtime.buildBridgeState(); }
+    async getState() { return buildUiStateAsync(); }
     getToken() { return { token: runtime.token, url: mcpServer.url || `http://127.0.0.1:${runtime.port}/mcp` }; }
-    exposeSession(request) {
-      return runtime.exposeSession(request && request.sessionId, {
+    async exposeSession(request) {
+      runtime.exposeSession(request && request.sessionId, {
         makeDefault: Boolean(request && request.makeDefault),
         alias: (request && request.alias) || '',
       });
+      return buildUiStateAsync();
     }
-    removeSession(request) { return runtime.removeSession(request && request.sessionId); }
-    setDefaultSession(request) { return runtime.setDefaultSession(request && request.sessionId); }
-    renameSessionAlias(request) { return runtime.renameSessionAlias(request && request.sessionId, request && request.alias); }
-    clearExposed() { return runtime.clearExposed(); }
-    bindSession(request) { return runtime.exposeSession(request && request.sessionId, { makeDefault: true }); }
-    unbind() { return runtime.clearExposed(); }
+    async removeSession(request) {
+      runtime.removeSession(request && request.sessionId);
+      return buildUiStateAsync();
+    }
+    async setDefaultSession(request) {
+      runtime.setDefaultSession(request && request.sessionId);
+      return buildUiStateAsync();
+    }
+    async renameSessionAlias(request) {
+      runtime.renameSessionAlias(request && request.sessionId, request && request.alias);
+      return buildUiStateAsync();
+    }
+    async clearExposed() {
+      runtime.clearExposed();
+      return buildUiStateAsync();
+    }
+    async bindSession(request) {
+      runtime.exposeSession(request && request.sessionId, { makeDefault: true });
+      return buildUiStateAsync();
+    }
+    async unbind() {
+      runtime.clearExposed();
+      return buildUiStateAsync();
+    }
     rotateToken() { return runtime.rotateToken(); }
-    clearRecentCalls() { return runtime.clearRecentCalls(); }
-    setSyncMode(request) { return runtime.setSyncMode(request && request.mode); }
-    clearHandoff(request) { return runtime.clearHandoff(request && request.sessionId); }
+    async clearRecentCalls() {
+      runtime.clearRecentCalls();
+      return buildUiStateAsync();
+    }
+    async launchCdpBrowser() {
+      const res = await launchDedicatedChrome({ cdpUrl: config.cdpUrl || undefined });
+      return {
+        ...(await buildUiStateAsync({ forceProbe: true })),
+        cdpAction: {
+          kind: 'launch',
+          alreadyRunning: Boolean(res.alreadyRunning),
+          cdpUrl: res.cdpUrl,
+          profileDir: res.profileDir,
+        },
+      };
+    }
+    async refreshCdpModels() {
+      const models = await geminiAdapter.refreshWebModels();
+      return {
+        ...(await buildUiStateAsync({ forceProbe: true })),
+        cdpAction: {
+          kind: 'refreshModels',
+          modelCount: Array.isArray(models) ? models.length : 0,
+        },
+      };
+    }
+    async focusCdpTab(request) {
+      const sid = request && request.sessionId ? String(request.sessionId) : '';
+      const focused = await geminiAdapter.focusBoundTab(sid);
+      return {
+        ...(await buildUiStateAsync({ forceProbe: true })),
+        cdpAction: {
+          kind: 'focusTab',
+          focused: Boolean(focused && focused.focused),
+          url: (focused && focused.url) || '',
+          title: (focused && focused.title) || '',
+        },
+      };
+    }
+    async unbindCdpSession(request) {
+      const sid = request && request.sessionId ? String(request.sessionId) : '';
+      writer.clearSession(sid);
+      const removed = geminiBindingStore.delete(sid);
+      return {
+        ...(await buildUiStateAsync({ forceProbe: false })),
+        cdpAction: {
+          kind: 'unbind',
+          removed: Boolean(removed),
+        },
+      };
+    }
+    async setAuxRouting(request) {
+      const saved = setAuxRoutingConfig(request || {});
+      return {
+        ...(await buildUiStateAsync({ forceProbe: false })),
+        cdpAction: {
+          kind: 'auxRouting',
+          auxRouting: saved,
+        },
+      };
+    }
+    async syncCdpSession(request) {
+      const sid = request && request.sessionId ? String(request.sessionId) : '';
+      const mode = (request && typeof request.mode === 'string') ? request.mode : 'pull';
+      const syncRes = await geminiAdapter.syncSessionFromWeb(sid, { mode });
+      if (syncRes.status === 'rebound_fresh') writer.clearSession(sid);
+      return {
+        ...(await buildUiStateAsync({ forceProbe: true })),
+        cdpAction: {
+          kind: 'sync',
+          ...syncRes,
+        },
+      };
+    }
   }
   const remoteService = new LocalMcpBridgeRemoteService();
   remoteService.typertRemote = Object.freeze({
