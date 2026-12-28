@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added English `dsh-plugin/docs/DETAIL.md` and Chinese `dsh-plugin/docs/DETAIL.zh.md` with matching `locale/en.json` and `locale/zh.json` pointers, and added `./package.json` export plus `@deepseek-ai/dsh-client-locale` inject entry in `dsh-plugin/package.json`.
 - Fixed a race between web chat write-back and an active DSH turn, sibling session state desync on alias rename, and clipboard copy error notice tones.
 - Reworked Session Tool Bridge exposure to follow the 1:1 Gemini Web chat binding automatically: no manual attach/remove/default/rename switches; active bound sessions (within 24h, max 5 LRU) appear in the read-only list; dormant sessions stay callable by historical `dsh_session` alias/ID and wake on use; bindings with no activity for 30 days or on new web chat/unbind/session deletion are removed automatically; omitted `dsh_session` is rejected when multiple sessions are active; switching to a native model keeps the web chat and tools linked with an in-conversation status hint.
+- Fixed `@LocalMCP` disappearing when `mcpMentionName` was left at its default empty setting (now falls back to `LocalMCP`), and made DSH-originated messages re-attach the `@LocalMCP` mention plus `<dsh-session-binding>` routing block on every turn so Gemini Web connector drops self-heal automatically.
 
 ## [0.4.0] - 2026-12-25
 

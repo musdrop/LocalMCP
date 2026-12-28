@@ -428,7 +428,10 @@ export function buildGeminiOutboundPrompt({
 
   let mentionName = '';
   let bindingSection = '';
-  if (isFirstBoundMessage && (sessionAlias || sessionId)) {
+  // Re-attach the connector mention and binding/alias rules on every DSH-originated message:
+  // Gemini Web can silently drop a connector between turns (or after a long idle period), so
+  // relying on the first bound message alone makes tools disappear until the user re-@s.
+  if (sessionAlias || sessionId) {
     const targetSession = sessionAlias || sessionId;
     const attrs = [`session="${escapeAttr(targetSession)}"`];
     if (sessionId && sessionId !== targetSession) attrs.push(`session_id="${escapeAttr(sessionId)}"`);

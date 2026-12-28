@@ -1494,7 +1494,8 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   });
   assert.equal(firstPromptEmptyMention.mentionName, 'LocalMCP');
 
-  // Subsequent turn with synced history does NOT repeat @LocalMCP or already-synced turns
+  // Subsequent turns keep the connector mention + binding rules (so a dropped Gemini connector self-heals)
+  // while NOT repeating already-synced history or system context.
   const secondPrompt = buildGeminiOutboundPrompt({
     messages: [
       { role: 'user', content: [{ type: 'text', text: '之前在 DeepSeek 聊过的需求' }] },
@@ -1506,7 +1507,9 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
     binding: { chatUrl: 'https://gemini.google.com/app/chat999', lastSyncedCount: 4 },
     sessionAlias: 'myrepo',
   });
-  assert.equal(secondPrompt.promptText, '继续第二步');
+  assert.equal(secondPrompt.mentionName, 'LocalMCP');
+  assert.match(secondPrompt.promptText, /<dsh-session-binding session="myrepo">/);
+  assert.match(secondPrompt.promptText, /继续第二步$/);
 
   // 3. End-to-end stream(): auto-open tab, auto-expose session, stream text deltas, persist chatUrl, reuse tab on turn 2
   const bindingsFile = path.join(dir, 'bindings.json');
@@ -1662,7 +1665,10 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
     chunks2.push(ch);
   }
   assert.equal(newTabCalls, 1);
-  assert.equal(insertedTexts.slice(beforeTurn2Count).join(''), '下一步做什么？');
+  const turn2Combined = insertedTexts.slice(beforeTurn2Count).join('');
+  assert.match(turn2Combined, /^@LocalMCP/);
+  assert.match(turn2Combined, /<dsh-session-binding session="geminilocalmcp"/);
+  assert.match(turn2Combined, /下一步做什么？$/);
   assert.equal(chunks2[chunks2.length - 1].reason.kind, 'stop');
 
   // Turn 3: AbortSignal clicks Stop and returns aborted finish chunk
@@ -1749,7 +1755,8 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
     binding: { chatUrl: 'https://gemini.google.com/app/chat-ctx-1', lastSyncedCount: 3, lastSystemHash: p1.systemHash },
     sessionAlias: 'demo',
   });
-  assert.equal(p2.promptText, '下一步是什么');
+  assert.match(p2.promptText, /<dsh-session-binding session="demo">/);
+  assert.match(p2.promptText, /下一步是什么$/);
 
   // Changed system prompt on turn 3 sends incremental update
   const p3 = buildGeminiOutboundPrompt({
@@ -2277,8 +2284,10 @@ test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome D
   }
   assert.equal(s1[s1.length - 1].reason.kind, 'tool-calls');
   // Long prompt (<=32000 chars) is inserted atomically in a single Input.insertText call to avoid Quill cursor drift
-  assert.equal(insertedChunks.length, 1);
-  assert.equal(insertedChunks.join(''), longUserMsg);
+  const promptChunks = insertedChunks.filter((c) => c !== '\n' && c !== ' ');
+  assert.equal(promptChunks.length, 1);
+  assert.match(promptChunks[0], /^<dsh-session-binding session="dsh-hydrate-1">/);
+  assert.ok(promptChunks[0].endsWith(longUserMsg));
   // Reopened chat waited for history hydration (0 -> 3 -> 3) so baselineCount is 3, not 0!
   assert.ok(readyChecks >= 3);
 
