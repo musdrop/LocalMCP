@@ -16,9 +16,28 @@ export const CDP_HTTP_TIMEOUT_MS = 3000;
 export const CDP_WS_CONNECT_TIMEOUT_MS = 30000; // generous for Chrome 136+ "Allow remote debugging" prompt
 export const CDP_CMD_TIMEOUT_MS = 10000;
 
+const inFlightLaunches = new Map();
+
 export function isLoopbackHost(host) {
   const h = String(host || '').toLowerCase();
   return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+}
+
+export function assertLoopbackWsUrl(wsUrl) {
+  const raw = String(wsUrl || '').trim();
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch (_) {
+    throw new Error(`Invalid CDP WebSocket URL "${raw}".`);
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new Error(`Unsupported CDP WebSocket protocol "${parsed.protocol}". Expected ws: or wss:.`);
+  }
+  if (!isLoopbackHost(parsed.hostname)) {
+    throw new Error(`Refusing non-loopback CDP WebSocket host "${parsed.hostname}". Only localhost / 127.0.0.1 / ::1 is allowed.`);
+  }
+  return raw;
 }
 
 export function isLoopbackPortOpen(port, timeoutMs = 1200) {
@@ -161,79 +180,95 @@ export async function launchDedicatedChrome({
   signal,
 } = {}) {
   const normalized = normalizeCdpUrl(cdpUrl);
-  const parsed = new URL(normalized);
-  const port = Number(parsed.port) || DEFAULT_DEDICATED_CDP_PORT;
-  const resolvedProfileDir = resolveDedicatedChromeProfileDir(profileDir);
-
-  try {
-    const res = await fetchWithTimeout(fetchImpl, `${normalized}/json/list`, { method: 'GET' }, signal);
-    if (res.ok) {
-      const rawTabs = await res.json();
-      return {
-        launched: false,
-        alreadyRunning: true,
-        cdpUrl: normalized,
-        port,
-        profileDir: resolvedProfileDir,
-        rawTabs,
-      };
-    }
-  } catch (_) { /* not running yet */ }
-
-  const exe = findChromeExecutable(chromeBin);
-  if (!exe) {
-    throw new Error(
-      '未找到本机 Chrome / Edge 可执行文件，无法自动启动独立 CDP 调试浏览器。\n' +
-      '请设置环境变量 LOCALMCP_CHROME_BIN 指向 chrome.exe，或手动启动 Chrome 并开启 --remote-debugging-port=9333。',
-    );
+  const existingLock = inFlightLaunches.get(normalized);
+  if (existingLock) {
+    return existingLock;
   }
 
-  fs.mkdirSync(resolvedProfileDir, { recursive: true });
-  const args = [
-    `--remote-debugging-port=${port}`,
-    '--remote-debugging-address=127.0.0.1',
-    `--user-data-dir=${resolvedProfileDir}`,
-    '--no-first-run',
-    '--no-default-browser-check',
-    startUrl,
-  ];
-  const child = spawnImpl(exe, args, {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: false,
-  });
-  if (child && typeof child.unref === 'function') child.unref();
+  const launchPromise = (async () => {
+    const parsed = new URL(normalized);
+    const port = Number(parsed.port) || DEFAULT_DEDICATED_CDP_PORT;
+    const resolvedProfileDir = resolveDedicatedChromeProfileDir(profileDir);
 
-  const deadline = Date.now() + readyTimeoutMs;
-  let lastErr = null;
-  while (Date.now() < deadline) {
-    if (signal && signal.aborted) break;
-    await sleep(250, signal);
     try {
       const res = await fetchWithTimeout(fetchImpl, `${normalized}/json/list`, { method: 'GET' }, signal);
       if (res.ok) {
         const rawTabs = await res.json();
         return {
-          launched: true,
-          alreadyRunning: false,
-          pid: child && child.pid,
+          launched: false,
+          alreadyRunning: true,
           cdpUrl: normalized,
           port,
           profileDir: resolvedProfileDir,
-          chromeBin: exe,
           rawTabs,
         };
       }
-      lastErr = new Error(`HTTP ${res.status}`);
-    } catch (err) {
-      lastErr = err;
+    } catch (_) { /* not running yet */ }
+
+    const exe = findChromeExecutable(chromeBin);
+    if (!exe) {
+      throw new Error(
+        '未找到本机 Chrome / Edge 可执行文件，无法自动启动独立 CDP 调试浏览器。\n' +
+        '请设置环境变量 LOCALMCP_CHROME_BIN 指向 chrome.exe，或手动启动 Chrome 并开启 --remote-debugging-port=9333。',
+      );
+    }
+
+    fs.mkdirSync(resolvedProfileDir, { recursive: true });
+    const args = [
+      `--remote-debugging-port=${port}`,
+      '--remote-debugging-address=127.0.0.1',
+      `--user-data-dir=${resolvedProfileDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      startUrl,
+    ];
+    const child = spawnImpl(exe, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+    if (child && typeof child.unref === 'function') child.unref();
+
+    const deadline = Date.now() + readyTimeoutMs;
+    let lastErr = null;
+    while (Date.now() < deadline) {
+      if (signal && signal.aborted) break;
+      await sleep(250, signal);
+      try {
+        const res = await fetchWithTimeout(fetchImpl, `${normalized}/json/list`, { method: 'GET' }, signal);
+        if (res.ok) {
+          const rawTabs = await res.json();
+          return {
+            launched: true,
+            alreadyRunning: false,
+            pid: child && child.pid,
+            cdpUrl: normalized,
+            port,
+            profileDir: resolvedProfileDir,
+            chromeBin: exe,
+            rawTabs,
+          };
+        }
+        lastErr = new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    throw new Error(
+      `已启动独立 CDP 浏览器（${exe}，配置目录：${resolvedProfileDir}），但等待 ${normalized}/json/list 就绪超时。` +
+      (lastErr ? `（${lastErr.message || String(lastErr)}）` : ''),
+    );
+  })();
+
+  inFlightLaunches.set(normalized, launchPromise);
+  try {
+    return await launchPromise;
+  } finally {
+    if (inFlightLaunches.get(normalized) === launchPromise) {
+      inFlightLaunches.delete(normalized);
     }
   }
-
-  throw new Error(
-    `已启动独立 CDP 浏览器（${exe}，配置目录：${resolvedProfileDir}），但等待 ${normalized}/json/list 就绪超时。` +
-    (lastErr ? `（${lastErr.message || String(lastErr)}）` : ''),
-  );
 }
 
 function getDefaultDevToolsActivePortCandidates() {
@@ -291,6 +326,17 @@ export function isGeminiUrl(urlStr) {
   }
 }
 
+export function extractGeminiAccountIndex(urlStr) {
+  if (!isGeminiUrl(urlStr)) return '';
+  try {
+    const u = new URL(urlStr);
+    const m = u.pathname.match(/^\/u\/(\d+)(?:\/|$)/);
+    return m ? m[1] : '';
+  } catch (_) {
+    return '';
+  }
+}
+
 export function extractGeminiChatId(urlStr) {
   if (!isGeminiUrl(urlStr)) return null;
   try {
@@ -323,7 +369,14 @@ export function selectMatchingGeminiTab(tabs, binding) {
   if (!binding || !Array.isArray(tabs) || tabs.length === 0) return null;
   const boundChatId = binding.chatUrl ? extractGeminiChatId(binding.chatUrl) : null;
   if (boundChatId) {
-    return tabs.find((t) => t && extractGeminiChatId(t.url) === boundChatId) || null;
+    const matches = tabs.filter((t) => t && extractGeminiChatId(t.url) === boundChatId);
+    if (matches.length === 0) return null;
+    const boundAccountIdx = extractGeminiAccountIndex(binding.chatUrl);
+    if (boundAccountIdx) {
+      const exactAccount = matches.find((t) => extractGeminiAccountIndex(t.url) === boundAccountIdx);
+      if (exactAccount) return exactAccount;
+    }
+    return matches[0];
   }
   if (binding.tabId) {
     const byId = tabs.find((t) => t && (t.id === binding.tabId || t.targetId === binding.tabId));
@@ -365,14 +418,17 @@ export function createCdpClient(wsUrl, {
       if (!settled) {
         settled = true;
         closed = true;
+        if (signal) signal.removeEventListener('abort', onAbort);
         try { ws.close(); } catch (_) { /* ignore */ }
         reject(new Error(`CDP WebSocket connect timed out (${wsUrl}). If Chrome showed a remote-debugging consent dialog, click Allow and retry.`));
       }
     }, connectTimeoutMs);
+    if (typeof openTimer.unref === 'function') openTimer.unref();
 
     function failAll(err) {
       for (const entry of pending.values()) {
         clearTimeout(entry.timer);
+        if (typeof entry.cleanup === 'function') entry.cleanup();
         entry.reject(err);
       }
       pending.clear();
@@ -380,9 +436,14 @@ export function createCdpClient(wsUrl, {
 
     const onAbort = () => {
       const err = (signal && signal.reason) || new Error('Aborted');
+      clearTimeout(openTimer);
       closed = true;
       try { ws.close(); } catch (_) { /* ignore */ }
       failAll(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
     };
     if (signal) {
       if (signal.aborted) {
@@ -405,17 +466,36 @@ export function createCdpClient(wsUrl, {
         isOpen() {
           return !closed;
         },
-        send(method, params = {}, sessionId = undefined) {
+        send(method, params = {}, sessionId = undefined, { signal: cmdSignal } = {}) {
           if (closed) {
             return Promise.reject(new Error('CDP connection is closed'));
           }
+          if (cmdSignal && cmdSignal.aborted) {
+            return Promise.reject(cmdSignal.reason || new Error(`CDP command "${method}" aborted`));
+          }
           return new Promise((resCmd, rejCmd) => {
             const id = nextId++;
+            const onCmdAbort = () => {
+              const entry = pending.get(id);
+              if (!entry) return;
+              pending.delete(id);
+              clearTimeout(entry.timer);
+              if (typeof entry.cleanup === 'function') entry.cleanup();
+              rejCmd((cmdSignal && cmdSignal.reason) || new Error(`CDP command "${method}" aborted`));
+            };
+            const cleanup = () => {
+              if (cmdSignal) cmdSignal.removeEventListener('abort', onCmdAbort);
+            };
             const timer = setTimeout(() => {
               pending.delete(id);
+              cleanup();
               rejCmd(new Error(`CDP command "${method}" timed out`));
             }, CDP_CMD_TIMEOUT_MS);
-            pending.set(id, { resolve: resCmd, reject: rejCmd, timer });
+            if (typeof timer.unref === 'function') timer.unref();
+            if (cmdSignal) {
+              cmdSignal.addEventListener('abort', onCmdAbort, { once: true });
+            }
+            pending.set(id, { resolve: resCmd, reject: rejCmd, timer, cleanup });
             try {
               const payload = sessionId
                 ? { id, method, params, sessionId }
@@ -423,6 +503,7 @@ export function createCdpClient(wsUrl, {
               ws.send(JSON.stringify(payload));
             } catch (err) {
               clearTimeout(timer);
+              cleanup();
               pending.delete(id);
               rejCmd(err);
             }
@@ -430,6 +511,7 @@ export function createCdpClient(wsUrl, {
         },
         close() {
           closed = true;
+          clearTimeout(openTimer);
           if (signal) signal.removeEventListener('abort', onAbort);
           failAll(new Error('CDP connection closed'));
           try { ws.close(); } catch (_) { /* ignore */ }
@@ -449,6 +531,7 @@ export function createCdpClient(wsUrl, {
       if (!entry) return;
       pending.delete(msg.id);
       clearTimeout(entry.timer);
+      if (typeof entry.cleanup === 'function') entry.cleanup();
       if (msg.error) {
         entry.reject(new Error(`CDP error (${msg.error.code ?? 'unknown'}): ${msg.error.message || 'failed'}`));
       } else {
@@ -460,6 +543,7 @@ export function createCdpClient(wsUrl, {
       const err = new Error((ev && ev.message) || `CDP WebSocket error (${wsUrl})`);
       clearTimeout(openTimer);
       closed = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       if (!settled) {
         settled = true;
         reject(err);
@@ -483,12 +567,12 @@ export function createCdpClient(wsUrl, {
   });
 }
 
-export async function evalJson(client, expression, sessionId = undefined) {
+export async function evalJson(client, expression, sessionId = undefined, options = undefined) {
   const res = await client.send('Runtime.evaluate', {
     expression,
     returnByValue: true,
     awaitPromise: true,
-  }, sessionId);
+  }, sessionId, options);
   if (res && res.exceptionDetails) {
     const msg = (res.exceptionDetails.exception && res.exceptionDetails.exception.description)
       || res.exceptionDetails.text
@@ -500,6 +584,8 @@ export async function evalJson(client, expression, sessionId = undefined) {
 
 export async function resolveCdpTransport({
   cdpUrl,
+  chromeBin,
+  profileDir,
   fetchImpl = globalThis.fetch,
   WebSocketImpl = globalThis.WebSocket,
   devToolsActivePortCandidates,
@@ -544,9 +630,15 @@ export async function resolveCdpTransport({
     !devToolsActivePortCandidates &&
     process.env.LOCALMCP_CDP_USE_DEFAULT_CHROME !== '1',
   );
-  if (allowDedicatedAuto && findChromeExecutable()) {
+  if (allowDedicatedAuto && findChromeExecutable(chromeBin)) {
     const dedicatedUrl = hasExplicitUrl ? normalized : DEFAULT_DEDICATED_CDP_URL;
-    const launched = await launchDedicatedChrome({ cdpUrl: dedicatedUrl, fetchImpl, signal });
+    const launched = await launchDedicatedChrome({
+      cdpUrl: dedicatedUrl,
+      chromeBin,
+      profileDir,
+      fetchImpl,
+      signal,
+    });
     return { mode: 'http', baseUrl: launched.cdpUrl, displayUrl: launched.cdpUrl, rawTabs: launched.rawTabs || [] };
   }
 
@@ -574,20 +666,29 @@ export async function listGeminiTabs({
   WebSocketImpl = globalThis.WebSocket,
   devToolsActivePortCandidates,
   sharedBrowserClient = null,
+  autoLaunchChrome = false,
   signal,
 } = {}) {
-  const transport = await resolveCdpTransport({ cdpUrl, fetchImpl, WebSocketImpl, devToolsActivePortCandidates, signal });
+  const transport = await resolveCdpTransport({
+    cdpUrl,
+    fetchImpl,
+    WebSocketImpl,
+    devToolsActivePortCandidates,
+    autoLaunchChrome,
+    signal,
+  });
 
   if (transport.mode === 'http') {
     const tabs = [];
     for (const t of Array.isArray(transport.rawTabs) ? transport.rawTabs : []) {
       if (!t || t.type !== 'page' || !t.webSocketDebuggerUrl) continue;
       if (!isGeminiUrl(t.url)) continue;
+      const wsUrl = assertLoopbackWsUrl(t.webSocketDebuggerUrl);
       tabs.push({
         id: String(t.id || ''),
         title: String(t.title || ''),
         url: String(t.url || ''),
-        wsUrl: String(t.webSocketDebuggerUrl),
+        wsUrl,
       });
     }
     return { ok: true, mode: 'http', cdpUrl: transport.displayUrl, count: tabs.length, tabs };
@@ -598,7 +699,7 @@ export async function listGeminiTabs({
     ? await createCdpClient(transport.wsUrl, { WebSocketImpl, signal })
     : sharedBrowserClient;
   try {
-    const res = await client.send('Target.getTargets', {});
+    const res = await client.send('Target.getTargets', {}, undefined, { signal });
     const infos = Array.isArray(res && res.targetInfos) ? res.targetInfos : [];
     const tabs = [];
     for (const t of infos) {
@@ -628,10 +729,11 @@ export async function openHttpTab(baseUrl, targetUrl, { fetchImpl, signal }) {
   if (!t || !t.webSocketDebuggerUrl) {
     throw new Error('CDP /json/new did not return webSocketDebuggerUrl');
   }
+  const wsUrl = assertLoopbackWsUrl(t.webSocketDebuggerUrl);
   return {
     id: String(t.id || ''),
     title: String(t.title || ''),
     url: String(t.url || targetUrl),
-    wsUrl: String(t.webSocketDebuggerUrl),
+    wsUrl,
   };
 }

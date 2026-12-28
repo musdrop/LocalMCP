@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -31,19 +32,26 @@ import {
   GEMINI_CDP_MODEL_ID,
   GEMINI_CDP_PROVIDER_ID,
   GEMINI_WEB_MODEL_PREFIX,
+  assertLoopbackWsUrl,
+  buildCheckLoginStateScript,
   buildClickMentionOptionScript,
   buildClickModelOptionScript,
   buildDetectModelSwitcherScript,
   buildFocusInputScript,
   buildGeminiOutboundPrompt,
   buildOpenModelMenuScript,
+  buildReadConversationTurnsScript,
   buildReadModelMenuOptionsScript,
   buildReadResponseScript,
   buildWebModelId,
   classifyLlmRequest,
+  commitCompletedDshTurn,
+  commitPulledWebTurns,
   computeStreamingTextDelta,
   createGeminiBindingStore,
   createGeminiCdpLlmAdapter,
+  escapeXmlTagContent,
+  extractGeminiAccountIndex,
   extractGeminiChatId,
   extractMidTurnInjections,
   formatImageDeliveryManifest,
@@ -57,11 +65,15 @@ import {
   launchDedicatedChrome,
   normalizeCdpUrl,
   parseWebModelLabel,
+  prepareUploadFiles,
   reconcileSyncLedger,
   resolveDedicatedChromeProfileDir,
   selectMatchingGeminiTab,
   stripDshPromptWrappers,
+  uploadImagesToComposer,
 } from '../dsh-plugin/gemini-cdp-llm.js';
+import { createAuxiliaryModelRouter } from '../dsh-plugin/llm/router.js';
+import { hashText, normalizeForHash } from '../dsh-plugin/sync/envelope.js';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -833,7 +845,22 @@ test('DSH Plugin Plan B: pure session tool bridge MCP, multi-session pool, real 
 
   // 1a. Verify direct DSH session tool bridge /health and initialize contract (serverInfo=LocalMCP, v0.3.0, omitted instructions)
   const directBaseUrl = bridgeInfo.url.replace(/\/mcp$/, '');
-  const healthRes = await fetch(`${directBaseUrl}/health`);
+  const unauthHealthRes = await fetch(`${directBaseUrl}/health`);
+  assert.equal(unauthHealthRes.status, 200);
+  assert.match(String(unauthHealthRes.headers.get('vary') || ''), /Authorization/i);
+  const unauthHealthJson = await unauthHealthRes.json();
+  assert.equal(unauthHealthJson.ok, true);
+  assert.equal(unauthHealthJson.name, 'LocalMCP');
+  assert.equal(unauthHealthJson.version, BRIDGE_VERSION);
+  assert.equal(unauthHealthJson.mode, 'multi-session-pool');
+  assert.equal(unauthHealthJson.exposedCount, 2);
+  assert.equal(Object.prototype.hasOwnProperty.call(unauthHealthJson, 'defaultAlias'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(unauthHealthJson, 'defaultSessionId'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(unauthHealthJson, 'exposedSessions'), false);
+
+  const healthRes = await fetch(`${directBaseUrl}/health`, {
+    headers: { Authorization: `Bearer ${bridge.token}` },
+  });
   assert.equal(healthRes.status, 200);
   const healthJson = await healthRes.json();
   assert.equal(healthJson.ok, true);
@@ -3563,36 +3590,81 @@ test('Gemini Web Native For DSH: unified model selector badges (Auto / Current /
   assert.equal(Object.prototype.hasOwnProperty.call(resolvedOther, 'badge'), false);
 });
 
-test('DSH Plugin Host/Client RPC contract parity (17 methods) & /gemini + /localmcp slash commands', async (t) => {
+test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance & /gemini + /localmcp slash commands', async (t) => {
   const dir = makeTempDir('localmcp-contract-parity-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  // 1. Verify Host rpc-contract.js exports and 17-method descriptors
+  // 1. Verify Host rpc-contract.js exports and 18-method descriptors + codec field validation
   assert.equal(PACKAGE_NAME, 'localmcp-dsh-session-bridge');
   assert.equal(REMOTE_SERVICE_NAME, 'localmcpBridge');
-  assert.equal(BRIDGE_RPC_METHODS.length, 17);
-  assert.equal(BRIDGE_REMOTE_INVOCATIONS.length, 17);
+  assert.equal(BRIDGE_RPC_METHODS.length, 18);
+  assert.equal(BRIDGE_REMOTE_INVOCATIONS.length, 18);
   assert.deepEqual(
     BRIDGE_REMOTE_INVOCATIONS.map((d) => [d.method, d.parameters.length === 1]),
     BRIDGE_RPC_METHODS,
   );
-  assert.equal(buildBridgeRemoteInvocations(BRIDGE_RPC_METHODS).length, 17);
+  assert.equal(buildBridgeRemoteInvocations(BRIDGE_RPC_METHODS).length, 18);
+  const updateSettingsDesc = BRIDGE_REMOTE_INVOCATIONS.find((d) => d.method === 'updateSettings');
+  assert.ok(updateSettingsDesc && updateSettingsDesc.parameters.length === 1);
+  const updateCodec = updateSettingsDesc.parameters[0].codec.create();
+  assert.deepEqual(
+    updateCodec.parse({ cdpUrl: 'http://127.0.0.1:9333', port: 19876, unknownExtra: true }),
+    { cdpUrl: 'http://127.0.0.1:9333', port: 19876, unknownExtra: true },
+  );
+  assert.throws(() => updateCodec.parse({ port: 'not-a-number' }), /finite number/);
+  assert.throws(() => updateCodec.parse({ cdpUrl: 123 }), /string/);
 
-  // 2. Verify Client client.js declares the exact same 17 [method, hasRequest] tuples
+  // 2. Verify Client client.js declares the exact same 18 [method, hasRequest] tuples
   const clientSrc = fs.readFileSync(path.resolve('dsh-plugin/client.js'), 'utf8');
   const match = clientSrc.match(/const BRIDGE_RPC_METHODS = (\[[\s\S]*?\]);/);
   assert.ok(match, 'client.js must declare BRIDGE_RPC_METHODS');
   const clientMethods = JSON.parse(JSON.stringify(vm.runInNewContext(`(${match[1]})`, {})));
   assert.deepEqual(clientMethods, BRIDGE_RPC_METHODS);
 
-  // 2b. Verify Client UI registers native plugin/model settings slots, 1-click dock expand, and crisp header tooltip
+  // 2b. Verify Client UI DSH platform compliance, slots, canonical dark-mode tokens, singleton poller & bilingual locale parity
   assert.match(clientSrc, /ctx\.slots\.inject\('plugins\.bundle\.config'/);
   assert.match(clientSrc, /ctx\.slots\.inject\('settings\.models\.footer'/);
   assert.match(clientSrc, /ctx\.slots\.inject\('conversation\.input\.dock'/);
   assert.match(clientSrc, /ctx\.slots\.inject\('conversation\.session\.header\.utilities'/);
-  assert.match(clientSrc, /「DSH 原生 Gemini Web 会话」面板/);
-  assert.doesNotMatch(clientSrc, /选模型发消息即自动接入/);
+  assert.match(clientSrc, /ctx\.slots\.inject\('plugins\.detail\.badge'/);
+  assert.match(clientSrc, /ctx\.slots\.inject\('plugins\.bundle\.activation'/);
   assert.match(clientSrc, /setOpen\(true,\s*\{\s*expand:\s*true\s*\}\)/);
+  assert.doesNotMatch(clientSrc, /dsh-client-ui-primitives/);
+  assert.doesNotMatch(clientSrc, /\bsetInterval\s*\(/);
+  assert.doesNotMatch(clientSrc, /autoExposeTools|excludedTools|lmcp-quick-add|lmcp-add-chip|--dsh-composer-/);
+  assert.doesNotMatch(clientSrc, /选模型发消息即自动接入/);
+
+  const cssMatch = clientSrc.match(/const WIDGET_CSS = `([\s\S]*?)`;/);
+  assert.ok(cssMatch, 'client.js must define WIDGET_CSS');
+  const cssBody = cssMatch[1];
+  const canonicalTokens = new Set([
+    '--dsw-alias-bg-base',
+    '--dsw-alias-bg-layer-1',
+    '--dsw-alias-bg-layer-2',
+    '--dsw-alias-bg-overlay',
+    '--dsw-alias-border-l1',
+    '--dsw-alias-border-l2',
+    '--dsw-alias-brand-primary',
+    '--dsw-alias-label-primary',
+    '--dsw-alias-label-secondary',
+    '--dsw-alias-state-error-primary',
+    '--dsw-alias-state-idle-primary',
+    '--dsw-alias-state-success-primary',
+    '--dsw-alias-state-warn-primary',
+    '--dsw-specific-sidebar-fill',
+  ]);
+  const usedTokens = Array.from(new Set(cssBody.match(/--[a-z0-9-]+/gi) || []));
+  const nonCanonical = usedTokens.filter((tok) => !canonicalTokens.has(tok));
+  assert.deepEqual(nonCanonical, [], `Unexpected non-canonical CSS tokens: ${nonCanonical.join(', ')}`);
+  assert.deepEqual(cssBody.match(/#[0-9a-f]{3,8}\b/gi) || [], [], 'WIDGET_CSS must not hardcode hex colors');
+
+  const dictMatch = clientSrc.match(/const LOCALE_DICTS = (\{[\s\S]*?\n    \});/);
+  assert.ok(dictMatch, 'client.js must declare LOCALE_DICTS');
+  const dicts = vm.runInNewContext(`(${dictMatch[1]})`, {});
+  const zhKeys = Object.keys(dicts.zh || {}).sort();
+  const enKeys = Object.keys(dicts.en || {}).sort();
+  assert.ok(zhKeys.length > 100);
+  assert.deepEqual(zhKeys, enKeys, 'zh and en locale dictionaries must have identical keys');
 
   // 3. Apply Host plugin with mock ctx and verify remote service methods + /gemini & /localmcp command parity
   const disposers = [];
@@ -3672,7 +3744,7 @@ test('DSH Plugin Host/Client RPC contract parity (17 methods) & /gemini + /local
     assert.equal(typeof remoteService[method], 'function', `Missing remote service method: ${method}`);
   }
   assert.ok(typertSpec && typertSpec.package === PACKAGE_NAME);
-  assert.equal(typertSpec.invocations.length, 17);
+  assert.equal(typertSpec.invocations.length, 18);
 
   // Native LLM adapter uses unified Gemini Web branding
   assert.ok(registeredLlm && registeredLlm.providers.includes(GEMINI_CDP_PROVIDER_ID));
@@ -3692,4 +3764,668 @@ test('DSH Plugin Host/Client RPC contract parity (17 methods) & /gemini + /local
   assert.match(statusA.text, /会话工具桥接 MCP/);
   assert.match(statusA.text, /DSH 原生 Gemini Web 会话/);
   assert.equal(statusB.text, statusA.text);
+});
+
+test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML escaping & host lifecycle contracts', async (t) => {
+  const dir = makeTempDir('localmcp-sec-host-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  function rawHttpRequest(port, { method = 'GET', reqPath = '/health', headers = {}, body = '' } = {}) {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = text ? JSON.parse(text) : null; } catch (_) { /* ignore */ }
+          resolve({ status: res.statusCode, headers: res.headers, text, json });
+        });
+      });
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+
+  // 1. Standalone MCP HTTP server: Host, Origin, Content-Type, protocol version negotiation & session TTL/cap
+  const srv = createSessionMcpHttpServer({
+    port: 0,
+    token: 'sec-tok-123',
+    requireAuth: true,
+    getHealthMeta: ({ authenticated }) => ({
+      mode: 'multi-session-pool',
+      exposedCount: 1,
+      toolCount: 1,
+      ...(authenticated ? { defaultAlias: 'secret-alias' } : {}),
+    }),
+    listTools: () => [{ name: 'echo', description: 'Echo', inputSchema: { type: 'object', properties: {} } }],
+    executeTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+  });
+  const { port } = await srv.start();
+  t.after(() => srv.close());
+
+  const badHost = await rawHttpRequest(port, { headers: { Host: 'evil.example.com' } });
+  assert.equal(badHost.status, 403);
+  assert.equal(badHost.json.error.code, -32003);
+
+  const badOrigin = await rawHttpRequest(port, { headers: { Host: `127.0.0.1:${port}`, Origin: 'https://evil.example.com' } });
+  assert.equal(badOrigin.status, 403);
+
+  const nullOrigin = await rawHttpRequest(port, { headers: { Host: `127.0.0.1:${port}`, Origin: 'null' } });
+  assert.equal(nullOrigin.status, 403);
+
+  const okLoopbackOrigin = await rawHttpRequest(port, { headers: { Host: `127.0.0.1:${port}`, Origin: 'http://127.0.0.1:58830' } });
+  assert.equal(okLoopbackOrigin.status, 200);
+  assert.equal(Object.prototype.hasOwnProperty.call(okLoopbackOrigin.json, 'defaultAlias'), false);
+
+  const badContentType = await rawHttpRequest(port, {
+    method: 'POST',
+    reqPath: '/mcp',
+    headers: {
+      Host: `127.0.0.1:${port}`,
+      Authorization: 'Bearer sec-tok-123',
+      'Content-Type': 'text/plain',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+  });
+  assert.equal(badContentType.status, 415);
+
+  const initOld = await rpcPost(`http://127.0.0.1:${port}/mcp`, 'sec-tok-123', {
+    jsonrpc: '2.0', id: 11, method: 'initialize', params: { protocolVersion: '2024-11-05' },
+  });
+  assert.equal(initOld.status, 200);
+  assert.equal(initOld.json.result.protocolVersion, '2024-11-05');
+
+  const initUnknown = await rpcPost(`http://127.0.0.1:${port}/mcp`, 'sec-tok-123', {
+    jsonrpc: '2.0', id: 12, method: 'initialize', params: { protocolVersion: '2099-01-01' },
+  });
+  assert.equal(initUnknown.status, 200);
+  assert.equal(initUnknown.json.result.protocolVersion, '2025-06-18');
+
+  // 2. session-pool: fail-closed targetHasTool, withInitiator attribution, XML attribute escaping
+  let throwGetAll = false;
+  const initiatorSeen = [];
+  let executeCount = 0;
+  const agent1 = { id: 'session-sec-1111', session: { id: 'session-sec-1111', header: { cwd: dir }, deriveMessages: () => [] } };
+  const agent2 = { id: 'session-sec-2222', session: { id: 'session-sec-2222', header: { cwd: dir }, deriveMessages: () => [] } };
+  const poolCtx = {
+    agents: {
+      list: () => [agent1, agent2],
+      get: (id) => (id === agent1.id ? agent1 : (id === agent2.id ? agent2 : undefined)),
+      withInitiator: (agent, fn) => {
+        initiatorSeen.push(agent && agent.id);
+        return fn();
+      },
+    },
+    tools: {
+      getAll: () => {
+        if (throwGetAll) throw new Error('catalog read boom');
+        return [
+          { name: 'read_image', description: 'Read image', parameters: { type: 'object', properties: { file_path: { type: 'string' } } } },
+        ];
+      },
+      execute: async () => {
+        executeCount += 1;
+        return { results: [{ result: { isError: false, content: [{ type: 'text', text: 'img-ok' }] } }] };
+      },
+    },
+    get: () => undefined,
+  };
+  const pool = createBridgeRuntime(poolCtx, { port: 0, ephemeralToken: true });
+  const poolInfo = await pool.mcpServer.start();
+  t.after(() => pool.mcpServer.close());
+  pool.exposeSession(agent1.id, { alias: 'bad"alias<1>', makeDefault: true });
+  pool.exposeSession(agent2.id, { alias: 'other' });
+  pool.setImageReadListener(() => ({ queued: true, position: 1 }));
+
+  // Normal call runs under withInitiator and escapes XML attributes in both notice & routing warning
+  const imgCall = await rpcPost(poolInfo.url, pool.token, {
+    jsonrpc: '2.0',
+    id: 21,
+    method: 'tools/call',
+    params: { name: 'read_image', arguments: { file_path: 'C:\\tmp\\a"b<c>.png' } },
+  });
+  assert.equal(imgCall.status, 200);
+  assert.ok(!imgCall.json.result.isError);
+  assert.deepEqual(initiatorSeen, [agent1.id]);
+  const imgText = imgCall.json.result.content.map((c) => c.text).join('\n');
+  assert.match(imgText, /default_session="bad-alias-1"/);
+  assert.match(imgText, /path="C:\\tmp\\a&quot;b&lt;c&gt;\.png"/);
+
+  // Fail-closed: if ctx.tools.getAll throws, tool must NOT execute
+  throwGetAll = true;
+  const prevCount = executeCount;
+  const deniedCall = await rpcPost(poolInfo.url, pool.token, {
+    jsonrpc: '2.0',
+    id: 22,
+    method: 'tools/call',
+    params: { name: 'read_image', arguments: { file_path: 'x.png', dsh_session: agent1.id } },
+  });
+  assert.equal(deniedCall.json.result.isError, true);
+  assert.equal(executeCount, prevCount);
+  throwGetAll = false;
+
+  // 3. Host plugin lifecycle: workspace/session-deleted cleanup, updateSettings validation & configEditor, llm/models-updated, /gemini cdp sync
+  const listeners = new Map();
+  const emitted = [];
+  const editedConfigs = [];
+  const registeredCommands = new Map();
+  const providedServices = new Map();
+  const disposers = [];
+  const bindingsPath = path.join(dir, 'host-bindings.json');
+  const hostAgent = {
+    id: 'session-host-life-1',
+    status: 'idle',
+    session: { id: 'session-host-life-1', header: { cwd: dir }, deriveMessages: () => [] },
+  };
+  const hostCtx = {
+    agents: {
+      list: () => [hostAgent],
+      get: (id) => (id === hostAgent.id ? hostAgent : undefined),
+      turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0, lastStepBoundary: null }),
+    },
+    tools: {
+      getAll: () => [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: {} } }],
+      execute: async () => ({ results: [{ result: { isError: false, content: [{ type: 'text', text: 'ok' }] } }] }),
+    },
+    commands: {
+      register(def) {
+        registeredCommands.set(def.name, def);
+        return () => registeredCommands.delete(def.name);
+      },
+    },
+    llm: {
+      registerAdapter() { return () => {}; },
+    },
+    typert: {
+      register() { return () => {}; },
+    },
+    fiber: { entry: { id: 'localmcp-session-bridge' } },
+    configEditor: {
+      async edit(entry, updater) {
+        const next = updater({ port: 19876 });
+        editedConfigs.push({ entry, next });
+        return next;
+      },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+    get(key) { return this[key]; },
+    on(evt, fn) {
+      if (!listeners.has(evt)) listeners.set(evt, []);
+      listeners.get(evt).push(fn);
+      return () => {};
+    },
+    emit(evt, ...args) {
+      emitted.push({ evt, args });
+    },
+    effect(fn) {
+      const d = fn();
+      if (typeof d === 'function') disposers.push(d);
+      return () => {};
+    },
+    inject(_deps, cb) { cb(hostCtx); },
+    provide(key, val) { providedServices.set(key, val); return () => {}; },
+  };
+
+  applyBridgePlugin(hostCtx, { port: 0, ephemeralToken: true, geminiBindingsFile: bindingsPath });
+  t.after(() => { for (const d of disposers) { try { d(); } catch (_) {} } });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const svc = providedServices.get(REMOTE_SERVICE_NAME);
+  await assert.rejects(
+    () => svc.updateSettings({ cdpUrl: 'http://192.168.1.50:9222' }),
+    /仅允许本机回环地址/,
+  );
+  await assert.rejects(
+    () => svc.updateSettings({ port: 80 }),
+    /1024–65535/,
+  );
+  const saved = await svc.updateSettings({
+    cdpUrl: 'http://127.0.0.1:9444',
+    mcpMentionName: 'MyMCP',
+    chromeBin: 'C:\\Chrome\\chrome.exe',
+    chromeProfileDir: path.join(dir, 'custom-profile'),
+    port: 19999,
+  });
+  assert.equal(saved.cdpAction.kind, 'updateSettings');
+  assert.equal(saved.cdpAction.saved, true);
+  assert.equal(saved.cdpAction.restartPending, true);
+  assert.equal(saved.cdp.canEditPort, true);
+  assert.equal(saved.cdp.runtimeSettings.cdpUrl, 'http://127.0.0.1:9444');
+  assert.equal(saved.cdp.runtimeSettings.mcpMentionName, 'MyMCP');
+  assert.equal(editedConfigs.length, 1);
+  assert.equal(editedConfigs[0].next.port, 19999);
+
+  // refreshCdpModels emits llm/models-updated
+  await svc.refreshCdpModels();
+  assert.ok(emitted.some((e) => e.evt === 'llm/models-updated' && e.args[0] === GEMINI_CDP_PROVIDER_ID));
+
+  // /gemini cdp sync handles unbound session cleanly
+  const syncCmdRes = await registeredCommands.get('gemini').handler({ agent: hostAgent, rawInput: 'cdp sync' });
+  assert.equal(syncCmdRes.kind, 'error');
+  assert.match(syncCmdRes.text, /尚未绑定/);
+
+  // workspace/session-deleted cleans exposed session & binding
+  await svc.exposeSession({ sessionId: hostAgent.id, makeDefault: true });
+  assert.equal((await svc.getState()).exposedCount, 1);
+  for (const fn of listeners.get('workspace/session-deleted') || []) {
+    fn({ sessionIds: [hostAgent.id] });
+  }
+  assert.equal((await svc.getState()).exposedCount, 0);
+});
+
+test('DSH Plugin CDP transport security, multi-account tab match, DOM scripts (NodeList/multi-panel/login), composer & router fixes', async (t) => {
+  const dir = makeTempDir('localmcp-cdp-fixes-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. assertLoopbackWsUrl blocks remote WS URLs & non-WS schemes
+  assert.equal(assertLoopbackWsUrl('ws://127.0.0.1:9333/devtools/page/1'), 'ws://127.0.0.1:9333/devtools/page/1');
+  assert.equal(assertLoopbackWsUrl('ws://[::1]:9333/devtools/page/2'), 'ws://[::1]:9333/devtools/page/2');
+  assert.throws(() => assertLoopbackWsUrl('ws://192.168.1.5:9333/devtools/page/1'), /non-loopback/i);
+  assert.throws(() => assertLoopbackWsUrl('http://127.0.0.1:9333/json'), /Unsupported CDP WebSocket protocol/i);
+
+  // 2. Multi-account /u/N/ tab matching prefers matching account index
+  assert.equal(extractGeminiAccountIndex('https://gemini.google.com/u/2/app/abc123456'), '2');
+  assert.equal(extractGeminiAccountIndex('https://gemini.google.com/app/abc123456'), '');
+  const pickedTab = selectMatchingGeminiTab(
+    [
+      { id: 't0', url: 'https://gemini.google.com/u/0/app/chat99999' },
+      { id: 't1', url: 'https://gemini.google.com/u/1/app/chat99999' },
+    ],
+    { chatUrl: 'https://gemini.google.com/u/1/app/chat99999', tabId: '' },
+  );
+  assert.equal(pickedTab.id, 't1');
+
+  // 3. DOM scripts: real NodeList-like childNodes in <ol><li>, multi-panel response body, containerId in conversation turns, login detection
+  function makeEl(tag, { attrs = {}, children = [], text = '', className = '' } = {}) {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      id: attrs.id || '',
+      className,
+      textContent: text,
+      innerText: text,
+      parentElement: null,
+      getAttribute(k) {
+        if (k === 'class') return this.className || null;
+        return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+      },
+      getBoundingClientRect() { return { width: 100, height: 24 }; },
+      closest() { return null; },
+      contains(other) {
+        if (other === this) return true;
+        for (const c of children) {
+          if (c === other || (c && typeof c.contains === 'function' && c.contains(other))) return true;
+        }
+        return false;
+      },
+      querySelectorAll() { return []; },
+      querySelector() { return null; },
+    };
+    // Non-Array NodeList-like object (has numeric keys + length, Array.isArray === false)
+    const nodeList = { length: children.length, [Symbol.iterator]: function* () { for (const c of children) yield c; } };
+    children.forEach((c, idx) => {
+      nodeList[idx] = c;
+      if (c && typeof c === 'object') c.parentElement = el;
+    });
+    el.childNodes = nodeList;
+    return el;
+  }
+  const textNode = (v) => ({ nodeType: 3, nodeValue: v, parentElement: null });
+  const li1 = makeEl('li', { children: [textNode('First item')] });
+  const li2 = makeEl('li', { children: [textNode('Second item')] });
+  const ol = makeEl('ol', { children: [li1, li2] });
+  const panel1 = makeEl('div', { className: 'markdown', children: [ol], text: 'First item\nSecond item' });
+  const panel2 = makeEl('div', { className: 'markdown', children: [textNode('After tool call summary')], text: 'After tool call summary' });
+  const respRoot = makeEl('model-response', { attrs: { id: 'resp-multi-1' }, children: [panel1, panel2] });
+  respRoot.querySelectorAll = (sel) => {
+    if (sel.includes('.markdown')) return [panel1, panel2];
+    return [];
+  };
+  const userQuery = makeEl('user-query', { text: 'List two steps', children: [textNode('List two steps')] });
+  const turnContainer = makeEl('div', { className: 'conversation-container', attrs: { id: 'turn-c1' }, children: [userQuery, respRoot] });
+  respRoot.closest = (sel) => (sel.includes('.conversation-container') ? turnContainer : null);
+  turnContainer.querySelector = (sel) => (sel.includes('user-query') ? userQuery : (sel.includes('model-response') ? respRoot : null));
+  turnContainer.querySelectorAll = (sel) => (sel.includes('.markdown') ? [panel1, panel2] : []);
+
+  const respSnap = vm.runInNewContext(buildReadResponseScript(0, [], []), {
+    location: { href: 'https://gemini.google.com/app/test123' },
+    document: {
+      title: 'Gemini',
+      querySelectorAll: (sel) => (sel.includes('model-response') ? [respRoot] : []),
+      querySelector: () => null,
+    },
+    window: {
+      location: { href: 'https://gemini.google.com/app/test123' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    },
+  });
+  assert.equal(respSnap.containerId, 'turn-c1');
+  assert.match(respSnap.text, /1\. First item/);
+  assert.match(respSnap.text, /2\. Second item/);
+  assert.match(respSnap.text, /After tool call summary/);
+
+  const convSnap = vm.runInNewContext(buildReadConversationTurnsScript(), {
+    location: { href: 'https://gemini.google.com/app/test123' },
+    document: {
+      querySelectorAll: (sel) => {
+        if (sel.includes('.conversation-container')) return [turnContainer];
+        if (sel.includes('model-response')) return [respRoot];
+        if (sel.includes('user-query')) return [userQuery];
+        return [];
+      },
+      querySelector: () => null,
+    },
+    window: {
+      location: { href: 'https://gemini.google.com/app/test123' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    },
+  });
+  assert.equal(convSnap.turns.length, 1);
+  assert.equal(convSnap.turns[0].containerId, 'turn-c1');
+  assert.match(convSnap.turns[0].assistantText, /1\. First item/);
+  assert.match(convSnap.turns[0].assistantText, /After tool call summary/);
+
+  const signInBtn = makeEl('a', { attrs: { href: 'https://accounts.google.com/ServiceLogin' }, text: 'Sign in' });
+  const loginSnap = vm.runInNewContext(buildCheckLoginStateScript(), {
+    location: { href: 'https://gemini.google.com/app' },
+    document: {
+      querySelectorAll: (sel) => (sel.includes('a[href*="accounts.google.com"]') ? [signInBtn] : []),
+      querySelector: () => null,
+    },
+    window: {
+      location: { href: 'https://gemini.google.com/app' },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    },
+  });
+  assert.equal(loginSnap.needsLogin, true);
+
+  // 4. Composer uploadImagesToComposer reports upload-timeout & always releases objectId
+  const samplePng = path.join(dir, 'sample.png');
+  fs.writeFileSync(samplePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const staged = prepareUploadFiles([{ path: samplePng, mediaType: 'image/png', name: 'sample.png' }]);
+  t.after(() => staged.cleanup());
+  assert.equal(staged.uploadPaths.length, 1);
+  const releasedIds = [];
+  const fakeUploadClient = {
+    async send(method, params) {
+      if (method === 'Runtime.evaluate') {
+        if (params && params.returnByValue === false) {
+          return { result: { objectId: 'obj-file-input-1' } };
+        }
+        return { result: { value: { previewCount: 0, uploading: false, ready: true } } };
+      }
+      if (method === 'DOM.requestNode') return { nodeId: 42 };
+      if (method === 'DOM.setFileInputFiles') return {};
+      if (method === 'Runtime.releaseObject') {
+        releasedIds.push(params.objectId);
+        return {};
+      }
+      return {};
+    },
+  };
+  const upRes = await uploadImagesToComposer(
+    fakeUploadClient,
+    undefined,
+    [{ path: samplePng, mediaType: 'image/png', name: 'sample.png' }],
+    undefined,
+    { uploadTimeoutMs: 60, pollIntervalMs: 20 },
+  );
+  t.after(() => upRes.cleanup && upRes.cleanup());
+  assert.equal(upRes.uploaded, false);
+  assert.equal(upRes.uploadedCount, 0);
+  assert.equal(upRes.items[0].status, 'upload-timeout');
+  assert.deepEqual(releasedIds, ['obj-file-input-1']);
+
+  // 5. Router: parallel listAvailableModels, fallback when pinned model missing, no retryable:false on failure
+  const routerStore = createGeminiBindingStore({ stateFile: null });
+  const router = createAuxiliaryModelRouter({
+    ctx: { get: () => null },
+    bindingStore: routerStore,
+    providerId: GEMINI_CDP_PROVIDER_ID,
+  });
+  const fakeLlm = {
+    listProviders: () => [
+      { id: GEMINI_CDP_PROVIDER_ID, name: 'Gemini Web' },
+      { id: 'fast-api', name: 'Fast API' },
+      { id: 'broken-api', name: 'Broken API' },
+    ],
+    async listModels(provider) {
+      if (provider === 'fast-api') return [{ id: 'gpt-mini', name: 'GPT Mini' }];
+      throw new Error('provider down');
+    },
+    async *stream() {
+      throw new Error('api error');
+    },
+  };
+  const avail = await router.listAvailableModels(fakeLlm);
+  assert.equal(avail.length, 1);
+  assert.equal(avail[0].provider, 'fast-api');
+  const cands = await router.resolveCandidates(fakeLlm, { mode: 'model', provider: 'missing-prov', model: 'deleted-model' });
+  assert.equal(cands[0].provider, 'missing-prov');
+  assert.ok(cands.some((c) => c.provider === 'fast-api' && c.model === 'gpt-mini'));
+
+  const routerWithLlm = createAuxiliaryModelRouter({
+    ctx: { get: (k) => (k === 'llm' ? fakeLlm : null) },
+    bindingStore: routerStore,
+    providerId: GEMINI_CDP_PROVIDER_ID,
+  });
+  const auxChunks = [];
+  const auxStream = await routerWithLlm.routeAuxiliary({ messages: [{ role: 'user', content: 'hi' }] }, { kind: 'auxiliary' }, { mode: 'auto' });
+  assert.ok(auxStream, 'routeAuxiliary should return an async iterable');
+  for await (const ch of auxStream) {
+    auxChunks.push(ch);
+  }
+  const finishChunk = auxChunks.find((c) => c.type === 'finish');
+  assert.equal(finishChunk.reason.kind, 'error');
+  assert.equal(Object.prototype.hasOwnProperty.call(finishChunk.reason.failure, 'retryable'), false);
+});
+
+test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger commit, and XML envelope hardening', async (t) => {
+  const dir = makeTempDir('localmcp-ledger-env-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Virtual-scroll SyncLedger: tail-anchor alignment + logical monotonic webTurnIdx across pull & DSH turns
+  const store = createGeminiBindingStore({ stateFile: path.join(dir, 'bindings.json') });
+  const existingEntries = Array.from({ length: 10 }, (_, idx) => ({
+    origin: 'dsh',
+    userHash: hashText(normalizeForHash(`WU ${idx}`)),
+    assistantHash: hashText(normalizeForHash(`WA ${idx}`)),
+    webTurnIdx: idx,
+    containerId: `resp-${idx}`,
+    syncedAt: 1000 + idx,
+  }));
+  store.set('sess-vs', {
+    chatUrl: 'https://gemini.google.com/app/vs123',
+    lastSyncedCount: 20,
+    syncLedger: {
+      version: 1,
+      entries: existingEntries,
+      watermark: { webTurnCount: 10, dshTurnCount: 10 },
+      diverged: false,
+      divergence: null,
+      lastSyncedAt: new Date().toISOString(),
+    },
+  });
+
+  // Virtual scroll trims turns 0..7; DOM only holds turns 8, 9, and brand-new web turn 10
+  const dsh10 = Array.from({ length: 10 }, (_, i) => ({ userText: `DU ${i}`, assistantText: `DA ${i}` }));
+  const rec1 = reconcileSyncLedger({
+    ledger: store.get('sess-vs').syncLedger,
+    webTurns: [
+      { index: 0, containerId: 'resp-8', userText: 'WU 8', assistantText: 'WA 8' },
+      { index: 1, containerId: 'resp-9', userText: 'WU 9', assistantText: 'WA 9' },
+      { index: 2, containerId: 'resp-10', userText: 'WU 10', assistantText: 'WA 10' },
+    ],
+    dshTurns: dsh10,
+  });
+  assert.equal(rec1.status, 'web_ahead');
+  assert.equal(rec1.historyEdited, false);
+  assert.equal(rec1.newWebTurns.length, 1);
+  assert.equal(rec1.newWebTurns[0].userText, 'WU 10');
+  assert.equal(rec1.newWebTurns[0].webTurnIdx, 10);
+  assert.equal(rec1.webTurnCount, 11);
+
+  // Modifying an anchored containerId's user prompt triggers historyEdited: true
+  const recEdited = reconcileSyncLedger({
+    ledger: store.get('sess-vs').syncLedger,
+    webTurns: [
+      { index: 0, containerId: 'resp-8', userText: 'EDITED WU 8', assistantText: 'WA 8' },
+      { index: 1, containerId: 'resp-9', userText: 'WU 9', assistantText: 'WA 9' },
+    ],
+    dshTurns: dsh10,
+  });
+  assert.equal(recEdited.historyEdited, true);
+
+  commitPulledWebTurns(store, 'sess-vs', store.get('sess-vs'), rec1, {
+    mode: 'pull',
+    shouldPull: true,
+    pulledCount: 1,
+    nextDshTurnCount: 11,
+  });
+  const afterPull = store.get('sess-vs').syncLedger;
+  assert.equal(afterPull.watermark.webTurnCount, 11);
+  assert.equal(afterPull.entries[afterPull.entries.length - 1].webTurnIdx, 10);
+  assert.equal(afterPull.entries[afterPull.entries.length - 1].containerId, 'resp-10');
+
+  // Next DSH turn completes under virtual scroll (DOM baselineCount = 3 < prevWatermarkWeb 11)
+  commitCompletedDshTurn(store, 'sess-vs', {
+    binding: store.get('sess-vs'),
+    chatUrl: 'https://gemini.google.com/app/vs123',
+    tabId: 'tab-1',
+    title: 'VS Chat',
+    latestUserText: 'DU 11',
+    finalText: 'DA 11',
+    webTurnIdx: 3,
+    containerId: 'resp-11',
+    dshPairCount: 12,
+    syncedCount: 24,
+  });
+  const afterDsh = store.get('sess-vs').syncLedger;
+  assert.equal(afterDsh.watermark.webTurnCount, 12);
+  assert.equal(afterDsh.entries[afterDsh.entries.length - 1].webTurnIdx, 11);
+  assert.equal(afterDsh.entries[afterDsh.entries.length - 1].containerId, 'resp-11');
+
+  // 2. Deferred write defers ledger commit until flushDeferredWebTurns & skips synthetic <system-reminder> user turns
+  const committedEvents = [];
+  const liveMessages = [
+    { role: 'user', content: [{ type: 'text', text: '<system-reminder>internal context</system-reminder>' }] },
+    { role: 'user', content: [{ type: 'text', text: 'Real Q1' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Real A1' }] },
+  ];
+  let turnOpen = true;
+  const fakeSession = {
+    id: 'sess-defer-1',
+    deriveMessages: () => liveMessages,
+    append(evts) {
+      committedEvents.push(...evts);
+      for (const [kind, payload] of evts) {
+        if (kind === 'user/message') liveMessages.push(payload);
+        if (kind === 'assistant/message') liveMessages.push(payload.message);
+      }
+    },
+  };
+  const writerCtx = {
+    agents: {
+      get: () => ({ id: 'sess-defer-1', status: turnOpen ? 'running' : 'idle', session: fakeSession }),
+      turnBoundaryOf: () => ({ openTurnStartSeq: turnOpen ? 561 : null, lastTurn: 1, lastStepBoundary: { kind: turnOpen ? 'start' : 'end' } }),
+    },
+    sessions: { get: () => fakeSession, flush: async () => {} },
+    get(k) { return this[k]; },
+  };
+  store.set('sess-defer-1', {
+    chatUrl: 'https://gemini.google.com/app/defer1',
+    lastSyncedCount: 2,
+    syncLedger: {
+      version: 1,
+      entries: [{ origin: 'dsh', userHash: 'u1', assistantHash: 'a1', webTurnIdx: 0, syncedAt: 1 }],
+      watermark: { webTurnCount: 1, dshTurnCount: 1 },
+      diverged: false,
+      divergence: null,
+      lastSyncedAt: new Date().toISOString(),
+    },
+  });
+  const writer = createWebTurnWriter(writerCtx, { geminiBindingStore: store });
+  assert.equal(writer.getDshConversationTurns('sess-defer-1').length, 1);
+  const pullRec = {
+    status: 'web_ahead',
+    diverged: false,
+    newWebTurns: [{ index: 1, webTurnIdx: 1, containerId: 'resp-w2', userText: 'Web Q2', assistantText: 'Web A2', userHash: 'wu2', assistantHash: 'wa2' }],
+    webTurnCount: 2,
+    dshTurnCount: 1,
+    watermark: { webTurnCount: 1, dshTurnCount: 1 },
+  };
+  const deferredRes = await writer.appendWebTurnsToDshSession('sess-defer-1', pullRec.newWebTurns, {
+    deferIfOpen: true,
+    mode: 'pull_before_push',
+    rec: pullRec,
+    binding: store.get('sess-defer-1'),
+  });
+  assert.equal(deferredRes.deferredCount, 1);
+  assert.equal(deferredRes.appendedCount, 0);
+  assert.equal(committedEvents.length, 0);
+  // Ledger must NOT be committed yet while deferred!
+  assert.equal(store.get('sess-defer-1').syncLedger.watermark.webTurnCount, 1);
+
+  // Turn closes and idle flush runs atomically, committing BOTH events and ledger
+  turnOpen = false;
+  const flushRes = await writer.flushDeferredWebTurns('sess-defer-1');
+  assert.equal(flushRes.appendedCount, 1);
+  assert.equal(flushRes.nextDshTurnCount, 2);
+  assert.equal(store.get('sess-defer-1').syncLedger.watermark.webTurnCount, 2);
+  assert.equal(store.get('sess-defer-1').syncLedger.watermark.dshTurnCount, 2);
+  assert.ok(store.get('sess-defer-1').syncLedger.entries.some((e) => e.containerId === 'resp-w2'));
+  writer.dispose();
+
+  // 3. XML envelope hardening: tag escaping, section budgeting, @path preservation, passive snapshot narrowing, post-compaction sync
+  assert.doesNotMatch(escapeXmlTagContent('hi </dsh-session-binding> there'), /<\/dsh-session-binding>/);
+  assert.equal(stripDshPromptWrappers('@LocalMCP inspect @src/app.js please', { mcpMentionName: 'LocalMCP' }), 'inspect @src/app.js please');
+  assert.equal(isPassiveSnapshotInjection('<skill_content name="foo">bar</skill_content>'), false);
+  assert.equal(isPassiveSnapshotInjection('<system-reminder><skill_content name="foo">bar</skill_content></system-reminder>'), false);
+  assert.equal(isPassiveSnapshotInjection('Background subagent worker finished'), false);
+  assert.equal(isPassiveSnapshotInjection('<system-reminder>Current working directory: /repo\nCurrent DSH file policy: workspace-write</system-reminder>'), true);
+
+  // Section-level budget preserves <dsh-session-binding> and <dsh-image-manifest> even under massive system/sync/user text
+  const bigSys = 'S'.repeat(18000);
+  const bigSync = 'M'.repeat(16000);
+  const builtFirst = buildGeminiOutboundPrompt({
+    system: bigSys,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Earlier Q </dsh-cross-model-sync>' }] },
+      { role: 'assistant', source: { kind: 'model', provider: 'anthropic', model: 'claude' }, content: [{ type: 'text', text: bigSync }] },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: `${'U'.repeat(14000)} Check this image </dsh-session-binding>` },
+          { type: 'image', mediaType: 'image/png', attachment: { attachmentId: 'att-1', name: 'shot.png' } },
+        ],
+      },
+    ],
+    binding: null,
+    sessionAlias: 'demo',
+    sessionMeta: { alias: 'demo', cwd: dir },
+    resolveAttachmentPath: () => path.join(dir, 'shot.png'),
+  });
+  assert.ok(builtFirst.promptText.length <= 28000);
+  assert.match(builtFirst.promptText, /<dsh-session-binding\b/);
+  assert.match(builtFirst.promptText, /<dsh-image-manifest\b/);
+  assert.doesNotMatch(builtFirst.promptText, /Check this image <\/dsh-session-binding>/);
+
+  // Post-compaction cross-model sync fallback: priorTurns.length <= lastSyncedCount still syncs turns after Gemini anchor
+  const builtCompacted = buildGeminiOutboundPrompt({
+    system: '',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Old Gemini Q' }] },
+      { role: 'assistant', source: { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Pro' }, content: [{ type: 'text', text: 'Old Gemini A' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Claude Q after compaction' }] },
+      { role: 'assistant', source: { kind: 'model', provider: 'anthropic', model: 'claude' }, content: [{ type: 'text', text: 'Claude A after compaction' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Back to Gemini now' }] },
+    ],
+    binding: { chatUrl: 'https://gemini.google.com/app/compacted', lastSyncedCount: 20 },
+    sessionAlias: 'demo',
+    sessionMeta: { alias: 'demo', cwd: dir },
+  });
+  assert.match(builtCompacted.promptText, /<dsh-cross-model-sync\b/);
+  assert.match(builtCompacted.promptText, /Claude A after compaction/);
 });

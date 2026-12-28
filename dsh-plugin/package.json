@@ -8,6 +8,7 @@
   "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
+    "./package.json": "./package.json",
     "./mcp-server": "./mcp-server.js",
     "./bridge/session-pool": "./bridge/session-pool.js",
     "./rpc-contract": "./rpc-contract.js",
@@ -28,7 +29,8 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-api-remotes"
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale"
       ]
     }
   },

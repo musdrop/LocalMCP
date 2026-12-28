@@ -15,6 +15,79 @@ function parseJsonObject(value) {
   return value;
 }
 
+function checkOptionalString(obj, key, method) {
+  if (obj[key] !== undefined && typeof obj[key] !== 'string') {
+    throw new TypeError(`${method}: expected "${key}" to be a string`);
+  }
+}
+
+function checkOptionalBoolean(obj, key, method) {
+  if (obj[key] !== undefined && typeof obj[key] !== 'boolean') {
+    throw new TypeError(`${method}: expected "${key}" to be a boolean`);
+  }
+}
+
+function checkOptionalNumber(obj, key, method) {
+  if (obj[key] !== undefined && obj[key] !== null && (typeof obj[key] !== 'number' || !Number.isFinite(obj[key]))) {
+    throw new TypeError(`${method}: expected "${key}" to be a finite number`);
+  }
+}
+
+const REQUEST_VALIDATORS = {
+  exposeSession(v) {
+    checkOptionalString(v, 'sessionId', 'exposeSession');
+    checkOptionalBoolean(v, 'makeDefault', 'exposeSession');
+    checkOptionalString(v, 'alias', 'exposeSession');
+  },
+  removeSession(v) {
+    checkOptionalString(v, 'sessionId', 'removeSession');
+  },
+  setDefaultSession(v) {
+    checkOptionalString(v, 'sessionId', 'setDefaultSession');
+  },
+  renameSessionAlias(v) {
+    checkOptionalString(v, 'sessionId', 'renameSessionAlias');
+    checkOptionalString(v, 'alias', 'renameSessionAlias');
+  },
+  bindSession(v) {
+    checkOptionalString(v, 'sessionId', 'bindSession');
+  },
+  focusCdpTab(v) {
+    checkOptionalString(v, 'sessionId', 'focusCdpTab');
+  },
+  unbindCdpSession(v) {
+    checkOptionalString(v, 'sessionId', 'unbindCdpSession');
+  },
+  setAuxRouting(v) {
+    checkOptionalString(v, 'mode', 'setAuxRouting');
+    checkOptionalString(v, 'provider', 'setAuxRouting');
+    checkOptionalString(v, 'model', 'setAuxRouting');
+    checkOptionalBoolean(v, 'tabFallback', 'setAuxRouting');
+  },
+  syncCdpSession(v) {
+    checkOptionalString(v, 'sessionId', 'syncCdpSession');
+    checkOptionalString(v, 'mode', 'syncCdpSession');
+  },
+  updateSettings(v) {
+    checkOptionalString(v, 'cdpUrl', 'updateSettings');
+    checkOptionalString(v, 'mcpMentionName', 'updateSettings');
+    checkOptionalString(v, 'chromeBin', 'updateSettings');
+    checkOptionalString(v, 'chromeProfileDir', 'updateSettings');
+    checkOptionalNumber(v, 'port', 'updateSettings');
+  },
+};
+
+function makeRequestParser(method) {
+  const validator = Object.prototype.hasOwnProperty.call(REQUEST_VALIDATORS, method)
+    ? REQUEST_VALIDATORS[method]
+    : null;
+  return (value) => {
+    const obj = parseJsonObject(value);
+    if (validator) validator(obj);
+    return obj;
+  };
+}
+
 function makeUnary(method, hasRequest = false) {
   return {
     id: `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/${method}`,
@@ -27,7 +100,7 @@ function makeUnary(method, hasRequest = false) {
           name: 'request',
           wire: 'request',
           source: 'json',
-          codec: strictCodec(`${PACKAGE_NAME}#${method}Request`, parseJsonObject),
+          codec: strictCodec(`${PACKAGE_NAME}#${method}Request`, makeRequestParser(method)),
         }]
       : [],
     result: strictCodec(`${PACKAGE_NAME}#${method}Result`, parseJsonObject),
@@ -52,6 +125,7 @@ export const BRIDGE_RPC_METHODS = [
   ['unbindCdpSession', true],
   ['setAuxRouting', true],
   ['syncCdpSession', true],
+  ['updateSettings', true],
 ];
 
 export function buildBridgeRemoteInvocations(methods = BRIDGE_RPC_METHODS) {

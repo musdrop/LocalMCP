@@ -40,14 +40,16 @@ export function createGeminiBindingStore({ stateFile } = {}) {
 
   function persist() {
     if (!file) return;
+    const payload = JSON.stringify({ version: 1, bindings, meta }, null, 2);
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const tmp = `${file}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, bindings, meta }, null, 2), 'utf8');
+      fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch (_) {
+      try { fs.unlinkSync(tmp); } catch (_unlinkErr) { /* ignore */ }
       try {
-        fs.writeFileSync(file, JSON.stringify({ version: 1, bindings, meta }, null, 2), 'utf8');
+        fs.writeFileSync(file, payload, { encoding: 'utf8', mode: 0o600 });
       } catch (_err) { /* ignore persistence failure */ }
     }
   }
@@ -112,6 +114,7 @@ export function reconcileSyncLedger({ ledger = null, webTurns = [], dshTurns = [
       const cleanAssistant = String((t && t.assistantText) || '').trim();
       return {
         index: Number.isInteger(t && t.index) ? t.index : idx,
+        containerId: String((t && t.containerId) || '').trim(),
         userText: cleanUser,
         assistantText: cleanAssistant,
         thoughts: String((t && t.thoughts) || '').trim(),
@@ -136,26 +139,95 @@ export function reconcileSyncLedger({ ledger = null, webTurns = [], dshTurns = [
     .filter((t) => t.userText || t.assistantText);
 
   const knownHashes = new Set();
+  const entryByContainerId = new Map();
+  const entryByPairHash = new Map();
   for (const e of prevEntries) {
-    if (e && e.userHash && e.assistantHash) knownHashes.add(`${e.userHash}:${e.assistantHash}`);
+    if (!e || typeof e !== 'object') continue;
+    const cid = String(e.containerId || '').trim();
+    if (cid) entryByContainerId.set(cid, e);
+    if (e.userHash && e.assistantHash) {
+      const key = `${e.userHash}:${e.assistantHash}`;
+      knownHashes.add(key);
+      entryByPairHash.set(key, e);
+    }
   }
   for (const d of normalizedDsh) {
     if (d.userHash && d.assistantHash) knownHashes.add(`${d.userHash}:${d.assistantHash}`);
   }
 
   let historyEdited = false;
-  const checkLimit = Math.min(prevWatermark.webTurnCount, normalizedWeb.length);
-  for (let i = 0; i < checkLimit; i += 1) {
-    const prev = prevEntries.find((e) => e && e.webTurnIdx === i);
-    if (prev && prev.userHash && normalizedWeb[i].userHash && prev.userHash !== normalizedWeb[i].userHash) {
+  for (const w of normalizedWeb) {
+    if (!w.containerId) continue;
+    const prev = entryByContainerId.get(w.containerId);
+    if (prev && prev.userHash && w.userHash && prev.userHash !== w.userHash) {
       historyEdited = true;
       break;
     }
   }
+  if (!historyEdited && normalizedWeb.length >= prevWatermark.webTurnCount) {
+    const checkLimit = Math.min(prevWatermark.webTurnCount, normalizedWeb.length);
+    for (let i = 0; i < checkLimit; i += 1) {
+      const prev = prevEntries.find((e) => e && e.webTurnIdx === i);
+      if (prev && prev.userHash && normalizedWeb[i].userHash && prev.userHash !== normalizedWeb[i].userHash) {
+        historyEdited = true;
+        break;
+      }
+    }
+  }
 
-  const newWebTurns = normalizedWeb
-    .slice(Math.min(prevWatermark.webTurnCount, normalizedWeb.length))
-    .filter((t) => t.assistantText && !knownHashes.has(`${t.userHash}:${t.assistantHash}`));
+  // Tail-anchor alignment: survive virtual-scroll DOM truncation at the head of the conversation.
+  let anchorIdx = -1;
+  let matchedEntry = null;
+  for (let i = normalizedWeb.length - 1; i >= 0; i -= 1) {
+    const w = normalizedWeb[i];
+    if (w.containerId && entryByContainerId.has(w.containerId)) {
+      anchorIdx = i;
+      matchedEntry = entryByContainerId.get(w.containerId);
+      break;
+    }
+    if (w.userHash && w.assistantHash) {
+      const key = `${w.userHash}:${w.assistantHash}`;
+      if (entryByPairHash.has(key)) {
+        anchorIdx = i;
+        matchedEntry = entryByPairHash.get(key);
+        break;
+      }
+    }
+  }
+
+  let newWebTurns;
+  let anchorBase;
+  let totalTailCount = 0;
+  if (anchorIdx >= 0) {
+    const anchorWebIdx = matchedEntry && Number.isInteger(matchedEntry.webTurnIdx)
+      ? matchedEntry.webTurnIdx
+      : anchorIdx;
+    anchorBase = anchorWebIdx + 1;
+    const tail = normalizedWeb.slice(anchorIdx + 1);
+    totalTailCount = tail.length;
+    newWebTurns = tail
+      .map((t, offset) => ({ ...t, webTurnIdx: anchorBase + offset }))
+      .filter((t) => t.assistantText && !knownHashes.has(`${t.userHash}:${t.assistantHash}`));
+  } else if (normalizedWeb.length > prevWatermark.webTurnCount) {
+    anchorBase = prevWatermark.webTurnCount;
+    const tail = normalizedWeb.slice(prevWatermark.webTurnCount);
+    totalTailCount = tail.length;
+    newWebTurns = tail
+      .map((t, offset) => ({ ...t, webTurnIdx: anchorBase + offset }))
+      .filter((t) => t.assistantText && !knownHashes.has(`${t.userHash}:${t.assistantHash}`));
+  } else {
+    anchorBase = prevWatermark.webTurnCount;
+    newWebTurns = normalizedWeb
+      .filter((t) => t.assistantText && !knownHashes.has(`${t.userHash}:${t.assistantHash}`))
+      .map((t, offset) => ({ ...t, webTurnIdx: anchorBase + offset }));
+    totalTailCount = newWebTurns.length;
+  }
+
+  const effectiveWebTurnCount = Math.max(
+    prevWatermark.webTurnCount,
+    normalizedWeb.length,
+    anchorBase + totalTailCount,
+  );
 
   const newDshTurns = normalizedDsh.slice(Math.min(prevWatermark.dshTurnCount, normalizedDsh.length));
 
@@ -172,7 +244,7 @@ export function reconcileSyncLedger({ ledger = null, webTurns = [], dshTurns = [
     historyEdited,
     newWebTurns,
     newDshTurns,
-    webTurnCount: normalizedWeb.length,
+    webTurnCount: effectiveWebTurnCount,
     dshTurnCount: normalizedDsh.length,
     watermark: prevWatermark,
     divergence: diverged
@@ -194,6 +266,9 @@ export function commitPulledWebTurns(bindingStore, sessionId, binding, rec, {
   pulledCount = 0,
   nextDshTurnCount = rec.dshTurnCount,
 } = {}) {
+  const prevWatermarkWeb = Number.isInteger(binding && binding.syncLedger && binding.syncLedger.watermark && binding.syncLedger.watermark.webTurnCount)
+    ? binding.syncLedger.watermark.webTurnCount
+    : (Number.isInteger(rec && rec.watermark && rec.watermark.webTurnCount) ? rec.watermark.webTurnCount : 0);
   const prevEntries = Array.isArray(binding && binding.syncLedger && binding.syncLedger.entries)
     ? binding.syncLedger.entries
     : [];
@@ -202,18 +277,22 @@ export function commitPulledWebTurns(bindingStore, sessionId, binding, rec, {
         origin: 'web',
         userHash: t.userHash,
         assistantHash: t.assistantHash,
-        webTurnIdx: t.index,
+        webTurnIdx: Number.isInteger(t.webTurnIdx) ? t.webTurnIdx : t.index,
+        ...(t.containerId ? { containerId: String(t.containerId).trim() } : {}),
         syncedAt: Date.now(),
       }))
     : [];
   const resolvedDiverged = (mode === 'merge' || mode === 'pull_only' || mode === 'pull_before_push' || (mode === 'pull' && !rec.diverged))
     ? false
     : rec.diverged;
+  const nextWebTurnCount = shouldPull
+    ? Math.max(prevWatermarkWeb, Number.isInteger(rec.webTurnCount) ? rec.webTurnCount : 0)
+    : prevWatermarkWeb;
   const nextLedger = {
     version: 1,
     entries: [...prevEntries, ...addedEntries].slice(-200),
     watermark: {
-      webTurnCount: shouldPull ? rec.webTurnCount : rec.watermark.webTurnCount,
+      webTurnCount: nextWebTurnCount,
       dshTurnCount: (mode === 'merge' || shouldPull) ? nextDshTurnCount : rec.watermark.dshTurnCount,
     },
     diverged: resolvedDiverged,
@@ -242,19 +321,58 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
   latestUserText = '',
   finalText = '',
   webTurnIdx = 0,
+  containerId = '',
+  extraEntries = [],
   dshPairCount = 1,
   syncedCount = 2,
 } = {}) {
   const curBinding = bindingStore.get(sessionId) || binding || {};
   const prevLedger = curBinding.syncLedger || {};
   const prevEntries = Array.isArray(prevLedger.entries) ? prevLedger.entries : [];
+  const prevWatermarkWeb = Number.isInteger(prevLedger.watermark && prevLedger.watermark.webTurnCount)
+    ? prevLedger.watermark.webTurnCount
+    : 0;
+  const now = Date.now();
+  const rawExtras = (Array.isArray(extraEntries) ? extraEntries : [])
+    .filter((e) => e && typeof e === 'object');
+  const rawWebIdx = Number.isInteger(webTurnIdx) ? webTurnIdx : 0;
+  const virtualScrolled = rawWebIdx < prevWatermarkWeb;
+  const normalizedExtras = rawExtras
+    .map((e, i) => {
+      const idx = virtualScrolled
+        ? (prevWatermarkWeb + i)
+        : (Number.isInteger(e.webTurnIdx)
+          ? Math.max(prevWatermarkWeb, e.webTurnIdx)
+          : Math.max(prevWatermarkWeb, rawWebIdx - (rawExtras.length - i)));
+      const uHash = e.userHash || hashText(normalizeForHash(stripDshPromptWrappers(e.userText || '')));
+      const aHash = e.assistantHash || hashText(normalizeForHash(e.assistantText || ''));
+      const cid = String(e.containerId || '').trim();
+      return {
+        origin: e.origin || 'dsh',
+        userHash: uHash,
+        assistantHash: aHash,
+        webTurnIdx: idx,
+        ...(cid ? { containerId: cid } : {}),
+        syncedAt: Number.isFinite(e.syncedAt) ? e.syncedAt : now,
+      };
+    });
+  const cleanCid = String(containerId || '').trim();
+  const effectiveFinalWebIdx = virtualScrolled
+    ? (prevWatermarkWeb + normalizedExtras.length)
+    : Math.max(prevWatermarkWeb + normalizedExtras.length, rawWebIdx);
   const newEntry = {
     origin: 'dsh',
     userHash: hashText(normalizeForHash(stripDshPromptWrappers(latestUserText))),
     assistantHash: hashText(normalizeForHash(finalText)),
-    webTurnIdx,
-    syncedAt: Date.now(),
+    webTurnIdx: effectiveFinalWebIdx,
+    ...(cleanCid ? { containerId: cleanCid } : {}),
+    syncedAt: now,
   };
+  let maxWebIdx = effectiveFinalWebIdx;
+  for (const e of normalizedExtras) {
+    if (Number.isInteger(e.webTurnIdx) && e.webTurnIdx > maxWebIdx) maxWebIdx = e.webTurnIdx;
+  }
+  const nextWebTurnCount = Math.max(prevWatermarkWeb, maxWebIdx + 1);
   return bindingStore.set(sessionId, {
     chatUrl,
     tabId,
@@ -263,9 +381,9 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
     ...(systemHash ? { lastSystemHash: systemHash } : {}),
     syncLedger: {
       version: 1,
-      entries: [...prevEntries, newEntry].slice(-200),
+      entries: [...prevEntries, ...normalizedExtras, newEntry].slice(-200),
       watermark: {
-        webTurnCount: webTurnIdx + 1,
+        webTurnCount: nextWebTurnCount,
         dshTurnCount: dshPairCount,
       },
       diverged: false,

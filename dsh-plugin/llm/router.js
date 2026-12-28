@@ -11,6 +11,8 @@ export const MAIN_REQUEST_PURPOSES = new Set([
   'chat',
 ]);
 
+const MODEL_LIST_TIMEOUT_MS = 3000;
+
 export function isDeepFrozenLoopRequest(options) {
   return Boolean(
     options &&
@@ -113,6 +115,28 @@ export function computeStreamingTextDelta(emittedText, nextText) {
   return '';
 }
 
+function withTimeout(promise, timeoutMs, message) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([
+    Promise.resolve(promise),
+    timeoutPromise,
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function isContentBearingChunk(chunk) {
+  if (!chunk || typeof chunk !== 'object') return false;
+  return chunk.type === 'block-start'
+    || chunk.type === 'text-delta'
+    || chunk.type === 'reasoning-delta'
+    || chunk.type === 'tool-call-delta';
+}
+
 /**
  * Host-side auxiliary model router: discovers non-CDP API models in DSH, persists user routing
  * preferences (`auto` / `model` / `tab` / `off`), and transparently shunts auxiliary plugin calls.
@@ -123,6 +147,7 @@ export function createAuxiliaryModelRouter({
   providerId,
   defaultTabFallback = false,
   catalogTtlMs = 60000,
+  providerTimeoutMs = MODEL_LIST_TIMEOUT_MS,
 } = {}) {
   let fallbackCatalogCache = null;
   let fallbackCatalogAt = 0;
@@ -181,13 +206,24 @@ export function createAuxiliaryModelRouter({
       } catch (_) {
         providers = [];
       }
-      for (const p of providers) {
-        if (!p || !p.id || p.id === providerId) continue;
-        try {
-          const models = await llm.listModels(p.id);
-          catalog.set(p.id, Array.isArray(models) ? models : []);
-        } catch (_) {
-          catalog.set(p.id, null);
+      const targetProviders = providers.filter((p) => p && p.id && p.id !== providerId);
+      const results = await Promise.allSettled(
+        targetProviders.map(async (p) => {
+          const models = await withTimeout(
+            llm.listModels(p.id),
+            providerTimeoutMs,
+            `listModels timed out for provider "${p.id}"`,
+          );
+          return { id: p.id, models: Array.isArray(models) ? models : [] };
+        }),
+      );
+      for (let i = 0; i < targetProviders.length; i += 1) {
+        const pid = targetProviders[i].id;
+        const r = results[i];
+        if (r && r.status === 'fulfilled') {
+          catalog.set(pid, r.value.models);
+        } else {
+          catalog.set(pid, null);
         }
       }
       fallbackCatalogCache = catalog;
@@ -224,8 +260,18 @@ export function createAuxiliaryModelRouter({
     };
 
     if (auxRouting && auxRouting.mode === 'model' && auxRouting.provider && auxRouting.model) {
-      pushCandidate(auxRouting.provider, auxRouting.model);
-      return candidates;
+      const pinnedModels = catalog.get(auxRouting.provider);
+      const catalogLoadedForPinned = Array.isArray(pinnedModels);
+      const pinnedExists = catalogLoadedForPinned && pinnedModels.some((m) => m && m.id === auxRouting.model);
+      const catalogHadAnySuccess = Array.from(catalog.values()).some((v) => Array.isArray(v));
+      if (pinnedExists) {
+        pushCandidate(auxRouting.provider, auxRouting.model);
+        return candidates;
+      }
+      if (!catalogHadAnySuccess || !catalogLoadedForPinned) {
+        pushCandidate(auxRouting.provider, auxRouting.model);
+      }
+      // Fall through to append auto fallbacks so auxiliary tasks keep working if the pinned provider/model was removed.
     }
 
     try {
@@ -270,7 +316,9 @@ export function createAuxiliaryModelRouter({
               failedBeforeContent = true;
               break;
             }
-            yieldedContent = true;
+            if (isContentBearingChunk(chunk)) {
+              yieldedContent = true;
+            }
             yield chunk;
           }
           if (!failedBeforeContent) return;
@@ -283,7 +331,6 @@ export function createAuxiliaryModelRouter({
                 failure: {
                   code: 'provider_error',
                   message: (err && err.message) || String(err),
-                  retryable: false,
                 },
               },
             };
@@ -296,7 +343,6 @@ export function createAuxiliaryModelRouter({
               failure: {
                 code: 'provider_error',
                 message: (err && err.message) || String(err),
-                retryable: false,
               },
             },
           };

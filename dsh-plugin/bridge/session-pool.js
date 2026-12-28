@@ -89,6 +89,14 @@ function maskToken(tok) {
   return `${s.slice(0, 6)}••••••••${s.slice(-4)}`;
 }
 
+function escapeAttr(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function summarizeArgs(args) {
   try {
     const raw = JSON.stringify(args || {});
@@ -542,12 +550,19 @@ export function createBridgeRuntime(ctx, config = {}) {
     getCatalogEpoch: () => catalogEpoch,
     getServerInfo: () => ({ name: 'LocalMCP', version: BRIDGE_VERSION }),
     getInstructions: () => '',
-    getHealthMeta: () => {
+    getHealthMeta: ({ authenticated = true } = {}) => {
       const exposed = getExposedRecords();
-      const defaultRec = exposed.find((s) => s.isDefault) || exposed[0] || null;
-      return {
+      const base = {
         mode: 'multi-session-pool',
         exposedCount: exposed.length,
+        toolCount: getProjectedTools().length,
+      };
+      if (!authenticated && requireAuth) {
+        return base;
+      }
+      const defaultRec = exposed.find((s) => s.isDefault) || exposed[0] || null;
+      return {
+        ...base,
         defaultSessionId: defaultRec ? defaultRec.sessionId : null,
         defaultAlias: defaultRec ? defaultRec.alias : null,
         exposedSessions: exposed.map((s) => ({
@@ -558,7 +573,6 @@ export function createBridgeRuntime(ctx, config = {}) {
           ...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
           isDefault: s.isDefault,
         })),
-        toolCount: getProjectedTools().length,
       };
     },
     listTools: () => getProjectedTools(),
@@ -584,12 +598,12 @@ export function createBridgeRuntime(ctx, config = {}) {
         return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
       }
 
-      // Verify target session owns the requested tool
-      let targetHasTool = true;
+      // Verify target session owns the requested tool (fail-closed on lookup errors)
+      let targetHasTool = false;
       try {
         const targetDefs = ctx.tools.getAll(record.agent) || [];
         targetHasTool = targetDefs.some((d) => d && d.name === toolName);
-      } catch (_) { targetHasTool = true; }
+      } catch (_) { targetHasTool = false; }
 
       if (!targetHasTool) {
         const owners = [];
@@ -629,7 +643,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       recordCall(callRecord);
 
       try {
-        const rawExecPromise = ctx.tools.execute({
+        const runExecute = () => ctx.tools.execute({
           calls: [{
             type: 'tool-call',
             id: callId,
@@ -639,6 +653,9 @@ export function createBridgeRuntime(ctx, config = {}) {
           agent: record.agent,
           signal,
         });
+        const rawExecPromise = (ctx.agents && typeof ctx.agents.withInitiator === 'function')
+          ? ctx.agents.withInitiator(record.agent, runExecute)
+          : runExecute();
         const replayPromise = rawExecPromise.then(
           (batch) => {
             const first = batch && Array.isArray(batch.results) ? batch.results[0] : null;
@@ -721,8 +738,8 @@ export function createBridgeRuntime(ctx, config = {}) {
                 mcpContent.push({
                   type: 'text',
                   text: [
-                    `<dsh-image-delivery-notice status="queued" queue_position="${qRes.position}" delivery_timing="after-current-turn" call_id="${callId}">`,
-                    `path="${rawArgPath || resolvedPath}"`,
+                    `<dsh-image-delivery-notice status="queued" queue_position="${qRes.position}" delivery_timing="after-current-turn" call_id="${escapeAttr(callId)}">`,
+                    `path="${escapeAttr(rawArgPath || resolvedPath)}"`,
                     `说明: MCP 返回值在 Gemini Web 中无法直接呈现像素，本图片已按序加入本轮 CDP 原生上传队列（第 ${qRes.position} 张）。请先结束本轮回复（无需猜测图片内容），本轮结束后桥接器将自动按序上传全部已排队图片并附带 <dsh-image-manifest source="read_image"> 路径映射清单供你继续分析。`,
                     '</dsh-image-delivery-notice>',
                   ].join('\n'),
@@ -735,7 +752,7 @@ export function createBridgeRuntime(ctx, config = {}) {
         if (list.length > 1 && !rawTarget) {
           mcpContent.unshift({
             type: 'text',
-            text: `<dsh-routing-warning exposed_count="${list.length}" default_session="${record.alias}" short_id="${record.shortId}">已使用默认会话 ${record.alias}。请显式传入 dsh_session 指定目标会话。</dsh-routing-warning>`,
+            text: `<dsh-routing-warning exposed_count="${list.length}" default_session="${escapeAttr(record.alias)}" short_id="${escapeAttr(record.shortId)}">已使用默认会话 ${record.alias}。请显式传入 dsh_session 指定目标会话。</dsh-routing-warning>`,
           });
         }
 

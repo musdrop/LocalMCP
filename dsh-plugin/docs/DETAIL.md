@@ -1,47 +1,51 @@
-# DSH 原生 Gemini Web 会话（Gemini Web Native For DSH）
+# Gemini Web Native For DSH
 
-在 DSH 里选用 Gemini Web 模型，随时切到网页继续同一段对话。聊天、上下文同步和粘贴图片通过本机 Chrome 的调试协议（CDP）完成，无需公网连接器。
+Use Gemini Web directly inside DeepSeek Harness (DSH) and switch seamlessly to the browser to continue the same conversation. Chat, context sync, and pasted images run over local Chrome DevTools Protocol (CDP) — no public gateway required.
 
-## 开始对话
+## Getting Started
 
-1. 在当前插件页的 **设置** 标签（或 DSH 的 **设置 → 模型** 底部「Gemini Web」卡片）点击 **启动浏览器**，在独立的 Chrome 窗口登录 Gemini。无需先进入某个对话即可完成全部初始配置。
-2. 点击 **刷新模型**。DSH 模型选择器会列出当前账号可用的网页模型：选择带 **自动跟随** 标记的 **Gemini Web (跟随网页)** 可沿用网页选择，**网页当前** 标出网页正在使用的模型，也可以直接切换到具体模型。
-3. 新建或打开任意 DSH 会话，选用 Gemini Web 模型发消息。插件会自动将当前会话与网页对话 1:1 绑定，并将会话接入本机工具桥接，回复在 DSH 中流式显示。
-4. 在已有对话中，点击右上角 **「DSH 原生 Gemini Web 会话」** 图标即可一键展开底部会话面板，用于 **打开对话**、**同步网页记录**、处理分叉或快捷调整设置（再点一次或点 `×` 隐藏）。
+1. After enabling the plugin, the activation card lets you launch the dedicated browser right away — or open **Plugins → Gemini Web Native For DSH** (or the compact **Gemini Web** card in **Settings → Models**) and click **Launch browser**. Sign in to Google / Gemini in the isolated Chrome window.
+2. Click **Refresh models**. Discovered web models sync into the DSH model selector immediately: pick **Gemini Web (follow web)** to inherit the active browser selection, look for the **Web current** marker, or choose a specific model directly.
+3. Open any session, pick a Gemini Web model, and send a message. The plugin automatically binds the session 1:1 to a web chat, bridges the session's DSH tools natively with DSH permissions, and streams responses back into DSH.
+4. Click the Gemini sparkle icon in the conversation header to open the session dock (**Chat** and **Sessions** tabs) for focusing the web tab, syncing replies, resolving divergence, or jumping straight to **Settings ↗**. On blank new sessions with a Gemini Web model selected, a single-line onboarding bar appears only while Chrome is disconnected or waiting for sign-in.
 
-## 两端继续聊
+The plugin detail header also displays a live status badge (`Connected · N models`, `Sign in required`, `Generating`, or `Disconnected`).
 
-DSH 发送消息时会带上未同步的近期上下文。如果你直接在网页上聊了几轮，等网页生成完毕后点击 **同步网页记录**，或让插件在下次发送前检查并拉取新增问答。
+## Continuing on Both Sides
 
-若面板提示 **对话 · 分叉**，先看两端各自新增的轮数，再选择：
+DSH sends unsynced recent context along with your next message. If you continue chatting directly on Gemini Web, wait for the reply to finish and click **Sync web chat**, run **`/gemini cdp sync`**, or let the plugin pull new turns automatically before the next send.
 
-- **合并同步**：保留双方记录，更新同步位置。
-- **仅拉取网页**：只把网页新增问答带回 DSH。
-- **以 DSH 为准（新开对话）**：断开原绑定，下次发送时另开网页对话。
+If both sides added turns, a slim amber alert bar appears even when the dock is collapsed. Open it to inspect turn counts and choose:
 
-在 DSH 粘贴的图片会随消息原生上传到网页。若 Gemini 在当前对话中调用 `read_image`，工具会先返回图片信息；待本轮回复结束，插件再通过 CDP 按顺序上传原图及路径清单，供 Gemini 继续分析。请确认上下文和图片可以发送给当前登录的账号。
+- **Merge sync**: keep both sides and advance the sync cursor.
+- **Pull web only**: import only the new turns from Gemini Web.
+- **Keep DSH (new chat)**: clear the old binding so the next DSH message starts a fresh web conversation.
 
-## 让网页调用会话工具
+Images pasted in DSH upload natively with your message. When Gemini calls `read_image`, the tool returns image metadata first; after the current turn finishes, the plugin uploads the queued images and path manifest via CDP in order for Gemini to analyze. Confirm your context and images are appropriate for the signed-in Google account.
 
-在 **插件 → DSH 原生 Gemini Web 会话 → 设置**（或 **设置 → 模型** 展开配置、对话底栏 **设置**）中的 **会话工具桥接 MCP** 可直接复制本机地址和 Token。这个 Streamable HTTP MCP 服务只桥接工具，不同步聊天记录，默认仅监听 `http://127.0.0.1:19876/mcp`，服务器名为 `LocalMCP`。
+## Session Tool Bridge MCP (Optional)
 
-1. 用支持鉴权的网关或隧道将该地址发布为公网 HTTPS 服务。可使用本仓库的 **LocalMCP** 网关自动读取上游凭据，也可以使用其他兼容服务。不要公开浏览器调试端口或上游 Token。
-2. 在 **Gemini 连接器（Connectors）** 中添加公网 HTTPS 地址，名称必须填写 **`LocalMCP`**，然后完成授权。
-3. 让 Gemini 查看当前工作区。工具按目标会话的目录和权限执行，结果返回网页；在活跃的 Gemini Web 对话中，DSH 原生工具卡片会实时回显调用和结果。
+Copy the loopback MCP URL and Bearer token from **Plugins → Gemini Web Native For DSH**. This Streamable HTTP MCP server forwards session tool calls only (not chat history), listens on `http://127.0.0.1:19876/mcp` by default, and identifies itself as `LocalMCP`.
 
-在 **会话** 中可以查看近期调用、修改别名或移出会话。共用一个连接器时，用 `dsh_session` 明确指定目标别名、短 ID 或完整会话 ID，省略时使用默认会话。移出工具桥接与解除网页绑定是两项独立操作。
+1. Publish that loopback URL as an authenticated HTTPS endpoint via a gateway or tunnel (such as the bundled **LocalMCP** gateway or any compatible service). Never expose the Chrome debug port or upstream token publicly.
+2. Add the public HTTPS URL in **Gemini Connectors** using the exact name **`LocalMCP`** and complete authorization.
+3. Ask Gemini to inspect your workspace. Tool calls inherit the target session's directory and DSH permission settings; active Gemini Web conversations echo calls and results live via native DSH tool cards.
 
-## 后台任务分流
+Use the **Sessions** tab (shared between the dock and Plugin Settings) to view `Current` and `Default` badges, switch the default target, rename aliases inline with explicit **Save** / **Cancel** buttons, re-bridge a removed session, or inspect recent calls. When sharing one connector across sessions, pass `dsh_session` with an alias, short ID, or full session ID; omitting it routes to the default session.
 
-在 **插件 → DSH 原生 Gemini Web 会话 → 设置**（或 **设置 → 模型** 展开配置、对话底栏 **设置**）中的 **后台任务分流** 处理标题、Timeline、摘要等请求，避免打断主对话。`auto` 自动选其他 API 模型，`model` 使用指定模型，`tab` 使用独立临时网页标签页，`off` 跳过外部辅助请求。前两种模式可能将请求发送给其他模型提供商。
+## Auxiliary Task Routing & Advanced Settings
 
-## 常用命令
+**Auxiliary task routing** keeps title, Timeline, and summary calls out of your bound main web chat and works alongside **DSH Settings → Models → Auxiliary models**: `auto` selects another available API model, `model` pins a specific model, `tab` uses a temporary web tab, and `off` skips external auxiliary calls.
 
-输入 `/gemini` 查看状态；`/localmcp` 是兼容别名。
+Optional power-user options (`cdpUrl`, `mcpMentionName`, `port` when live-editable, `chromeBin`, and `chromeProfileDir`) live inside the collapsed **Advanced settings** section at the bottom of the plugin settings page.
 
-- `/gemini status` 查看绑定和工具桥接状态；`/gemini cdp` 检查浏览器连接与标签页。
-- `/gemini cdp launch` 启动浏览器；`/gemini cdp models` 刷新模型。
-- `/gemini cdp open` 打开绑定对话；`/gemini cdp unbind` 解除网页绑定。
-- `/gemini bind [别名]` 接入当前会话并设为默认；`/gemini add [别名]` 接入但保留原默认目标；`/gemini default` 将当前会话设为默认。
-- `/gemini unbind` 移出当前会话的工具；`/gemini clear` 移出所有会话的工具。
-- `/gemini token` 显示桥接凭据，请勿分享；`/gemini rotate` 轮换 Token，随后需更新网关上游配置。
+## Common Commands
+
+Run `/gemini` to check status (`/localmcp` remains a compatible alias):
+
+- `/gemini status` — inspect binding and bridge status; `/gemini cdp` — check Chrome connection and tabs.
+- `/gemini cdp launch` — launch the dedicated browser; `/gemini cdp models` — refresh web models live.
+- `/gemini cdp sync` — pull new web turns or report divergence; `/gemini cdp open` — focus the bound web tab; `/gemini cdp unbind` — clear the web chat binding.
+- `/gemini bind [alias]` — bridge the current session and make it default; `/gemini add [alias]` — bridge without changing default; `/gemini default` — set the current session as default.
+- `/gemini unbind` — remove the current session from the tool bridge; `/gemini clear` — remove all bridged sessions.
+- `/gemini token` — display the Bearer token (do not share); `/gemini rotate` — rotate the token and update your gateway upstream config.

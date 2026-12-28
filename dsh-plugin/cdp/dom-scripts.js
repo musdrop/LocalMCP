@@ -1,6 +1,7 @@
 // Browser-side DOM selectors and Runtime.evaluate script builders for Gemini Web.
-// All shared DOM helpers (isVisible, isNoiseEl, getRespId, parseModelItemText) are
-// defined once as composable preambles so DOM updates only need to be edited in one place.
+// All shared DOM helpers (isVisible, isNoiseEl, isInsideEl, isBusy, getRespId,
+// extractCleanText, detectNeedsLogin, parseModelItemText) are defined once as
+// composable preambles so DOM updates only need to be edited in one place.
 
 export const GEMINI_INPUT_SELECTORS = [
   'rich-textarea .ql-editor[contenteditable="true"]',
@@ -129,6 +130,26 @@ const DOM_IS_VISIBLE_PREAMBLE = `
       return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
     };`;
 
+const DOM_IS_INSIDE_EL_PREAMBLE = `
+    const isInsideEl = (node, ancestor) => {
+      if (!node || !ancestor) return false;
+      let cur = node;
+      while (cur) {
+        if (cur === ancestor) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    };`;
+
+const DOM_IS_BUSY_PREAMBLE = `
+    const isPageBusy = (lastResp, checkLastResp = true) => {
+      let busy = globalBusySels.some((sel) => isVisible(document.querySelector(sel)));
+      if (!busy && checkLastResp && lastResp && typeof lastResp.querySelector === 'function') {
+        busy = lastRespBusySels.some((sel) => isVisible(lastResp.querySelector(sel)));
+      }
+      return busy;
+    };`;
+
 const DOM_IS_NOISE_EL_PREAMBLE = `
     const isNoiseEl = (el) => {
       if (!el || el.nodeType !== 1) return false;
@@ -171,6 +192,179 @@ const DOM_GET_RESP_ID_PREAMBLE = `
       return '';
     };`;
 
+const DOM_EXTRACT_CLEAN_TEXT_PREAMBLE = `
+    const extractCleanText = (root) => {
+      if (!root) return '';
+      if (!root.childNodes || root.childNodes.length === 0) {
+        return String(root.innerText || root.textContent || '').trim();
+      }
+      const walk = (node) => {
+        if (!node) return '';
+        if (node.nodeType === 3) return String(node.nodeValue || '');
+        if (node.nodeType !== 1) return '';
+        if (isNoiseEl(node)) return '';
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'BR') return '\\n';
+        if (tag === 'CODE-BLOCK' || tag === 'PRE') {
+          let lang = '';
+          if (tag === 'CODE-BLOCK' && typeof node.querySelector === 'function') {
+            const deco = node.querySelector('.code-block-decoration span, .header span');
+            const rawLang = deco ? String(deco.textContent || '').trim() : '';
+            if (rawLang && rawLang.length <= 24 && !/copy|复制/i.test(rawLang)) lang = rawLang;
+          }
+          const codeEl = typeof node.querySelector === 'function' ? (node.querySelector('pre code') || node.querySelector('code') || node.querySelector('pre')) : null;
+          const codeText = String((codeEl ? codeEl.textContent : node.textContent) || '').replace(/^\\n+|\\n+$/g, '');
+          return '\\n\`\`\`' + lang + '\\n' + codeText + '\\n\`\`\`\\n';
+        }
+        if (tag === 'CODE') {
+          const t = String(node.textContent || '');
+          return t.includes('\`') ? t : ('\`' + t + '\`');
+        }
+        if (tag === 'HR') return '\\n---\\n\\n';
+        if (tag === 'TABLE') {
+          const rowEls = typeof node.querySelectorAll === 'function' ? Array.from(node.querySelectorAll('tr')) : [];
+          if (rowEls.length > 0) {
+            const mdRows = [];
+            for (const tr of rowEls) {
+              const cells = Array.from(tr.childNodes || [])
+                .filter((c) => c && c.nodeType === 1 && (String(c.tagName || '').toUpperCase() === 'TH' || String(c.tagName || '').toUpperCase() === 'TD'))
+                .map((c) => walk(c).replace(/\\s+/g, ' ').replace(/\\|/g, '\\\\|').trim());
+              if (cells.length > 0) mdRows.push(cells);
+            }
+            if (mdRows.length > 0) {
+              const colCount = Math.max(...mdRows.map((r) => r.length));
+              const padRow = (r) => '| ' + Array.from({ length: colCount }, (_, i) => r[i] || '').join(' | ') + ' |';
+              const lines = [
+                padRow(mdRows[0]),
+                '| ' + Array.from({ length: colCount }, () => '---').join(' | ') + ' |',
+                ...mdRows.slice(1).map(padRow),
+              ];
+              return '\\n' + lines.join('\\n') + '\\n\\n';
+            }
+          }
+        }
+        const inner = Array.from(node.childNodes || []).map(walk).join('');
+        if (tag === 'STRONG' || tag === 'B') {
+          const t = inner.trim();
+          return t ? ('**' + t + '**') : '';
+        }
+        if (tag === 'EM' || tag === 'I') {
+          const t = inner.trim();
+          return t ? ('*' + t + '*') : '';
+        }
+        if (tag === 'A' && typeof node.getAttribute === 'function') {
+          const href = String(node.getAttribute('href') || '').trim();
+          const label = inner.trim();
+          if (href && /^https?:\\/\\//i.test(href) && label && label !== href) {
+            return '[' + label + '](' + href + ')';
+          }
+          return label || href;
+        }
+        if (/^H[1-6]$/.test(tag)) {
+          const level = Number(tag.slice(1)) || 1;
+          return '\\n' + '#'.repeat(level) + ' ' + inner.trim() + '\\n\\n';
+        }
+        if (tag === 'LI') {
+          const cleaned = inner.trim();
+          if (!cleaned) return '';
+          const parentTag = node.parentElement ? String(node.parentElement.tagName || '').toUpperCase() : '';
+          if (parentTag === 'OL' && node.parentElement && node.parentElement.childNodes && typeof node.parentElement.childNodes.length === 'number') {
+            let idx = 0;
+            for (const sib of Array.from(node.parentElement.childNodes)) {
+              if (sib && sib.nodeType === 1 && String(sib.tagName || '').toUpperCase() === 'LI') {
+                idx += 1;
+                if (sib === node) break;
+              }
+            }
+            return (idx || 1) + '. ' + cleaned + '\\n';
+          }
+          return '- ' + cleaned + '\\n';
+        }
+        if (tag === 'BLOCKQUOTE') {
+          const trimmed = inner.trim();
+          if (!trimmed) return '';
+          return trimmed.split('\\n').map((l) => (l.trim() ? ('> ' + l) : '>')).join('\\n') + '\\n\\n';
+        }
+        if (tag === 'P' || tag === 'DIV' || tag === 'UL' || tag === 'OL') {
+          const trimmed = inner.trim();
+          return trimmed ? (trimmed + '\\n\\n') : '';
+        }
+        return inner;
+      };
+      return walk(root).replace(/\\n{3,}/g, '\\n\\n').trim();
+    };`;
+
+const DOM_EXTRACT_BODY_PANELS_PREAMBLE = `
+    const extractBodyPanels = (root, thoughtEl, hasStructured, { skipEmptyInnerText = false } = {}) => {
+      let bodyEls = [];
+      let text = '';
+      for (const bsel of bodySels) {
+        if (bsel === '.response-content' && hasStructured) continue;
+        const candidates = Array.from(root.querySelectorAll ? root.querySelectorAll(bsel) : [root.querySelector(bsel)].filter(Boolean));
+        const collectedEls = [];
+        const collectedTexts = [];
+        for (const candidate of candidates) {
+          if (!candidate) continue;
+          if (thoughtEl && isInsideEl(candidate, thoughtEl)) continue;
+          if (collectedEls.some((prev) => isInsideEl(candidate, prev))) continue;
+          if (typeof candidate.closest === 'function') {
+            try {
+              if (candidate.closest(noiseAncestorSel)) continue;
+            } catch (_) {}
+          }
+          if (skipEmptyInnerText && typeof candidate.innerText === 'string' && !candidate.innerText.trim()) continue;
+          const extracted = extractCleanText(candidate);
+          if (extracted) {
+            collectedEls.push(candidate);
+            collectedTexts.push(extracted);
+          }
+        }
+        if (collectedTexts.length > 0) {
+          bodyEls = collectedEls;
+          text = collectedTexts.join('\\n\\n');
+          break;
+        }
+      }
+      if (bodyEls.length === 0 && !hasStructured) {
+        if (!skipEmptyInnerText || typeof root.innerText !== 'string' || root.innerText.trim()) {
+          text = extractCleanText(root);
+        }
+      }
+      return { bodyEl: bodyEls[0] || null, bodyEls, text };
+    };`;
+
+const DOM_DETECT_NEEDS_LOGIN_PREAMBLE = `
+    const detectNeedsLogin = (inputFound) => {
+      const hostLower = String((window.location && window.location.hostname) || '').toLowerCase();
+      if (hostLower.includes('accounts.google.com')) return true;
+      if (inputFound) return false;
+      const signInSels = [
+        'a[href*="accounts.google.com/ServiceLogin"]',
+        'a[href*="accounts.google.com"]',
+        'button[aria-label*="Sign in" i]',
+        'button[aria-label*="登录"]',
+        'a[aria-label*="Sign in" i]',
+        'a[aria-label*="登录"]',
+      ];
+      if (signInSels.some((sel) => {
+        const list = typeof document.querySelectorAll === 'function'
+          ? Array.from(document.querySelectorAll(sel))
+          : [document.querySelector(sel)].filter(Boolean);
+        return list.some((el) => isVisible(el));
+      })) {
+        return true;
+      }
+      const actionEls = typeof document.querySelectorAll === 'function'
+        ? Array.from(document.querySelectorAll('button, a'))
+        : [];
+      const signInTextRe = /^(?:sign\\s*in|log\\s*in|登录|立即登录|登入)$/i;
+      return actionEls.some((el) => {
+        if (!isVisible(el)) return false;
+        const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        return Boolean(txt && txt.length <= 24 && signInTextRe.test(txt));
+      });
+    };`;
+
 const DOM_PARSE_MODEL_ITEM_PREAMBLE = `
     const parseModelItemText = (lines) => {
       let label = (lines[0] || '').replace(/\\s+/g, ' ').trim();
@@ -197,7 +391,12 @@ export function buildReadConversationTurnsScript() {
     const noiseAncestorSel = ${JSON.stringify(GEMINI_NOISE_ANCESTOR_SELECTOR)};
     const userSels = ['user-query', '[data-message-author-role="user"]', '.user-query-container'];
     ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_IS_BUSY_PREAMBLE}
     ${DOM_IS_NOISE_EL_PREAMBLE}
+    ${DOM_GET_RESP_ID_PREAMBLE}
+    ${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_BODY_PANELS_PREAMBLE}
     const extractPlain = (root) => {
       if (!root) return '';
       const walk = (node) => {
@@ -215,15 +414,7 @@ export function buildReadConversationTurnsScript() {
       };
       return walk(root).replace(/\\n{3,}/g, '\\n\\n').trim();
     };
-    const isInsideEl = (node, ancestor) => {
-      let cur = node;
-      while (cur) {
-        if (cur === ancestor) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    };
-    const extractPair = (uNode, rNode, idx) => {
+    const extractPair = (uNode, rNode, idx, turnNode) => {
       const uEl = uNode && typeof uNode.querySelector === 'function'
         ? (uNode.querySelector('.query-text, .user-query-bubble-with-background') || uNode)
         : uNode;
@@ -234,26 +425,11 @@ export function buildReadConversationTurnsScript() {
           ? rNode.querySelector('thinking-overlay, model-thoughts, .thoughts-container, .thoughts-content')
           : null;
         const hasStructured = Boolean(thoughtEl || (typeof rNode.querySelector === 'function' && rNode.querySelector('message-content, .markdown-main-panel')));
-        for (const bsel of bodySels) {
-          if (bsel === '.response-content' && hasStructured) continue;
-          const cands = Array.from(rNode.querySelectorAll ? rNode.querySelectorAll(bsel) : []);
-          let hit = '';
-          for (const cand of cands) {
-            if (!cand) continue;
-            if (thoughtEl && isInsideEl(cand, thoughtEl)) continue;
-            if (typeof cand.closest === 'function') {
-              try { if (cand.closest(noiseAncestorSel)) continue; } catch (_) {}
-            }
-            const txt = extractPlain(cand);
-            if (txt) { hit = txt; break; }
-          }
-          if (hit) { assistantText = hit; break; }
-        }
-        if (!assistantText && !hasStructured) {
-          assistantText = extractPlain(rNode);
-        }
+        const bodyRes = extractBodyPanels(rNode, thoughtEl, hasStructured, { skipEmptyInnerText: false });
+        assistantText = bodyRes.text || '';
       }
-      return (userText || assistantText) ? { index: idx, userText, assistantText } : null;
+      const containerId = getRespId(turnNode) || getRespId(rNode) || getRespId(uNode) || '';
+      return (userText || assistantText) ? { index: idx, containerId, userText, assistantText } : null;
     };
 
     let respNodes = [];
@@ -261,13 +437,7 @@ export function buildReadConversationTurnsScript() {
       const found = Array.from(document.querySelectorAll(sel));
       if (found.length > respNodes.length) respNodes = found;
     }
-    let busy = globalBusySels.some((sel) => isVisible(document.querySelector(sel)));
-    if (!busy && respNodes.length > 0) {
-      const lastResp = respNodes[respNodes.length - 1];
-      if (lastResp && typeof lastResp.querySelector === 'function') {
-        busy = lastRespBusySels.some((sel) => isVisible(lastResp.querySelector(sel)));
-      }
-    }
+    const busy = isPageBusy(respNodes.length > 0 ? respNodes[respNodes.length - 1] : null, respNodes.length > 0);
 
     const turns = [];
     const containers = Array.from(document.querySelectorAll('.conversation-container'));
@@ -276,7 +446,7 @@ export function buildReadConversationTurnsScript() {
         const c = containers[i];
         const uNode = userSels.map((s) => c.querySelector(s)).find(Boolean) || null;
         const rNode = respSels.map((s) => c.querySelector(s)).find(Boolean) || null;
-        const pair = extractPair(uNode, rNode, turns.length);
+        const pair = extractPair(uNode, rNode, turns.length, c);
         if (pair) turns.push(pair);
       }
     } else {
@@ -287,11 +457,35 @@ export function buildReadConversationTurnsScript() {
       }
       const total = Math.max(userNodes.length, respNodes.length);
       for (let i = 0; i < total; i += 1) {
-        const pair = extractPair(userNodes[i] || null, respNodes[i] || null, turns.length);
+        const rNode = respNodes[i] || null;
+        const uNode = userNodes[i] || null;
+        const pair = extractPair(uNode, rNode, turns.length, rNode || uNode);
         if (pair) turns.push(pair);
       }
     }
     return { busy, href: window.location.href, title: document.title, turns };
+  })()`;
+}
+
+export function buildCheckLoginStateScript() {
+  return `(() => {
+    const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
+    ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_DETECT_NEEDS_LOGIN_PREAMBLE}
+    let inputFound = false;
+    for (const sel of inputSels) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isVisible(el)) { inputFound = true; break; }
+      }
+      if (inputFound) break;
+    }
+    const needsLogin = detectNeedsLogin(inputFound);
+    return {
+      ready: inputFound,
+      needsLogin,
+      href: window.location.href,
+      title: document.title,
+    };
   })()`;
 }
 
@@ -302,7 +496,9 @@ export function buildReadyAndBaselineScript() {
     const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
     const respSels = ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)};
     ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_BUSY_PREAMBLE}
     ${DOM_GET_RESP_ID_PREAMBLE}
+    ${DOM_DETECT_NEEDS_LOGIN_PREAMBLE}
     let inputFound = false;
     for (const sel of inputSels) {
       for (const el of document.querySelectorAll(sel)) {
@@ -326,22 +522,8 @@ export function buildReadyAndBaselineScript() {
       if (raw.length >= 16) responseTextHeads.push(raw.slice(0, 64));
     }
     const lastResp = respNodes.length > 0 ? respNodes[respNodes.length - 1] : null;
-    let busy = globalBusySels.some((sel) => isVisible(document.querySelector(sel)));
-    if (!busy && lastResp && typeof lastResp.querySelector === 'function') {
-      busy = lastRespBusySels.some((sel) => isVisible(lastResp.querySelector(sel)));
-    }
-    const hostLower = String((window.location && window.location.hostname) || '').toLowerCase();
-    let needsLogin = hostLower.includes('accounts.google.com');
-    if (!needsLogin && !inputFound) {
-      const signInSels = [
-        'a[href*="accounts.google.com/ServiceLogin"]',
-        'button[aria-label*="Sign in" i]',
-        'button[aria-label*="登录"]',
-        'a[aria-label*="Sign in" i]',
-        'a[aria-label*="登录"]',
-      ];
-      needsLogin = signInSels.some((sel) => isVisible(document.querySelector(sel)));
-    }
+    const busy = isPageBusy(lastResp, Boolean(lastResp));
+    const needsLogin = detectNeedsLogin(inputFound);
     return {
       ready: inputFound,
       readyState: document.readyState || 'complete',
@@ -442,108 +624,12 @@ export function buildReadResponseScript(baselineCount, baselineIds = [], baselin
     const baselineIdSet = new Set(baselineIdList);
     const baselineHeadList = ${JSON.stringify(Array.isArray(baselineTextHeads) ? baselineTextHeads.filter((s) => typeof s === 'string' && s.length >= 16) : [])};
     ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_IS_BUSY_PREAMBLE}
     ${DOM_IS_NOISE_EL_PREAMBLE}
     ${DOM_GET_RESP_ID_PREAMBLE}
-    const extractCleanText = (root) => {
-      if (!root) return '';
-      if (!root.childNodes || root.childNodes.length === 0) {
-        return String(root.innerText || root.textContent || '').trim();
-      }
-      const walk = (node) => {
-        if (!node) return '';
-        if (node.nodeType === 3) return String(node.nodeValue || '');
-        if (node.nodeType !== 1) return '';
-        if (isNoiseEl(node)) return '';
-        const tag = String(node.tagName || '').toUpperCase();
-        if (tag === 'BR') return '\\n';
-        if (tag === 'CODE-BLOCK' || tag === 'PRE') {
-          let lang = '';
-          if (tag === 'CODE-BLOCK' && typeof node.querySelector === 'function') {
-            const deco = node.querySelector('.code-block-decoration span, .header span');
-            const rawLang = deco ? String(deco.textContent || '').trim() : '';
-            if (rawLang && rawLang.length <= 24 && !/copy|复制/i.test(rawLang)) lang = rawLang;
-          }
-          const codeEl = typeof node.querySelector === 'function' ? (node.querySelector('pre code') || node.querySelector('code') || node.querySelector('pre')) : null;
-          const codeText = String((codeEl ? codeEl.textContent : node.textContent) || '').replace(/^\\n+|\\n+$/g, '');
-          return '\\n\`\`\`' + lang + '\\n' + codeText + '\\n\`\`\`\\n';
-        }
-        if (tag === 'CODE') {
-          const t = String(node.textContent || '');
-          return t.includes('\`') ? t : ('\`' + t + '\`');
-        }
-        if (tag === 'HR') return '\\n---\\n\\n';
-        if (tag === 'TABLE') {
-          const rowEls = typeof node.querySelectorAll === 'function' ? Array.from(node.querySelectorAll('tr')) : [];
-          if (rowEls.length > 0) {
-            const mdRows = [];
-            for (const tr of rowEls) {
-              const cells = Array.from(tr.childNodes || [])
-                .filter((c) => c && c.nodeType === 1 && (String(c.tagName || '').toUpperCase() === 'TH' || String(c.tagName || '').toUpperCase() === 'TD'))
-                .map((c) => walk(c).replace(/\\s+/g, ' ').replace(/\\|/g, '\\\\|').trim());
-              if (cells.length > 0) mdRows.push(cells);
-            }
-            if (mdRows.length > 0) {
-              const colCount = Math.max(...mdRows.map((r) => r.length));
-              const padRow = (r) => '| ' + Array.from({ length: colCount }, (_, i) => r[i] || '').join(' | ') + ' |';
-              const lines = [
-                padRow(mdRows[0]),
-                '| ' + Array.from({ length: colCount }, () => '---').join(' | ') + ' |',
-                ...mdRows.slice(1).map(padRow),
-              ];
-              return '\\n' + lines.join('\\n') + '\\n\\n';
-            }
-          }
-        }
-        const inner = Array.from(node.childNodes || []).map(walk).join('');
-        if (tag === 'STRONG' || tag === 'B') {
-          const t = inner.trim();
-          return t ? ('**' + t + '**') : '';
-        }
-        if (tag === 'EM' || tag === 'I') {
-          const t = inner.trim();
-          return t ? ('*' + t + '*') : '';
-        }
-        if (tag === 'A' && typeof node.getAttribute === 'function') {
-          const href = String(node.getAttribute('href') || '').trim();
-          const label = inner.trim();
-          if (href && /^https?:\\/\\//i.test(href) && label && label !== href) {
-            return '[' + label + '](' + href + ')';
-          }
-          return label || href;
-        }
-        if (/^H[1-6]$/.test(tag)) {
-          const level = Number(tag.slice(1)) || 1;
-          return '\\n' + '#'.repeat(level) + ' ' + inner.trim() + '\\n\\n';
-        }
-        if (tag === 'LI') {
-          const cleaned = inner.trim();
-          if (!cleaned) return '';
-          const parentTag = node.parentElement ? String(node.parentElement.tagName || '').toUpperCase() : '';
-          if (parentTag === 'OL' && node.parentElement && Array.isArray(node.parentElement.childNodes)) {
-            let idx = 0;
-            for (const sib of node.parentElement.childNodes) {
-              if (sib && sib.nodeType === 1 && String(sib.tagName || '').toUpperCase() === 'LI') {
-                idx += 1;
-                if (sib === node) break;
-              }
-            }
-            return (idx || 1) + '. ' + cleaned + '\\n';
-          }
-          return '- ' + cleaned + '\\n';
-        }
-        if (tag === 'BLOCKQUOTE') {
-          const trimmed = inner.trim();
-          if (!trimmed) return '';
-          return trimmed.split('\\n').map((l) => (l.trim() ? ('> ' + l) : '>')).join('\\n') + '\\n\\n';
-        }
-        if (tag === 'P' || tag === 'DIV' || tag === 'UL' || tag === 'OL') {
-          const trimmed = inner.trim();
-          return trimmed ? (trimmed + '\\n\\n') : '';
-        }
-        return inner;
-      };
-      return walk(root).replace(/\\n{3,}/g, '\\n\\n').trim();
-    };
+    ${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_BODY_PANELS_PREAMBLE}
     const extractThoughtsText = (thoughtRoot) => {
       if (!thoughtRoot) return '';
       const headerRe = /^(show thinking|hide thinking|thinking|thought process|显示思路|隐藏思路|思考过程|正在思考)$/i;
@@ -579,13 +665,7 @@ export function buildReadResponseScript(baselineCount, baselineIds = [], baselin
     const hasNew = (baselineIdSet.size > 0 && lastId)
       ? !baselineIdSet.has(lastId)
       : (count > ${Number(baselineCount) || 0});
-    let busy = globalBusySels.some((sel) => isVisible(document.querySelector(sel)));
-    if (!busy && hasNew && nodes.length > 0) {
-      const lastNode = nodes[nodes.length - 1];
-      if (lastNode && typeof lastNode.querySelector === 'function') {
-        busy = lastRespBusySels.some((sel) => isVisible(lastNode.querySelector(sel)));
-      }
-    }
+    const busy = isPageBusy(lastNodeCandidate, Boolean(hasNew && lastNodeCandidate));
     let text = '';
     let thoughts = '';
     if (hasNew && nodes.length > 0) {
@@ -593,15 +673,6 @@ export function buildReadResponseScript(baselineCount, baselineIds = [], baselin
       const thoughtEl = typeof last.querySelector === 'function'
         ? last.querySelector('thinking-overlay, model-thoughts, .thoughts-container, .thoughts-content')
         : null;
-      const isInsideEl = (node, ancestor) => {
-        if (!node || !ancestor) return false;
-        let cur = node;
-        while (cur) {
-          if (cur === ancestor) return true;
-          cur = cur.parentElement;
-        }
-        return false;
-      };
       if (thoughtEl) {
         thoughts = extractThoughtsText(thoughtEl);
       }
@@ -609,34 +680,8 @@ export function buildReadResponseScript(baselineCount, baselineIds = [], baselin
         thoughtEl ||
         (typeof last.querySelector === 'function' && last.querySelector('message-content, .markdown-main-panel'))
       );
-      let bodyEl = null;
-      for (const bsel of bodySels) {
-        if (bsel === '.response-content' && hasStructuredContainer) continue;
-        const candidates = Array.from(last.querySelectorAll ? last.querySelectorAll(bsel) : [last.querySelector(bsel)].filter(Boolean));
-        for (const candidate of candidates) {
-          if (!candidate) continue;
-          if (thoughtEl && isInsideEl(candidate, thoughtEl)) continue;
-          if (typeof candidate.closest === 'function') {
-            try {
-              if (candidate.closest(noiseAncestorSel)) continue;
-            } catch (_) {}
-          }
-          // Skip off-screen / virtualized / hidden recycled DOM nodes whose rendered innerText is empty
-          if (typeof candidate.innerText === 'string' && !candidate.innerText.trim()) continue;
-          const extracted = extractCleanText(candidate);
-          if (extracted) {
-            bodyEl = candidate;
-            text = extracted;
-            break;
-          }
-        }
-        if (bodyEl) break;
-      }
-      if (!bodyEl && !hasStructuredContainer) {
-        if (typeof last.innerText !== 'string' || last.innerText.trim()) {
-          text = extractCleanText(last);
-        }
-      }
+      const bodyRes = extractBodyPanels(last, thoughtEl, hasStructuredContainer, { skipEmptyInnerText: true });
+      text = bodyRes.text || '';
       if (text && thoughts && text === thoughts) {
         text = '';
       }
@@ -662,7 +707,7 @@ export function buildReadResponseScript(baselineCount, baselineIds = [], baselin
         }
       }
     }
-    return { count, hasNew, text, thoughts, busy, pageError, href: window.location.href, title: document.title };
+    return { count, hasNew, containerId: lastId, text, thoughts, busy, pageError, href: window.location.href, title: document.title };
   })()`;
 }
 
@@ -809,8 +854,11 @@ export function buildClickModelOptionScript(targetLabel, targetModeId = '') {
     ${DOM_IS_VISIBLE_PREAMBLE}
     ${DOM_PARSE_MODEL_ITEM_PREAMBLE}
     if (targetModeId && !/^upsell_/i.test(targetModeId)) {
+      const escapedModeId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(targetModeId)
+        : targetModeId.replace(/([\\\\"\\[\\]'=])/g, '\\\\$1');
       const byId = typeof document.querySelector === 'function'
-        ? document.querySelector('[data-mode-id=' + JSON.stringify(targetModeId) + ']')
+        ? document.querySelector('[data-mode-id="' + escapedModeId + '"]')
         : null;
       if (byId && isVisible(byId)) {
         byId.click();

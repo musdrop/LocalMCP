@@ -2,6 +2,6 @@
   "meta": {
     "title": "DSH 原生 Gemini Web 会话",
     "description": "将 Gemini 网页端原生融入 DSH 会话：1:1 绑定网页对话、双向同步上下文、原生上传图片、动态发现网页模型，并内置会话工具桥接 MCP 实时回显工具调用。",
-    "detail": "docs/DETAIL.md"
+    "detail": "docs/DETAIL.zh.md"
   }
 }

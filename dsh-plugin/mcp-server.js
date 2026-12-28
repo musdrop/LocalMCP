@@ -6,7 +6,49 @@ import http from 'node:http';
 
 export const BRIDGE_VERSION = '0.3.0';
 const PROTOCOL_VERSION = '2025-06-18';
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_SESSIONS = 500;
+const LOOPBACK_HOST_NAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function isLoopbackHostHeader(hostHeader) {
+  if (typeof hostHeader !== 'string') return false;
+  const raw = hostHeader.trim().toLowerCase();
+  if (!raw) return false;
+  let host = '';
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx === -1) return false;
+    host = raw.slice(0, closeIdx + 1);
+    const rest = raw.slice(closeIdx + 1);
+    if (rest && !/^:\d+$/.test(rest)) return false;
+  } else {
+    const colonIdx = raw.indexOf(':');
+    if (colonIdx !== -1) {
+      if (raw.indexOf(':', colonIdx + 1) !== -1) return false;
+      host = raw.slice(0, colonIdx);
+      if (!/^\d+$/.test(raw.slice(colonIdx + 1))) return false;
+    } else {
+      host = raw;
+    }
+  }
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+}
+
+function isLoopbackOriginHeader(originHeader) {
+  if (originHeader === undefined) return true;
+  if (typeof originHeader !== 'string') return false;
+  const raw = originHeader.trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return LOOPBACK_HOST_NAMES.has(parsed.hostname.toLowerCase());
+  } catch (_) {
+    return false;
+  }
+}
 
 function safeTokenEqual(provided, expected) {
   if (typeof provided !== 'string' || typeof expected !== 'string') return false;
@@ -95,9 +137,48 @@ export function createSessionMcpHttpServer(options = {}) {
     : () => 1;
 
   const sessions = new Map();
-  const statelessSession = { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName: '' };
+  const statelessSession = { createdAt: Date.now(), seenEpoch: getCatalogEpoch() };
   let server = null;
   let activePort = 0;
+
+  function pruneExpiredSessions(now = Date.now()) {
+    for (const [id, entry] of sessions.entries()) {
+      const lastSeen = (entry && typeof entry.lastSeenAt === 'number') ? entry.lastSeenAt : ((entry && entry.createdAt) || 0);
+      if ((now - lastSeen) > SESSION_TTL_MS) {
+        sessions.delete(id);
+      }
+    }
+  }
+
+  function upsertSession(sid, entry) {
+    const now = Date.now();
+    pruneExpiredSessions(now);
+    if (!sessions.has(sid)) {
+      while (sessions.size >= MAX_SESSIONS) {
+        let oldestId = null;
+        let oldestSeen = Infinity;
+        for (const [id, existing] of sessions.entries()) {
+          const lastSeen = (existing && typeof existing.lastSeenAt === 'number') ? existing.lastSeenAt : ((existing && existing.createdAt) || 0);
+          if (lastSeen < oldestSeen) {
+            oldestSeen = lastSeen;
+            oldestId = id;
+          }
+        }
+        if (oldestId === null) break;
+        sessions.delete(oldestId);
+      }
+    }
+    const next = { ...entry, lastSeenAt: now };
+    sessions.set(sid, next);
+    return next;
+  }
+
+  function touchSession(sid) {
+    if (!sid || !sessions.has(sid)) return null;
+    const sess = sessions.get(sid);
+    sess.lastSeenAt = Date.now();
+    return sess;
+  }
 
   function checkAuth(req) {
     if (!requireAuth) return true;
@@ -121,6 +202,7 @@ export function createSessionMcpHttpServer(options = {}) {
     }
 
     if (method === 'notifications/initialized' || (!hasId && method.startsWith('notifications/'))) {
+      touchSession(reqSessionId);
       res.writeHead(202, reqSessionId ? { 'Mcp-Session-Id': reqSessionId } : {});
       res.end();
       return;
@@ -131,17 +213,17 @@ export function createSessionMcpHttpServer(options = {}) {
       const clientName = (params.clientInfo && typeof params.clientInfo.name === 'string' && params.clientInfo.name.trim())
         ? params.clientInfo.name.trim()
         : '';
-      if (clientName) statelessSession.clientName = clientName;
-      sessions.set(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName });
+      upsertSession(sid, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName });
       const instructions = getInstructions();
-      const reqVersion = typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
-        ? params.protocolVersion.trim()
+      const requestedVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion.trim() : '';
+      const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+        ? requestedVersion
         : PROTOCOL_VERSION;
       writeJson(res, 200, {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: reqVersion,
+          protocolVersion: negotiatedVersion,
           capabilities: { tools: { listChanged: true } },
           serverInfo: getServerInfo(),
           ...(typeof instructions === 'string' && instructions.trim() ? { instructions } : {}),
@@ -151,6 +233,7 @@ export function createSessionMcpHttpServer(options = {}) {
     }
 
     const sessionHeaders = reqSessionId ? { 'Mcp-Session-Id': reqSessionId } : {};
+    touchSession(reqSessionId);
 
     if (method === 'ping') {
       writeJson(res, 200, { jsonrpc: '2.0', id, result: {} }, sessionHeaders);
@@ -186,10 +269,9 @@ export function createSessionMcpHttpServer(options = {}) {
       try {
         let sessObj = statelessSession;
         if (reqSessionId) {
-          if (!sessions.has(reqSessionId)) {
-            sessions.set(reqSessionId, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName: '' });
-          }
-          sessObj = sessions.get(reqSessionId);
+          sessObj = sessions.has(reqSessionId)
+            ? touchSession(reqSessionId)
+            : upsertSession(reqSessionId, { createdAt: Date.now(), seenEpoch: getCatalogEpoch(), clientName: '' });
         }
         const result = await executeTool(toolName, toolArgs, {
           signal: ac.signal,
@@ -250,21 +332,31 @@ export function createSessionMcpHttpServer(options = {}) {
     if (server) return { host: '127.0.0.1', port: activePort, url: `http://127.0.0.1:${activePort}/mcp` };
     const httpServer = http.createServer(async (req, res) => {
       try {
+        if (!isLoopbackHostHeader(req.headers.host)) {
+          writeJson(res, 403, { jsonrpc: '2.0', id: null, error: { code: -32003, message: 'Forbidden: non-loopback Host header' } });
+          return;
+        }
+        if (!isLoopbackOriginHeader(req.headers.origin)) {
+          writeJson(res, 403, { jsonrpc: '2.0', id: null, error: { code: -32003, message: 'Forbidden: non-loopback Origin header' } });
+          return;
+        }
+
         const pathname = (req.url || '/').split('?')[0];
         const method = (req.method || 'GET').toUpperCase();
 
         if (pathname === '/health' || pathname === '/health/') {
           if (method !== 'GET') {
-            writeJson(res, 405, { ok: false, error: 'Use GET /health' }, { Allow: 'GET' });
+            writeJson(res, 405, { ok: false, error: 'Use GET /health' }, { Allow: 'GET', Vary: 'Authorization' });
             return;
           }
-          const meta = getHealthMeta() || {};
+          const authenticated = !requireAuth || checkAuth(req);
+          const meta = getHealthMeta({ authenticated }) || {};
           writeJson(res, 200, {
             ok: true,
             ...getServerInfo(),
             requireAuth,
             ...meta,
-          });
+          }, { Vary: 'Authorization' });
           return;
         }
 
@@ -297,6 +389,12 @@ export function createSessionMcpHttpServer(options = {}) {
 
         if (method !== 'POST') {
           writeJson(res, 405, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Method not allowed' } }, { Allow: 'POST, DELETE' });
+          return;
+        }
+
+        const contentType = req.headers['content-type'];
+        if (contentType !== undefined && (typeof contentType !== 'string' || !contentType.toLowerCase().includes('application/json'))) {
+          writeJson(res, 415, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Unsupported Media Type: expected application/json' } });
           return;
         }
 
