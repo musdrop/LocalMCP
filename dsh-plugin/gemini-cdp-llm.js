@@ -190,6 +190,7 @@ export function createGeminiCdpLlmAdapter({
   getDshConversationTurns = null,
   resolveAttachmentPath = null,
   onModelsUpdated = null,
+  onBindingCommitted = null,
   getRuntimeSettings = null,
   auxiliaryTabFallback = process.env.LOCALMCP_CDP_AUX_TAB === '1',
   fetchImpl = globalThis.fetch,
@@ -1514,6 +1515,7 @@ export function createGeminiCdpLlmAdapter({
           const { tab, client, cdpSessionId } = targetHandle;
           turn = {
             sessionId,
+            sessionAlias,
             signal,
             hasTools,
             binding,
@@ -1913,11 +1915,12 @@ export function createGeminiCdpLlmAdapter({
           const dshPairCount = typeof getDshConversationTurns === 'function'
             ? ((await Promise.resolve(getDshConversationTurns(sessionId)).catch(() => [])) || []).length + (finalText ? 1 : 0)
             : Math.ceil(syncedCount / 2);
-          commitCompletedDshTurn(bindingStore, sessionId, {
+          const committed = commitCompletedDshTurn(bindingStore, sessionId, {
             binding: turn.binding,
             chatUrl: nextChatUrl,
             tabId: turn.tab.id,
             title: turn.latestTitle,
+            alias: turn.sessionAlias || (turn.binding && turn.binding.alias) || '',
             systemHash: turn.systemHash,
             latestUserText,
             finalText: finalText || '',
@@ -1927,6 +1930,9 @@ export function createGeminiCdpLlmAdapter({
             dshPairCount,
             syncedCount,
           });
+          if (typeof onBindingCommitted === 'function') {
+            try { onBindingCommitted(sessionId, committed); } catch (_) { /* non-fatal host callback */ }
+          }
         }
 
         yield { type: 'finish', reason: { kind: 'stop' } };

@@ -365,6 +365,11 @@ export function apply(ctx, config = {}) {
     if (summary && summary.sessionId && typeof summary.updatedAt === 'number') {
       runtime.recordSessionActivity(summary.sessionId, summary.updatedAt);
     }
+    if (summary && summary.sessionId) scheduleAutoPull(summary.sessionId, 1500);
+  });
+  ctx.on('agent/created', (payload) => {
+    const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
+    if (sid) scheduleAutoPull(sid, 1200);
   });
 
   // Zero-regex Host-level classification of main AgentLoop turns vs plugin auxiliary calls:
@@ -421,6 +426,9 @@ export function apply(ctx, config = {}) {
     ? path.resolve(config.geminiBindingsFile)
     : (runtime.stateFile ? path.join(path.dirname(runtime.stateFile), 'localmcp-gemini-cdp-bindings.json') : undefined);
   const geminiBindingStore = createGeminiBindingStore({ stateFile: geminiBindingsFile });
+  // Tool exposure is driven by Gemini Web chat bindings: attach the persistent binding store
+  // to the session pool so active/dormant rows and MCP tools derive from it automatically.
+  runtime.setBindingStore(geminiBindingStore);
 
   const emitModelsUpdated = () => {
     try {
@@ -496,6 +504,7 @@ export function apply(ctx, config = {}) {
     getAuxiliaryRouting: getAuxRoutingConfig,
     getRuntimeSettings,
     onModelsUpdated: emitModelsUpdated,
+    onBindingCommitted: () => { runtime.refreshPool(); },
     getDshConversationTurns,
     isSessionBusy: isSessionTurnOpen,
     onWebTurnsPulled: appendWebTurnsToDshSession,
@@ -513,10 +522,7 @@ export function apply(ctx, config = {}) {
       } catch (_) { /* ignore */ }
       return '';
     },
-    ensureSessionExposed: (sessionId) => {
-      const st = runtime.exposeSession(sessionId, { makeDefault: false });
-      return st.exposedSessions.find((s) => s.sessionId === String(sessionId)) || null;
-    },
+    ensureSessionExposed: (sessionId) => runtime.ensureSessionExposed(sessionId),
     isMainRequest: (options) => {
       if (isDeepFrozenLoopRequest(options)) {
         seenFrozenLoopRequest = true;
@@ -528,6 +534,44 @@ export function apply(ctx, config = {}) {
     },
     routeAuxiliary: routeAuxiliaryToApiModel,
   });
+
+  // When a bound session is entered again (agent created / session became visible), quietly pull
+  // web-only conversation updates once. Diverged or busy sessions are left for explicit user action.
+  const autoPullTimers = new Map();
+  const autoPullAttemptAt = new Map();
+  function scheduleAutoPull(sessionId, delayMs = 1500) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return;
+    let binding = null;
+    try { binding = geminiBindingStore.get(sid); } catch (_) { binding = null; }
+    if (!binding || !binding.chatUrl) return;
+    if (geminiAdapter.hasActiveTurn(sid)) return;
+    if (autoPullTimers.has(sid)) return;
+    const now = Date.now();
+    if ((now - (autoPullAttemptAt.get(sid) || 0)) < 5000) return;
+    autoPullAttemptAt.set(sid, now);
+    const timer = setTimeout(() => {
+      autoPullTimers.delete(sid);
+      let current = null;
+      try { current = geminiBindingStore.get(sid); } catch (_) { current = null; }
+      if (!current || !current.chatUrl || geminiAdapter.hasActiveTurn(sid)) return;
+      Promise.resolve(geminiAdapter.syncSessionFromWeb(sid, { mode: 'auto_pull' }))
+        .then((res) => {
+          if (res && res.pulledCount > 0) {
+            runtime.refreshPool();
+            ctx.logger?.info?.(`[gemini] Auto-pulled ${res.pulledCount} web turn(s) for session ${sid}.`);
+          }
+        })
+        .catch(() => { /* quiet background sync */ });
+    }, delayMs);
+    timer.unref?.();
+    autoPullTimers.set(sid, timer);
+  }
+  ctx.effect(() => () => {
+    for (const timer of autoPullTimers.values()) clearTimeout(timer);
+    autoPullTimers.clear();
+    autoPullAttemptAt.clear();
+  }, 'gemini: auto-pull-on-return timers');
 
   // Real-time native echo/replay of MCP tool calls back into the active DSH Gemini Web CDP turn:
   // 1. The instant a proxied DSH tool starts via LocalMCP, notify geminiAdapter with its live
@@ -557,6 +601,7 @@ export function apply(ctx, config = {}) {
       clearStepActive(sid);
       geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       scheduleFlushDeferredWebTurns(sid);
+      runtime.releaseProvisionalSession(sid);
     }
   });
   ctx.on('agent/status', ({ agent, status }) => {
@@ -565,11 +610,15 @@ export function apply(ctx, config = {}) {
       clearStepActive(sid);
       geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       scheduleFlushDeferredWebTurns(sid);
+      runtime.releaseProvisionalSession(sid);
     }
   });
   ctx.on('agent/error', (payload) => {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
-    if (sid) clearStepActive(sid);
+    if (sid) {
+      clearStepActive(sid);
+      runtime.releaseProvisionalSession(sid);
+    }
   });
   ctx.on('agent/disposed', ({ agent }) => {
     runtime.handleAgentDisposed(agent);
@@ -577,6 +626,7 @@ export function apply(ctx, config = {}) {
       clearStepActive(String(agent.id));
       writer.clearSession(String(agent.id));
       geminiAdapter.disposeActiveTurn(agent.id).catch(() => {});
+      runtime.releaseProvisionalSession(String(agent.id));
     }
   });
   ctx.on('workspace/session-deleted', (req) => {
@@ -623,48 +673,40 @@ export function apply(ctx, config = {}) {
     const connectorHint = '请将 Gemini Web 中的连接器命名为 LocalMCP。搭配 LocalMCP 网关时，可在网关后台自动导入本机桥接凭据。';
     const command = {
       name: 'gemini',
-      description: '管理 DSH 原生 Gemini Web 会话与会话工具桥接 MCP（status / bind / add / default / unbind / clear / token / rotate / cdp）',
-      input: { hint: '[status|bind|add|default|unbind|clear|token|rotate|cdp]' },
+      description: '管理 DSH 原生 Gemini Web 会话与会话工具桥接 MCP（status / unbind / token / rotate / cdp）',
+      input: { hint: '[status|unbind|token|rotate|cdp]' },
       handler: async ({ agent, rawInput }) => {
         const parts = String(rawInput || '').trim().split(/\s+/).filter(Boolean);
         const sub = (parts[0] || 'status').toLowerCase();
         const extra = parts[1] || '';
 
-        if (sub === 'bind' || sub === 'expose') {
-          const st = runtime.exposeSession(agent.id, { makeDefault: true, alias: extra });
-          const me = st.exposedSessions.find((s) => s.sessionId === String(agent.id));
+        if (sub === 'bind' || sub === 'expose' || sub === 'add' || sub === 'default') {
           return {
             kind: 'success',
-            text: `已将当前 DSH 会话接入工具桥接会话并设为默认（别名：${me ? me.alias : agent.id}${me && me.cwd ? ` · ${me.cwd}` : ''}），当前共桥接 ${st.exposedCount} 个会话、暴露 ${st.toolCount} 个工具。\nMCP 地址：${st.url}`,
-          };
-        }
-        if (sub === 'add') {
-          const st = runtime.exposeSession(agent.id, { makeDefault: false, alias: extra });
-          const me = st.exposedSessions.find((s) => s.sessionId === String(agent.id));
-          return {
-            kind: 'success',
-            text: `已将当前 DSH 会话加入工具桥接会话（别名：${me ? me.alias : agent.id}，默认会话：${st.defaultAlias || '无'}，共 ${st.exposedCount} 个会话）。`,
-          };
-        }
-        if (sub === 'default') {
-          const st = runtime.setDefaultSession(agent.id);
-          return {
-            kind: 'success',
-            text: `已将当前 DSH 会话设为默认目标（别名：${st.defaultAlias}）。`,
+            text: '工具暴露已自动跟随「DSH 会话 ↔ Gemini 网页对话」绑定，无需手动接入、移出或设置默认目标。请在当前会话选择 Gemini Web 模型并发送消息；绑定成功后网页端即可调用本会话工具，后续切换其他模型也不受影响。使用 /gemini status 可查看活跃与休眠会话。',
           };
         }
         if (sub === 'unbind' || sub === 'remove' || sub === 'stop' || sub === 'pause') {
-          const st = runtime.removeSession(agent.id);
+          const sid = agent && agent.id ? String(agent.id) : '';
+          if (!sid) {
+            return { kind: 'error', text: '无法确定当前 DSH 会话。' };
+          }
+          writer.clearSession(sid);
+          await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
+          const removed = geminiBindingStore.delete(sid);
+          runtime.refreshPool();
           return {
             kind: 'success',
-            text: st.exposedCount > 0
-              ? `已将当前会话移出工具桥接会话（剩余 ${st.exposedCount} 个桥接会话，当前默认：${st.defaultAlias}）。`
-              : '已移出当前会话，工具桥接会话已清空并暂停对外暴露。需要恢复时运行 /gemini bind。',
+            text: removed
+              ? '已解除当前 DSH 会话与 Gemini 网页对话的绑定，对应工具已随绑定自动移出；下次使用 Gemini Web 发消息时会自动新建网页对话并重新接入。'
+              : '当前 DSH 会话尚未绑定 Gemini 网页对话，没有需要移出的工具。',
           };
         }
         if (sub === 'clear') {
-          runtime.clearExposed();
-          return { kind: 'success', text: '已清空所有共享会话并暂停向外部 MCP 暴露工具。' };
+          return {
+            kind: 'success',
+            text: '工具暴露已自动跟随网页对话绑定，无需手动清空。如需断开，请点击「新网页对话」或运行 /gemini unbind 解除对应会话的绑定。',
+          };
         }
         if (sub === 'token') {
           return {
@@ -708,6 +750,7 @@ export function apply(ctx, config = {}) {
               await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
             }
             const removed = geminiBindingStore.delete(agent && agent.id);
+            runtime.refreshPool();
             return {
               kind: 'success',
               text: removed
@@ -747,6 +790,7 @@ export function apply(ctx, config = {}) {
               }
               if (res.status === 'rebound_fresh') {
                 if (agent && agent.id) writer.clearSession(String(agent.id));
+                runtime.refreshPool();
                 return { kind: 'success', text: '已重置当前会话的网页绑定。' };
               }
               return {
@@ -845,16 +889,21 @@ export function apply(ctx, config = {}) {
         const binding = agent ? geminiBindingStore.get(agent.id) : null;
         const sessionLines = st.exposedSessions.length > 0
           ? st.exposedSessions.map((s) => `  - ${s.alias} (#${s.shortId})${s.isDefault ? '（默认）' : ''} · ${s.cwd || '(无目录)'}${s.remoteHost ? ` [远程:${s.remoteHost}]` : ''} · ${s.toolCount} 工具`)
-          : ['  （暂无已接入会话，运行 /gemini bind 接入当前会话）'];
+          : ['  （暂无活跃会话；选择 Gemini Web 模型发消息绑定后会自动出现）'];
+        const dormantLine = st.dormantCount > 0
+          ? [`休眠会话：${st.dormantCount} 个（仍可由网页端按历史绑定别名唤醒，不计入活跃列表）`]
+          : [];
         return {
           kind: 'success',
           text: [
             `会话工具桥接 MCP：${st.listening ? '运行中' : `未监听（${st.serverError || '启动中'}）`}`,
             `MCP 地址：${st.url}`,
             `Bearer Token：${st.tokenPreview}（输入 /gemini token 查看完整令牌）`,
-            `已接入共享会话（${st.exposedCount}）：`,
+            `活跃会话（${st.exposedCount}）：`,
             ...sessionLines,
+            ...dormantLine,
             `DSH 原生 Gemini Web 会话：${binding && binding.chatUrl ? binding.chatUrl : '未绑定（输入 /gemini cdp 检查浏览器连接）'}`,
+            '工具暴露自动跟随网页对话绑定，无需手动接入或移出；切换其他模型不会断开。',
             `对外暴露工具总数：${st.toolCount}`,
           ].join('\n'),
         };
@@ -937,12 +986,14 @@ export function apply(ctx, config = {}) {
         bindings[b.sessionId] = {
           chatUrl: b.chatUrl || '',
           title: b.title || '',
+          alias: b.alias || '',
           updatedAt: b.updatedAt || '',
           diverged: realDiverged,
           divergence: realDiverged ? div : null,
           webTurnCount: (ledger && ledger.watermark && ledger.watermark.webTurnCount) || 0,
           dshTurnCount: (ledger && ledger.watermark && ledger.watermark.dshTurnCount) || 0,
           lastSyncedAt: (ledger && ledger.lastSyncedAt) || '',
+          exposure: runtime.getExposureState(b.sessionId),
         };
       }
     }
@@ -1064,6 +1115,8 @@ export function apply(ctx, config = {}) {
       writer.clearSession(sid);
       if (sid) await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       const removed = geminiBindingStore.delete(sid);
+      if (sid) runtime.removeSession(sid);
+      else runtime.refreshPool();
       return {
         ...(await buildUiStateAsync({ forceProbe: false })),
         cdpAction: {
@@ -1087,6 +1140,7 @@ export function apply(ctx, config = {}) {
       const mode = (request && typeof request.mode === 'string') ? request.mode : 'pull';
       const syncRes = await geminiAdapter.syncSessionFromWeb(sid, { mode });
       if (syncRes.status === 'rebound_fresh') writer.clearSession(sid);
+      runtime.refreshPool();
       return {
         ...(await buildUiStateAsync({ forceProbe: true })),
         cdpAction: {

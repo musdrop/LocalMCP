@@ -304,6 +304,7 @@ export function commitPulledWebTurns(bindingStore, sessionId, binding, rec, {
     : (nextDshTurnCount * 2);
   const updated = bindingStore.set(sessionId, {
     syncLedger: nextLedger,
+    lastActiveAt: Date.now(),
     ...(pulledCount > 0 ? { lastSyncedCount: nextSyncedCount } : {}),
   });
   return { binding: updated, ledger: nextLedger, resolvedDiverged };
@@ -317,6 +318,7 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
   chatUrl,
   tabId,
   title,
+  alias = '',
   systemHash = '',
   latestUserText = '',
   finalText = '',
@@ -333,6 +335,10 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
     ? prevLedger.watermark.webTurnCount
     : 0;
   const now = Date.now();
+  const nextAlias = typeof alias === 'string' && alias.trim() ? alias.trim() : '';
+  const createdAt = Number.isFinite(curBinding.createdAt) && curBinding.createdAt > 0
+    ? curBinding.createdAt
+    : now;
   const rawExtras = (Array.isArray(extraEntries) ? extraEntries : [])
     .filter((e) => e && typeof e === 'object');
   const rawWebIdx = Number.isInteger(webTurnIdx) ? webTurnIdx : 0;
@@ -377,6 +383,9 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
     chatUrl,
     tabId,
     title,
+    ...(nextAlias ? { alias: nextAlias } : {}),
+    createdAt,
+    lastActiveAt: now,
     lastSyncedCount: syncedCount,
     ...(systemHash ? { lastSystemHash: systemHash } : {}),
     syncLedger: {

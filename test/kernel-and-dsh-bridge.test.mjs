@@ -22,6 +22,11 @@ import {
   createWebTurnWriter,
 } from '../dsh-plugin/index.js';
 import {
+  DEFAULT_BINDING_EXPIRE_MS,
+  DEFAULT_DORMANT_AFTER_MS,
+  DEFAULT_MAX_ACTIVE_SESSIONS,
+} from '../dsh-plugin/bridge/session-pool.js';
+import {
   BRIDGE_REMOTE_INVOCATIONS,
   BRIDGE_RPC_METHODS,
   PACKAGE_NAME,
@@ -3633,6 +3638,13 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
   assert.doesNotMatch(clientSrc, /\bsetInterval\s*\(/);
   assert.doesNotMatch(clientSrc, /autoExposeTools|excludedTools|lmcp-quick-add|lmcp-add-chip/);
   assert.doesNotMatch(clientSrc, /选模型发消息即自动接入/);
+  // Binding-driven exposure: no manual attach/remove/default/rename/clear buttons; show native-model hint & auto-management copy.
+  assert.doesNotMatch(clientSrc, /f\.(exposeSession|removeSession|setDefaultSession|renameSessionAlias|clearExposed)\(/);
+  assert.doesNotMatch(clientSrc, /t\('exposeCurrentSession'\)|t\('setAsDefault'\)|t\('remove'\)|t\('clearAll'\)/);
+  assert.match(clientSrc, /t\('headerBoundNativeStatus'\)/);
+  assert.match(clientSrc, /t\('boundNativeHint'\)/);
+  assert.match(clientSrc, /t\('autoExposureHint'\)/);
+  assert.match(clientSrc, /t\('dormantCountHint'/);
 
   const cssMatch = clientSrc.match(/const WIDGET_CSS = `([\s\S]*?)`;/);
   assert.ok(cssMatch, 'client.js must define WIDGET_CSS');
@@ -3681,6 +3693,9 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
   const enKeys = Object.keys(dicts.en || {}).sort();
   assert.ok(zhKeys.length > 100);
   assert.deepEqual(zhKeys, enKeys, 'zh and en locale dictionaries must have identical keys');
+  for (const k of ['headerBoundNativeStatus', 'boundNativeHint', 'dockBoundNativeStatus', 'autoExposureHint', 'dormantCountHint']) {
+    assert.ok(dicts.zh[k] && dicts.en[k], `locale key ${k} must exist in both zh and en`);
+  }
 
   // 3. Apply Host plugin with mock ctx and verify remote service methods + /gemini & /localmcp command parity
   const disposers = [];
@@ -4444,4 +4459,230 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
   });
   assert.match(builtCompacted.promptText, /<dsh-cross-model-sync\b/);
   assert.match(builtCompacted.promptText, /Claude A after compaction/);
+});
+
+test('DSH Plugin binding-driven tool exposure: 24h dormant, 30d expiry, LRU cap, explicit wake & provisional first turn', async (t) => {
+  const dir = makeTempDir('localmcp-binding-pool-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let now = 1_800_000_000_000;
+  const bindingsFile = path.join(dir, 'bindings.json');
+  const store = createGeminiBindingStore({ stateFile: bindingsFile });
+  const agents = [];
+  const agentsById = new Map();
+  const callLog = [];
+
+  for (let i = 0; i < 8; i += 1) {
+    const id = `session-bind-${i + 1}`;
+    const cwd = path.join(dir, `proj-${i + 1}`);
+    const agent = {
+      id,
+      status: 'idle',
+      session: { id, header: { cwd }, deriveMessages: () => [] },
+    };
+    agents.push(agent);
+    agentsById.set(id, agent);
+    if (i < 7) {
+      store.set(id, {
+        chatUrl: `https://gemini.google.com/app/chat-${i + 1}`,
+        title: `Chat ${i + 1}`,
+        lastActiveAt: now - (i * 1000),
+      });
+    }
+  }
+
+  const poolCtx = {
+    agents: {
+      list: () => agents,
+      get: (id) => agentsById.get(id),
+      withInitiator: (_agent, fn) => fn(),
+    },
+    tools: {
+      getAll: () => [{
+        name: 'read',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { file_path: { type: 'string' } } },
+      }],
+      execute: async ({ agent }) => {
+        callLog.push(agent.id);
+        return { results: [{ result: { isError: false, content: [{ type: 'text', text: `ok:${agent.id}` }] } }] };
+      },
+    },
+    logger: { info() {}, warn() {} },
+    get: () => undefined,
+  };
+
+  const runtime = createBridgeRuntime(poolCtx, {
+    port: 0,
+    ephemeralToken: true,
+    bindingStore: store,
+    now: () => now,
+  });
+  const info = await runtime.mcpServer.start();
+  t.after(() => runtime.mcpServer.close());
+
+  // 1. Bound sessions are classified automatically without any manual expose switch: 5 active max, 2 dormant.
+  const st1 = runtime.buildBridgeState();
+  assert.equal(st1.runtimeMode, 'binding');
+  assert.equal(st1.boundCount, 7);
+  assert.equal(st1.exposedCount, DEFAULT_MAX_ACTIVE_SESSIONS);
+  assert.equal(st1.dormantCount, 2);
+  assert.deepEqual(
+    st1.sessions.map((s) => [s.exposureState, s.exposed]),
+    [
+      ['active', true], ['active', true], ['active', true], ['active', true], ['active', true],
+      ['dormant', false], ['dormant', false], ['none', false],
+    ],
+  );
+  assert.equal(st1.exposedSessions[0].sessionId, agents[0].id);
+  assert.ok(st1.exposedSessions.every((s) => s.state === 'active' && s.dormant === false));
+  assert.deepEqual(st1.dormantSessions.map((s) => s.sessionId).sort(), [agents[5].id, agents[6].id].sort());
+  const aliases = new Map();
+  for (const agent of agents.slice(0, 7)) {
+    const persisted = store.get(agent.id);
+    assert.ok(persisted.alias && persisted.alias.length > 0);
+    aliases.set(agent.id, persisted.alias);
+  }
+  const persistedFile = JSON.parse(fs.readFileSync(bindingsFile, 'utf8'));
+  assert.equal(persistedFile.bindings[agents[0].id].alias, aliases.get(agents[0].id));
+  assert.equal(st1.defaultAlias, null, 'multiple active sessions have no implicit default target');
+
+  // Tool schema stays static across sessions (no session aliases leaked into dsh_session description).
+  const list0 = await rpcPost(info.url, runtime.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const readTool = list0.json.result.tools.find((tl) => tl.name === 'read');
+  assert.ok(readTool && readTool.inputSchema.properties.dsh_session);
+  for (const alias of aliases.values()) {
+    assert.doesNotMatch(readTool.inputSchema.properties.dsh_session.description, new RegExp(alias));
+  }
+
+  // 2. Multiple active sessions + omitted dsh_session -> explicit rejection listing candidates, zero execution.
+  const omitMulti = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'a.txt' } },
+  });
+  assert.equal(omitMulti.json.result.isError, true);
+  assert.match(omitMulti.json.result.content[0].text, /活跃的 DSH 会话/);
+  assert.match(omitMulti.json.result.content[0].text, new RegExp(aliases.get(agents[0].id)));
+  assert.equal(callLog.length, 0);
+
+  // 3. Dormant bound session stays callable by historical alias and wakes automatically.
+  const dormantAlias = aliases.get(agents[6].id);
+  const wakeCall = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'wake.txt', dsh_session: dormantAlias } },
+  });
+  assert.ok(!wakeCall.json.result.isError, JSON.stringify(wakeCall.json.result));
+  assert.equal(callLog.at(-1), agents[6].id);
+  assert.equal(store.get(agents[6].id).lastActiveAt, now);
+  const st2 = runtime.buildBridgeState();
+  assert.ok(st2.exposedSessions.some((s) => s.sessionId === agents[6].id));
+  assert.ok(st2.dormantSessions.some((s) => s.sessionId === agents[4].id), 'waking a dormant session pushes the least recent active session to dormant');
+
+  // 4. With exactly one remaining active session, omitted dsh_session routes to it.
+  for (const agent of agents.slice(0, 6)) {
+    store.set(agent.id, { lastActiveAt: now - (DEFAULT_DORMANT_AFTER_MS + 60_000) });
+  }
+  const st3 = runtime.buildBridgeState();
+  assert.equal(st3.exposedCount, 1);
+  assert.equal(st3.exposedSessions[0].sessionId, agents[6].id);
+  assert.equal(st3.defaultAlias, aliases.get(agents[6].id));
+  const beforeSingle = callLog.length;
+  const singleCall = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'single.txt' } },
+  });
+  assert.ok(!singleCall.json.result.isError);
+  assert.equal(callLog.at(-1), agents[6].id);
+  assert.equal(callLog.length, beforeSingle + 1);
+
+  // 5. After 24h without activity every binding is dormant: still listed as tools, omitted call asks for dsh_session.
+  now += DEFAULT_DORMANT_AFTER_MS + 60_000;
+  const st4 = runtime.buildBridgeState();
+  assert.equal(st4.exposedCount, 0);
+  assert.equal(st4.dormantCount, 7);
+  assert.equal(st4.defaultAlias, null);
+  const listDormant = await rpcPost(info.url, runtime.token, { jsonrpc: '2.0', id: 5, method: 'tools/list' });
+  assert.ok(listDormant.json.result.tools.some((tl) => tl.name === 'read'), 'dormant bound sessions remain callable and keep tools available');
+  const beforeDormantOmit = callLog.length;
+  const omitDormant = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'dormant.txt' } },
+  });
+  assert.equal(omitDormant.json.result.isError, true);
+  assert.match(omitDormant.json.result.content[0].text, /休眠会话/);
+  assert.equal(callLog.length, beforeDormantOmit);
+  const wakeAgain = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'again.txt', dsh_session: aliases.get(agents[6].id) } },
+  });
+  assert.ok(!wakeAgain.json.result.isError);
+  assert.equal(callLog.at(-1), agents[6].id);
+
+  // 6. More than 30 days without activity auto-unbinds the binding and removes it from the callable pool.
+  const expiredId = agents[1].id;
+  const expiredAlias = aliases.get(expiredId);
+  store.set(expiredId, { lastActiveAt: now - (DEFAULT_BINDING_EXPIRE_MS + 1000) });
+  const st5 = runtime.buildBridgeState();
+  assert.equal(store.get(expiredId), null);
+  assert.equal(st5.boundCount, 6);
+  const beforeExpiredCall = callLog.length;
+  const expiredCall = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'x.txt', dsh_session: expiredAlias } },
+  });
+  assert.equal(expiredCall.json.result.isError, true);
+  assert.match(expiredCall.json.result.content[0].text, /not currently bound|expired/i);
+  assert.equal(callLog.length, beforeExpiredCall);
+
+  // 6b. A binding with an old Gemini activity timestamp stays alive if the DSH session itself was recently used with another model.
+  const dshActiveId = agents[2].id;
+  store.set(dshActiveId, { lastActiveAt: now - (DEFAULT_BINDING_EXPIRE_MS + 5000) });
+  runtime.recordSessionActivity(dshActiveId, now);
+  const stStillFresh = runtime.buildBridgeState();
+  assert.ok(store.get(dshActiveId), 'recent DSH-native activity keeps the binding fresh and prevents 30-day expiry');
+  assert.ok(stStillFresh.boundCount >= 6);
+
+  // 7. First Gemini Web turn before binding commit uses a provisional stable alias, then releases cleanly on failure.
+  const provisionalAgent = agents[7];
+  const provisional = runtime.ensureSessionExposed(provisionalAgent.id);
+  assert.ok(provisional && provisional.alias);
+  assert.equal(store.get(provisionalAgent.id), null);
+  const st6 = runtime.buildBridgeState();
+  assert.ok(st6.exposedSessions.some((s) => s.sessionId === provisionalAgent.id));
+  const provisionalCall = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'p.txt', dsh_session: provisional.alias } },
+  });
+  assert.ok(!provisionalCall.json.result.isError);
+  assert.equal(callLog.at(-1), provisionalAgent.id);
+  assert.equal(runtime.releaseProvisionalSession(provisionalAgent.id), true);
+  const st7 = runtime.buildBridgeState();
+  assert.equal(st7.exposedSessions.some((s) => s.sessionId === provisionalAgent.id), false);
+
+  // 8. Deleting a binding (new web chat / unbind) removes the session immediately.
+  store.delete(agents[6].id);
+  runtime.refreshPool();
+  const st8 = runtime.buildBridgeState();
+  assert.equal(st8.boundCount, 5);
+  const unboundCall = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'read', arguments: { file_path: 'u.txt', dsh_session: aliases.get(agents[6].id) } },
+  });
+  assert.equal(unboundCall.json.result.isError, true);
+
+  // 9. Ledger commit persists the stable alias and activity timestamp across subsequent turns.
+  const store2 = createGeminiBindingStore({ stateFile: null });
+  const committed1 = commitCompletedDshTurn(store2, 'sess-commit', {
+    chatUrl: 'https://gemini.google.com/app/commit-1',
+    title: 'Commit chat',
+    alias: 'stable-alias',
+    dshPairCount: 1,
+    syncedCount: 2,
+    latestUserText: 'hi',
+    finalText: 'hello',
+  });
+  assert.equal(committed1.alias, 'stable-alias');
+  assert.ok(Number.isFinite(committed1.lastActiveAt) && committed1.lastActiveAt > 0);
+  const committed2 = commitCompletedDshTurn(store2, 'sess-commit', {
+    chatUrl: 'https://gemini.google.com/app/commit-1',
+    title: 'Commit chat',
+    dshPairCount: 2,
+    syncedCount: 4,
+    latestUserText: 'next',
+    finalText: 'reply',
+  });
+  assert.equal(committed2.alias, 'stable-alias');
+  assert.equal(committed2.createdAt, committed1.createdAt);
 });

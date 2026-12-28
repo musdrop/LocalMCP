@@ -115,13 +115,18 @@ window.__ModuleLoader__.load({
         headerOpenLabel: '打开 {title} 面板',
         headerHideLabel: '隐藏 {title} 面板',
         headerBoundStatus: '已绑定网页对话',
-        headerExposedStatus: '当前会话已接入工具桥接',
+        headerBoundNativeStatus: '网页对话仍关联 · 可调用本会话工具',
+        headerExposedStatus: '正在接入网页对话工具',
         headerNeedsLoginStatus: '等待登录 Gemini',
         headerDivergedStatus: '对话有分叉',
         headerBusyStatus: '网页生成中',
+        boundNativeHint: '当前使用其他模型，但网页对话仍保持关联，Gemini 网页端仍可调用本会话工具。',
+        dockBoundNativeStatus: '{title} · 网页对话仍关联',
+        autoExposureHint: '工具暴露自动跟随网页对话绑定：用 Gemini Web 发第一条消息即接入，切换其他模型不断开；删除会话或点「新网页对话」自动移出。',
+        dormantCountHint: '另有 {count} 个休眠会话，仍可由网页端按历史绑定别名自动唤醒；超过 30 天无活动会自动解绑。',
         activeSessionsTitle: '活跃会话（{count}）',
-        configSessionsTitle: '已接入工具桥接的会话（{count}）',
-        configSessionsDesc: '点击别名可原地改名，多会话共用连接器时通过 dsh_session 路由。对话内的同步、打开网页标签与分叉处理可在对话右上角按钮一键展开。',
+        configSessionsTitle: '活跃的已绑定会话（{count}）',
+        configSessionsDesc: '工具自动跟随网页对话绑定，无需手动接入或移出。多会话时网页端通过 dsh_session 选择目标，未带 dsh_session 且存在多个活跃会话时会要求显式指定。',
         clearAll: '清空全部',
         confirmClear: '确认清空？',
         refresh: '刷新',
@@ -142,7 +147,7 @@ window.__ModuleLoader__.load({
         editAliasHint: '点击修改别名',
         unknownCwd: '(未知目录)',
         toolCount: '{count} 工具',
-        emptySessions: '暂无已接入会话。在任意会话中使用 Gemini Web 模型发消息，或运行 /gemini bind 后会自动出现在这里。',
+        emptySessions: '暂无活跃会话。在任意会话中选择 Gemini Web 模型并发送消息，绑定网页对话后会自动出现在这里。',
         recentCallsTitle: '近期工具调用',
         clearCalls: '清空',
         clearCallsNotice: '已清空记录',
@@ -290,13 +295,18 @@ window.__ModuleLoader__.load({
         headerOpenLabel: 'Open {title} panel',
         headerHideLabel: 'Hide {title} panel',
         headerBoundStatus: 'Bound to web chat',
-        headerExposedStatus: 'Session bridged for tools',
+        headerBoundNativeStatus: 'Web chat still linked · tools available',
+        headerExposedStatus: 'Linking web chat tools',
         headerNeedsLoginStatus: 'Waiting for Gemini sign-in',
         headerDivergedStatus: 'Conversation diverged',
         headerBusyStatus: 'Web generating',
+        boundNativeHint: 'Another model is selected, but the web chat stays linked and Gemini Web can still use this session’s tools.',
+        dockBoundNativeStatus: '{title} · web chat linked',
+        autoExposureHint: 'Tool exposure follows the web chat binding automatically: the first Gemini Web message links it, switching to another model keeps it linked, and deleting the session or starting a new web chat removes it.',
+        dormantCountHint: '{count} dormant session(s) remain callable by their historical alias and wake automatically when used; sessions with no activity for 30 days are unbound.',
         activeSessionsTitle: 'Active sessions ({count})',
-        configSessionsTitle: 'Bridged sessions ({count})',
-        configSessionsDesc: 'Click an alias to rename it inline. Use dsh_session to route calls when sharing one connector. Sync, focus, and divergence controls live in the conversation header toggle.',
+        configSessionsTitle: 'Active bound sessions ({count})',
+        configSessionsDesc: 'Tools follow the web chat binding automatically; there is nothing to attach or remove manually. With multiple sessions Gemini Web selects one via dsh_session, and an omitted dsh_session is rejected when several sessions are active.',
         clearAll: 'Clear all',
         confirmClear: 'Confirm clear?',
         refresh: 'Refresh',
@@ -317,7 +327,7 @@ window.__ModuleLoader__.load({
         editAliasHint: 'Click to rename alias',
         unknownCwd: '(unknown directory)',
         toolCount: '{count} tools',
-        emptySessions: 'No bridged sessions yet. Send a message with a Gemini Web model or run /gemini bind to add one.',
+        emptySessions: 'No active sessions yet. Pick a Gemini Web model in any session and send a message; the bound session appears here automatically.',
         recentCallsTitle: 'Recent tool calls',
         clearCalls: 'Clear',
         clearCallsNotice: 'Cleared recent calls',
@@ -1029,6 +1039,13 @@ window.__ModuleLoader__.load({
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.lmcp-bound-native-hint {
+  margin-top: 2px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: normal;
 }
 .lmcp-pending-images {
   display: flex;
@@ -2315,7 +2332,7 @@ window.__ModuleLoader__.load({
           const exposedSessions = (state && Array.isArray(state.exposedSessions)) ? state.exposedSessions : [];
           const exposedCount = exposedSessions.length;
           const recentCalls = (state && Array.isArray(state.recentCalls)) ? state.recentCalls : [];
-          const isCurrentExposed = Boolean(currentSessionId && exposedSessions.some((s) => s.sessionId === currentSessionId));
+          const dormantCount = (state && Number.isFinite(Number(state.dormantCount))) ? Number(state.dormantCount) : 0;
 
           return h('div', { className: 'lmcp-section' },
             h('div', { className: 'lmcp-section-head' },
@@ -2326,22 +2343,6 @@ window.__ModuleLoader__.load({
                 description ? h('span', { className: 'lmcp-config-card-desc' }, description) : null
               ),
               h('div', { className: 'lmcp-dock-right' },
-                currentSessionId && !isCurrentExposed
-                  ? h('button', {
-                      className: 'lmcp-btn primary',
-                      type: 'button',
-                      disabled: ctrl.busy,
-                      onClick: () => ctrl.runAction((f) => f.exposeSession({ sessionId: currentSessionId }), t('exposedCurrentNotice')),
-                    }, t('exposeCurrentSession'))
-                  : null,
-                exposedCount > 1
-                  ? h('button', {
-                      className: `lmcp-btn ${ctrl.confirmAction === 'clear' ? 'danger-confirm' : 'danger-ghost'}`,
-                      type: 'button',
-                      disabled: ctrl.busy,
-                      onClick: () => ctrl.armOrRunConfirm('clear', () => ctrl.runAction((f) => f.clearExposed(), t('clearExposedNotice'))),
-                    }, ctrl.confirmAction === 'clear' ? t('confirmClear') : t('clearAll'))
-                  : null,
                 h('button', {
                   className: 'lmcp-btn ghost',
                   type: 'button',
@@ -2354,7 +2355,6 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'lmcp-sess-list' },
                   exposedSessions.map((s) => {
                     const isHere = Boolean(currentSessionId && s.sessionId === currentSessionId);
-                    const isEditing = ctrl.editingSessionId === s.sessionId;
                     const activeLabel = formatLastActive(s.lastActiveAt, t);
                     const tailMeta = [activeLabel || null, t('toolCount', { count: s.toolCount || 0 })].filter(Boolean).join(' · ');
                     return h('div', {
@@ -2365,91 +2365,23 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'lmcp-dot ok' }),
                         h('div', { className: 'lmcp-sess-text' },
                           h('div', { className: 'lmcp-sess-top' },
-                            isEditing
-                              ? h('div', { className: 'lmcp-alias-edit-row' },
-                                  h('input', {
-                                    className: 'lmcp-alias-input',
-                                    type: 'text',
-                                    value: ctrl.editingAlias,
-                                    autoFocus: true,
-                                    maxLength: 32,
-                                    disabled: ctrl.busy,
-                                    placeholder: t('editAliasPlaceholder'),
-                                    'aria-label': t('editAliasLabel', { alias: s.alias }),
-                                    onChange: (e) => {
-                                      ctrl.setEditingAlias(e.target.value);
-                                      if (ctrl.editingError) ctrl.setEditingError('');
-                                    },
-                                    onCompositionStart: () => { ctrl.composingRef.current = true; },
-                                    onCompositionEnd: () => { ctrl.composingRef.current = false; },
-                                    onKeyDown: (e) => {
-                                      if (ctrl.composingRef.current || (e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229) {
-                                        return;
-                                      }
-                                      if (e.key === 'Enter') {
-                                        e.preventDefault();
-                                        ctrl.commitRename(s);
-                                      } else if (e.key === 'Escape') {
-                                        e.preventDefault();
-                                        ctrl.cancelRename();
-                                      }
-                                    },
-                                  }),
-                                  h('button', {
-                                    className: 'lmcp-btn primary',
-                                    type: 'button',
-                                    disabled: ctrl.busy,
-                                    onClick: () => ctrl.commitRename(s),
-                                  }, t('save')),
-                                  h('button', {
-                                    className: 'lmcp-btn ghost',
-                                    type: 'button',
-                                    disabled: ctrl.busy,
-                                    onClick: () => ctrl.cancelRename(),
-                                  }, t('cancel'))
-                                )
-                              : h('button', {
-                                  className: 'lmcp-alias-chip lmcp-alias-btn',
-                                  type: 'button',
-                                  disabled: ctrl.busy,
-                                  title: t('editAliasHint'),
-                                  'aria-label': t('editAliasLabel', { alias: s.alias }),
-                                  onClick: () => ctrl.startRename(s),
-                                }, s.alias),
+                            h('span', { className: 'lmcp-alias-chip', title: `dsh_session: ${s.alias}` }, s.alias),
                             s.shortId ? h('span', { className: 'lmcp-sid-tag', title: `Session ID: ${s.sessionId}` }, `#${s.shortId}`) : null,
                             isHere ? h('span', { className: 'lmcp-badge accent' }, t('badgeCurrent')) : null,
-                            s.isDefault ? h('span', { className: 'lmcp-badge ok' }, t('badgeDefault')) : null,
                             s.remoteHost ? h('span', { className: 'lmcp-badge' }, t('badgeRemote', { host: s.remoteHost })) : null
                           ),
-                          isEditing && ctrl.editingError
-                            ? h('div', { className: 'lmcp-alias-err', role: 'alert' }, ctrl.editingError)
-                            : null,
                           h('div', { className: 'lmcp-sess-sub', title: `${s.cwd || ''}${s.cwd ? ' · ' : ''}${s.sessionId}` },
                             h('span', { className: 'lmcp-sess-path' }, s.cwd || t('unknownCwd')),
                             h('span', { className: 'lmcp-sess-tail' }, `· ${tailMeta}`)
                           )
                         )
-                      ),
-                      h('div', { className: 'lmcp-dock-right' },
-                        !s.isDefault
-                          ? h('button', {
-                              className: 'lmcp-btn ghost',
-                              type: 'button',
-                              disabled: ctrl.busy,
-                              onClick: () => ctrl.runAction((f) => f.setDefaultSession({ sessionId: s.sessionId }), t('setDefaultNotice', { alias: s.alias })),
-                            }, t('setAsDefault'))
-                          : null,
-                        h('button', {
-                          className: 'lmcp-btn danger-ghost',
-                          type: 'button',
-                          disabled: ctrl.busy,
-                          onClick: () => ctrl.runAction((f) => f.removeSession({ sessionId: s.sessionId }), t('removeNotice', { alias: s.alias })),
-                        }, t('remove'))
                       )
                     );
                   })
                 )
               : h('div', { className: 'lmcp-tip' }, t('emptySessions')),
+            h('div', { className: 'lmcp-tip' }, t('autoExposureHint')),
+            dormantCount > 0 ? h('div', { className: 'lmcp-tip' }, t('dormantCountHint', { count: dormantCount })) : null,
             recentCalls.length > 0
               ? h(React.Fragment, null,
                   h('div', { className: 'lmcp-config-divider' }),
@@ -2756,6 +2688,7 @@ window.__ModuleLoader__.load({
         function deriveCdpStatus(state, currentSessionId) {
           const cdpInfo = (state && state.cdp && typeof state.cdp === 'object') ? state.cdp : null;
           const exposedSessions = (state && Array.isArray(state.exposedSessions)) ? state.exposedSessions : [];
+          const dormantCount = (state && Number.isFinite(Number(state.dormantCount))) ? Number(state.dormantCount) : 0;
           const isExposedHere = Boolean(currentSessionId && exposedSessions.some((s) => s.sessionId === currentSessionId));
           const myBinding = (cdpInfo && cdpInfo.bindings && currentSessionId) ? (cdpInfo.bindings[currentSessionId] || null) : null;
           const isBoundHere = Boolean(myBinding && myBinding.chatUrl);
@@ -2774,6 +2707,7 @@ window.__ModuleLoader__.load({
             cdpInfo,
             exposedSessions,
             exposedCount: exposedSessions.length,
+            dormantCount,
             isExposedHere,
             myBinding,
             isBoundHere,
@@ -2815,7 +2749,7 @@ window.__ModuleLoader__.load({
             statusText = t('headerBusyStatus');
           } else if (info.isBoundHere) {
             dotCls = 'lmcp-header-dot';
-            statusText = t('headerBoundStatus');
+            statusText = isGeminiModel ? t('headerBoundStatus') : t('headerBoundNativeStatus');
           } else if (info.isExposedHere) {
             dotCls = 'lmcp-header-dot';
             statusText = t('headerExposedStatus');
@@ -2973,9 +2907,10 @@ window.__ModuleLoader__.load({
               statusLabel = t('browserDiverged');
             } else if (info.browserConnected && info.isBoundHere) {
               dotCls = 'lmcp-dot ok';
-              statusLabel = (info.myBinding && info.myBinding.title)
+              const boundTitle = (info.myBinding && info.myBinding.title)
                 ? info.myBinding.title.replace(/\s*-\s*Google Gemini$/i, '')
                 : t('browserBoundDefault');
+              statusLabel = isGeminiModel ? boundTitle : t('dockBoundNativeStatus', { title: boundTitle });
             } else if (info.browserConnected) {
               dotCls = 'lmcp-dot ok';
               statusLabel = info.modelCount > 0
@@ -3173,7 +3108,10 @@ window.__ModuleLoader__.load({
                                 info.isBoundHere
                                   ? t('webModelsCount', { count: info.modelCount, turns: info.myBinding.webTurnCount || 0 })
                                   : t('notBoundDesc', { count: info.modelCount })
-                              )
+                              ),
+                              info.isBoundHere && !isGeminiModel
+                                ? h('div', { className: 'lmcp-bound-native-hint' }, t('boundNativeHint'))
+                                : null
                             ),
                             h('div', { className: 'lmcp-chat-actions' },
                               currentSessionId && info.isBoundHere

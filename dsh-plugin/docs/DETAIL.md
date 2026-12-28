@@ -31,7 +31,11 @@ Copy the loopback MCP URL and Bearer token from **Plugins → Gemini Web Native 
 2. Add the public HTTPS URL in **Gemini Connectors** using the exact name **`LocalMCP`** and complete authorization.
 3. Ask Gemini to inspect your workspace. Tool calls inherit the target session's directory and DSH permission settings; active Gemini Web conversations echo calls and results live via native DSH tool cards.
 
-Use the **Sessions** tab (shared between the dock and Plugin Settings) to view `Current` and `Default` badges, switch the default target, rename aliases inline with explicit **Save** / **Cancel** buttons, re-bridge a removed session, or inspect recent calls. When sharing one connector across sessions, pass `dsh_session` with an alias, short ID, or full session ID; omitting it routes to the default session.
+**Tool exposure automatically follows the web chat binding** — there is no manual attach, remove, rename, or default-target control. Sending the first message with a Gemini Web model binds the session to a web chat and makes its tools available automatically; switching to a native or other model does not detach them, and Gemini Web can keep chatting and calling this session's tools directly from the web. Entering the bound DSH session again also quietly checks for and pulls web-only conversation updates in the background (diverged or busy sessions are left for explicit action). The **Sessions** tab and Plugin Settings show a read-only view of the active bound sessions (most recent up to 5), short IDs, directories, recent calls, and the dormant session count.
+
+- **Active**: a bound session with activity (DSH usage, a Gemini Web turn, or a web-side tool call) within the last 24 hours. When several sessions are active, calls must pass `dsh_session` (alias, short ID, or full session ID); an omitted `dsh_session` is rejected with the active candidates instead of silently picking a default.
+- **Dormant**: automatically hidden from the active list after 24 hours without activity or when pushed out of the top 5 by more recent sessions. The binding remains intact and is still callable by its historical alias or session ID from the web; one successful call wakes it back to active.
+- **Unbound**: clicking **New web chat**, running `/gemini unbind` or `/gemini cdp unbind`, deleting the DSH session, or binding with no activity for 30 days removes the binding and its tools automatically. Tool permissions always follow DSH itself.
 
 ## Auxiliary Task Routing & Advanced Settings
 
@@ -46,6 +50,5 @@ Run `/gemini` to check status (`/localmcp` remains a compatible alias):
 - `/gemini status` — inspect binding and bridge status; `/gemini cdp` — check Chrome connection and tabs.
 - `/gemini cdp launch` — launch the dedicated browser; `/gemini cdp models` — refresh web models live.
 - `/gemini cdp sync` — pull new web turns or report divergence; `/gemini cdp open` — focus the bound web tab; `/gemini cdp unbind` — clear the web chat binding.
-- `/gemini bind [alias]` — bridge the current session and make it default; `/gemini add [alias]` — bridge without changing default; `/gemini default` — set the current session as default.
-- `/gemini unbind` — remove the current session from the tool bridge; `/gemini clear` — remove all bridged sessions.
+- `/gemini unbind` — remove the current session's web chat binding, which automatically removes its tools (same as **New web chat** or `/gemini cdp unbind`).
 - `/gemini token` — display the Bearer token (do not share); `/gemini rotate` — rotate the token and update your gateway upstream config.
