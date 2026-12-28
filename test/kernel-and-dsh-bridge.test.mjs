@@ -1485,6 +1485,14 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   assert.match(firstPrompt.promptText, /之前在 DeepSeek 聊过的需求/);
   assert.match(firstPrompt.promptText, /现在切到 Gemini 继续做/);
   assert.equal(firstPrompt.totalTurnsAfterReply, 4);
+  // Empty/unset advanced mention setting still falls back to the default LocalMCP connector mention.
+  const firstPromptEmptyMention = buildGeminiOutboundPrompt({
+    messages: [{ role: 'user', content: [{ type: 'text', text: '测试' }] }],
+    binding: null,
+    sessionAlias: 'default-workspace',
+    mcpMentionName: '',
+  });
+  assert.equal(firstPromptEmptyMention.mentionName, 'LocalMCP');
 
   // Subsequent turn with synced history does NOT repeat @LocalMCP or already-synced turns
   const secondPrompt = buildGeminiOutboundPrompt({
@@ -1599,6 +1607,9 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   const adapter = createGeminiCdpLlmAdapter({
     cdpUrl: 'http://127.0.0.1:9222',
     bindingStore,
+    // Plugin getRuntimeSettings returns '' when the user never customized mcpMentionName;
+    // empty must still resolve to the default LocalMCP mention.
+    getRuntimeSettings: () => ({ mcpMentionName: '', cdpUrl: '' }),
     ensureSessionExposed: (sid) => {
       exposedIds.push(sid);
       return { alias: 'geminilocalmcp' };

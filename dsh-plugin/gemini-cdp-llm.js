@@ -229,9 +229,14 @@ export function createGeminiCdpLlmAdapter({
 
   function readRuntimeSettings() {
     const dyn = typeof getRuntimeSettings === 'function' ? (getRuntimeSettings() || {}) : {};
+    const fallbackMention = (typeof mcpMentionName === 'string' && mcpMentionName.trim())
+      ? mcpMentionName.trim()
+      : DEFAULT_MCP_MENTION_NAME;
     return {
       cdpUrl: (typeof dyn.cdpUrl === 'string' && dyn.cdpUrl.trim()) ? dyn.cdpUrl.trim() : cdpUrl,
-      mcpMentionName: typeof dyn.mcpMentionName === 'string' ? dyn.mcpMentionName : mcpMentionName,
+      mcpMentionName: (typeof dyn.mcpMentionName === 'string' && dyn.mcpMentionName.trim())
+        ? dyn.mcpMentionName.trim()
+        : fallbackMention,
       chromeBin: (typeof dyn.chromeBin === 'string' && dyn.chromeBin.trim()) ? dyn.chromeBin.trim() : undefined,
       chromeProfileDir: (typeof dyn.chromeProfileDir === 'string' && dyn.chromeProfileDir.trim()) ? dyn.chromeProfileDir.trim() : undefined,
     };

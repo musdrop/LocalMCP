@@ -434,7 +434,8 @@ export function buildGeminiOutboundPrompt({
     if (sessionId && sessionId !== targetSession) attrs.push(`session_id="${escapeAttr(sessionId)}"`);
     if (sessionMeta && sessionMeta.cwd) attrs.push(`cwd="${escapeAttr(sessionMeta.cwd)}"`);
     if (sessionMeta && sessionMeta.remoteHost) attrs.push(`remote_host="${escapeAttr(sessionMeta.remoteHost)}"`);
-    const cleanMention = String(mcpMentionName || '').trim().replace(/^@+/, '');
+    // Empty means "not customized": always fall back to the default connector mention.
+    const cleanMention = String(mcpMentionName || '').trim().replace(/^@+/, '') || DEFAULT_MCP_MENTION_NAME;
     if (cleanMention) {
       mentionName = cleanMention;
     }
