@@ -893,10 +893,10 @@ window.__ModuleLoader__.load({
     const WIDGET_CSS = `
 .lmcp-dock-wrap {
   box-sizing: border-box;
-  width: 100%;
-  max-width: 780px;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  max-width: calc(var(--dsh-composer-card-max-width, 780px) - 4 * var(--dsh-composer-dock-inset, 8px));
   margin: 0 auto;
-  padding: 0 12px;
+  padding: 0;
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   line-height: 20px;

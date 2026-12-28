@@ -3631,7 +3631,7 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
   assert.match(clientSrc, /setOpen\(true,\s*\{\s*expand:\s*true\s*\}\)/);
   assert.doesNotMatch(clientSrc, /dsh-client-ui-primitives/);
   assert.doesNotMatch(clientSrc, /\bsetInterval\s*\(/);
-  assert.doesNotMatch(clientSrc, /autoExposeTools|excludedTools|lmcp-quick-add|lmcp-add-chip|--dsh-composer-/);
+  assert.doesNotMatch(clientSrc, /autoExposeTools|excludedTools|lmcp-quick-add|lmcp-add-chip/);
   assert.doesNotMatch(clientSrc, /选模型发消息即自动接入/);
 
   const cssMatch = clientSrc.match(/const WIDGET_CSS = `([\s\S]*?)`;/);
@@ -3653,10 +3653,26 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
     '--dsw-alias-state-warn-primary',
     '--dsw-specific-sidebar-fill',
   ]);
+  // Host layout geometry variables from DSH ConversationRoot (used to align the dock slot width with the native timeline dock).
+  const hostLayoutTokens = new Set([
+    '--dsh-composer-side-clearance',
+    '--dsh-composer-dock-inset',
+    '--dsh-composer-card-max-width',
+  ]);
   const usedTokens = Array.from(new Set(cssBody.match(/--[a-z0-9-]+/gi) || []));
-  const nonCanonical = usedTokens.filter((tok) => !canonicalTokens.has(tok));
+  const nonCanonical = usedTokens.filter((tok) => !canonicalTokens.has(tok) && !hostLayoutTokens.has(tok));
   assert.deepEqual(nonCanonical, [], `Unexpected non-canonical CSS tokens: ${nonCanonical.join(', ')}`);
   assert.deepEqual(cssBody.match(/#[0-9a-f]{3,8}\b/gi) || [], [], 'WIDGET_CSS must not hardcode hex colors');
+  // The dock slot must use the same centered composer geometry as the native timeline dock.
+  assert.match(
+    cssBody,
+    /\.lmcp-dock-wrap\s*\{[^}]*width:\s*calc\(100% - 2 \* var\(--dsh-composer-side-clearance,\s*16px\) - 4 \* var\(--dsh-composer-dock-inset,\s*8px\)\)/,
+  );
+  assert.match(
+    cssBody,
+    /\.lmcp-dock-wrap\s*\{[^}]*max-width:\s*calc\(var\(--dsh-composer-card-max-width,\s*780px\) - 4 \* var\(--dsh-composer-dock-inset,\s*8px\)\)/,
+  );
+  assert.doesNotMatch(cssBody, /max-width:\s*780px\s*;/);
 
   const dictMatch = clientSrc.match(/const LOCALE_DICTS = (\{[\s\S]*?\n    \});/);
   assert.ok(dictMatch, 'client.js must declare LOCALE_DICTS');
