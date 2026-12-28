@@ -3585,6 +3585,15 @@ test('DSH Plugin Host/Client RPC contract parity (17 methods) & /gemini + /local
   const clientMethods = JSON.parse(JSON.stringify(vm.runInNewContext(`(${match[1]})`, {})));
   assert.deepEqual(clientMethods, BRIDGE_RPC_METHODS);
 
+  // 2b. Verify Client UI registers native plugin/model settings slots, 1-click dock expand, and crisp header tooltip
+  assert.match(clientSrc, /ctx\.slots\.inject\('plugins\.bundle\.config'/);
+  assert.match(clientSrc, /ctx\.slots\.inject\('settings\.models\.footer'/);
+  assert.match(clientSrc, /ctx\.slots\.inject\('conversation\.input\.dock'/);
+  assert.match(clientSrc, /ctx\.slots\.inject\('conversation\.session\.header\.utilities'/);
+  assert.match(clientSrc, /「DSH 原生 Gemini Web 会话」面板/);
+  assert.doesNotMatch(clientSrc, /选模型发消息即自动接入/);
+  assert.match(clientSrc, /setOpen\(true,\s*\{\s*expand:\s*true\s*\}\)/);
+
   // 3. Apply Host plugin with mock ctx and verify remote service methods + /gemini & /localmcp command parity
   const disposers = [];
   const registeredCommands = new Map();

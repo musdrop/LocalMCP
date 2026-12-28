@@ -120,6 +120,7 @@ window.__ModuleLoader__.load({
     const MAX_STORED_SESSIONS = 200;
 
     const dockVisListeners = new Set();
+    const dockExpandOnOpen = new Set();
     function readDockVisMap() {
       try {
         if (typeof window === 'undefined' || !window.localStorage) return {};
@@ -146,17 +147,25 @@ window.__ModuleLoader__.load({
       const map = readDockVisMap();
       return map[sessionId] === true;
     }
-    function setDockOpen(sessionId, open) {
+    function setDockOpen(sessionId, open, opts = null) {
       if (!sessionId) return;
       const map = readDockVisMap();
       delete map[sessionId];
       if (open) {
         map[sessionId] = true;
+        if (opts && opts.expand) dockExpandOnOpen.add(sessionId);
+      } else {
+        dockExpandOnOpen.delete(sessionId);
       }
       writeDockVisMap(map);
       for (const fn of dockVisListeners) {
-        try { fn(sessionId, Boolean(open)); } catch (_) {}
+        try { fn(sessionId, Boolean(open), Boolean(opts && opts.expand)); } catch (_) {}
       }
+    }
+    function consumeDockExpandOnOpen(sessionId) {
+      if (!sessionId || !dockExpandOnOpen.has(sessionId)) return false;
+      dockExpandOnOpen.delete(sessionId);
+      return true;
     }
     function useDockOpen(sessionId) {
       const [open, setOpen] = useState(() => getDockOpen(sessionId));
@@ -179,10 +188,10 @@ window.__ModuleLoader__.load({
           if (typeof window !== 'undefined') window.removeEventListener('storage', onStorage);
         };
       }, [sessionId]);
-      const setForSession = useCallback((next) => {
+      const setForSession = useCallback((next, opts = null) => {
         if (!sessionId) return;
         const val = typeof next === 'function' ? next(getDockOpen(sessionId)) : Boolean(next);
-        setDockOpen(sessionId, val);
+        setDockOpen(sessionId, val, opts);
       }, [sessionId]);
       return [open, setForSession];
     }
@@ -1017,6 +1026,96 @@ window.__ModuleLoader__.load({
   font-weight: 500;
   color: var(--dsw-alias-label-primary, inherit);
 }
+.lmcp-config-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-family: var(--dsw-alias-font-sans, inherit);
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.lmcp-config-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.03));
+}
+.lmcp-config-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lmcp-config-card-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.lmcp-config-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.lmcp-config-card-desc {
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #6b7280);
+  line-height: 1.45;
+}
+.lmcp-model-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lmcp-model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.22));
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.06));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.lmcp-model-chip.current {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #10b981) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #10b981) 11%, transparent);
+  color: var(--dsw-alias-state-success-primary, #059669);
+  font-weight: 500;
+}
+.lmcp-config-notice-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-info-primary, #2563eb) 32%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-info-primary, #2563eb) 8%, transparent);
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.lmcp-config-notice-bar.err {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 36%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 9%, transparent);
+  color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+.lmcp-models-footer-wrap {
+  margin-top: 12px;
+}
+.lmcp-config-divider {
+  height: 1px;
+  background: var(--dsw-alias-border-l1, rgba(128,128,128,0.14));
+  margin: 2px 0;
+}
 `;
 
     return {
@@ -1086,9 +1185,10 @@ window.__ModuleLoader__.load({
           const myBinding = (cdpInfo && cdpInfo.bindings && currentSessionId) ? cdpInfo.bindings[currentSessionId] || null : null;
           const isBoundHere = Boolean(myBinding && myBinding.chatUrl);
           const statusText = isExposedHere
-            ? (isBoundHere ? '已自动接入 · 已绑定网页对话' : '当前会话已自动接入')
-            : (hasAnyExposed ? `已有 ${exposedSessions.length} 个会话自动接入` : '选模型发消息即自动接入');
-          const label = `${dockOpen ? '隐藏' : '显示'} DSH 原生 Gemini Web 会话面板 · ${statusText}`;
+            ? (isBoundHere ? '已绑定网页对话' : '当前会话已接入工具桥接')
+            : (hasAnyExposed ? `已有 ${exposedSessions.length} 个会话接入工具桥接` : '');
+          const baseLabel = `${dockOpen ? '隐藏' : '打开'}「DSH 原生 Gemini Web 会话」面板`;
+          const label = statusText ? `${baseLabel} · ${statusText}` : baseLabel;
 
           return h(DshTooltip, { label, side: 'bottom', delayMs: 500, portal: true },
             h('button', {
@@ -1096,7 +1196,10 @@ window.__ModuleLoader__.load({
               type: 'button',
               'aria-label': label,
               'aria-expanded': dockOpen,
-              onClick: () => setOpen((v) => !v),
+              onClick: () => {
+                if (dockOpen) setOpen(false);
+                else setOpen(true, { expand: true });
+              },
             },
               renderBridgeIcon(),
               isExposedHere
@@ -1135,7 +1238,7 @@ window.__ModuleLoader__.load({
         function BridgeDockWidget(props) {
           const currentSessionId = props && props.sessionId ? String(props.sessionId) : '';
           const [dockOpen, setDockOpenForSession] = useDockOpen(currentSessionId);
-          const [expanded, setExpanded] = useState(false);
+          const [expanded, setExpanded] = useState(() => consumeDockExpandOnOpen(currentSessionId));
           const [activeTab, setActiveTab] = useState('chat'); // 'chat' | 'sessions' | 'settings'
           const [state, setState] = useState(() => sharedBridgeState);
           const [busy, setBusy] = useState(false);
@@ -1164,6 +1267,25 @@ window.__ModuleLoader__.load({
               noticeTimerRef.current = null;
             }, 3000);
           }, []);
+
+          useEffect(() => {
+            if (consumeDockExpandOnOpen(currentSessionId)) {
+              setExpanded(true);
+            } else if (!getDockOpen(currentSessionId)) {
+              setExpanded(false);
+            }
+            const onVisChange = (changedId, nextOpen, shouldExpand) => {
+              if (changedId !== currentSessionId) return;
+              if (nextOpen && shouldExpand) {
+                dockExpandOnOpen.delete(currentSessionId);
+                setExpanded(true);
+              } else if (!nextOpen) {
+                setExpanded(false);
+              }
+            };
+            dockVisListeners.add(onVisChange);
+            return () => { dockVisListeners.delete(onVisChange); };
+          }, [currentSessionId]);
 
           useEffect(() => {
             if (!expanded) {
@@ -1317,7 +1439,7 @@ window.__ModuleLoader__.load({
                 : '已绑定网页对话';
             } else if (browserConnected) {
               dotCls = 'lmcp-dot ok';
-              statusLabel = modelCount > 0 ? `${modelCount} 个网页模型就绪` : '发消息即自动接入';
+              statusLabel = modelCount > 0 ? `${modelCount} 个网页模型就绪` : '调试浏览器已就绪';
             } else {
               dotCls = 'lmcp-dot';
               statusLabel = '未连接调试浏览器';
@@ -1365,7 +1487,7 @@ window.__ModuleLoader__.load({
             );
           };
 
-          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': 'DSH 原生 Gemini Web 会话' },
+          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': '「DSH 原生 Gemini Web 会话」面板' },
             h('div', { className: 'lmcp-dock-card' },
               h('div', {
                 className: 'lmcp-dock-bar',
@@ -1425,11 +1547,11 @@ window.__ModuleLoader__.load({
                       onClick: () => setExpanded((v) => !v),
                     }, renderChevronIcon(expanded))
                   ),
-                  h(DshTooltip, { label: '隐藏 DSH 原生 Gemini Web 会话面板', side: 'bottom', delayMs: 500, portal: true },
+                  h(DshTooltip, { label: '隐藏「DSH 原生 Gemini Web 会话」面板', side: 'bottom', delayMs: 500, portal: true },
                     h('button', {
                       className: 'lmcp-chevron-btn',
                       type: 'button',
-                      'aria-label': '隐藏 DSH 原生 Gemini Web 会话面板',
+                      'aria-label': '隐藏「DSH 原生 Gemini Web 会话」面板',
                       onClick: () => setDockOpenForSession(false),
                     }, '×')
                   )
@@ -1439,7 +1561,7 @@ window.__ModuleLoader__.load({
                 ? h('div', { className: 'lmcp-panel' },
                     // Compact 3-tab navigation bar
                     h('div', { className: 'lmcp-tabs-bar' },
-                      h('div', { className: 'lmcp-sync-seg', role: 'tablist', 'aria-label': 'DSH 原生 Gemini Web 会话面板分区' },
+                      h('div', { className: 'lmcp-sync-seg', role: 'tablist', 'aria-label': '「DSH 原生 Gemini Web 会话」面板分区' },
                         h('button', {
                           className: `lmcp-sync-seg-btn${activeTab === 'chat' ? ' active' : ''}`,
                           type: 'button',
@@ -1768,6 +1890,588 @@ window.__ModuleLoader__.load({
           );
         }
 
+        function useGlobalBridgeControls(pollIntervalMs = 6000) {
+          const [state, setState] = useState(() => sharedBridgeState);
+          const [busy, setBusy] = useState(false);
+          const [notice, setNotice] = useState('');
+          const [noticeIsErr, setNoticeIsErr] = useState(false);
+          const [confirmAction, setConfirmAction] = useState(null);
+          const [editingSessionId, setEditingSessionId] = useState(null);
+          const [editingAlias, setEditingAlias] = useState('');
+          const [editingError, setEditingError] = useState('');
+          const composingRef = useRef(false);
+          const noticeTimerRef = useRef(null);
+          const confirmTimerRef = useRef(null);
+
+          useEffect(() => () => {
+            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+            if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+          }, []);
+
+          const showNotice = useCallback((msg, isErr = false) => {
+            setNotice(msg);
+            setNoticeIsErr(Boolean(isErr));
+            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+            noticeTimerRef.current = setTimeout(() => {
+              setNotice('');
+              setNoticeIsErr(false);
+              noticeTimerRef.current = null;
+            }, 3500);
+          }, []);
+
+          const armOrRunConfirm = useCallback((kind, onConfirmed) => {
+            if (confirmAction === kind) {
+              if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+              confirmTimerRef.current = null;
+              setConfirmAction(null);
+              onConfirmed();
+              return;
+            }
+            setConfirmAction(kind);
+            if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+            confirmTimerRef.current = setTimeout(() => {
+              setConfirmAction((prev) => (prev === kind ? null : prev));
+              confirmTimerRef.current = null;
+            }, 4000);
+          }, [confirmAction]);
+
+          const refresh = useCallback(async () => {
+            const face = readFace(ctx);
+            if (!face) return;
+            try {
+              const data = unwrapRemote(await face.getState());
+              if (data) publishBridgeState(data);
+            } catch (_) { /* ignore transient disconnect */ }
+          }, []);
+
+          useEffect(() => {
+            const onState = (next) => setState(next);
+            stateListeners.add(onState);
+            refresh();
+            mountListeners.add(refresh);
+            const timer = setInterval(refresh, pollIntervalMs);
+            return () => {
+              stateListeners.delete(onState);
+              mountListeners.delete(refresh);
+              clearInterval(timer);
+            };
+          }, [refresh, pollIntervalMs]);
+
+          const runAction = useCallback(async (fn, okMsg) => {
+            const face = readFace(ctx);
+            if (!face) {
+              showNotice('桥接服务尚未就绪', true);
+              return;
+            }
+            setBusy(true);
+            try {
+              const res = unwrapRemote(await fn(face));
+              if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) publishBridgeState(res);
+              else await refresh();
+              if (okMsg) showNotice(okMsg);
+            } catch (err) {
+              showNotice((err && err.message) || '操作失败', true);
+            } finally {
+              setBusy(false);
+            }
+          }, [refresh, showNotice]);
+
+          const startRename = (s) => {
+            setEditingSessionId(s.sessionId);
+            setEditingAlias(s.alias || '');
+            setEditingError('');
+          };
+          const cancelRename = () => {
+            setEditingSessionId(null);
+            setEditingAlias('');
+            setEditingError('');
+          };
+          const commitRename = async (s) => {
+            const nextAlias = editingAlias.trim();
+            if (!nextAlias || nextAlias === s.alias) {
+              cancelRename();
+              return;
+            }
+            const face = readFace(ctx);
+            if (!face) {
+              setEditingError('桥接服务尚未就绪');
+              return;
+            }
+            setBusy(true);
+            setEditingError('');
+            try {
+              const res = unwrapRemote(await face.renameSessionAlias({ sessionId: s.sessionId, alias: nextAlias }));
+              if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) publishBridgeState(res);
+              else await refresh();
+              cancelRename();
+              showNotice(`已重命名为 ${nextAlias}`);
+            } catch (err) {
+              setEditingError((err && err.message) || '重命名失败');
+            } finally {
+              setBusy(false);
+            }
+          };
+
+          return {
+            state,
+            busy,
+            notice,
+            noticeIsErr,
+            confirmAction,
+            editingSessionId,
+            editingAlias,
+            editingError,
+            setEditingAlias,
+            composingRef,
+            showNotice,
+            armOrRunConfirm,
+            refresh,
+            runAction,
+            startRename,
+            cancelRename,
+            commitRename,
+          };
+        }
+
+        function renderGlobalSettingsRows(ctrl, { state, cdpInfo }) {
+          const auxRouting = (cdpInfo && cdpInfo.auxRouting && typeof cdpInfo.auxRouting === 'object')
+            ? cdpInfo.auxRouting
+            : { mode: 'auto', provider: '', model: '' };
+          const availableAuxModels = (cdpInfo && Array.isArray(cdpInfo.availableAuxModels)) ? cdpInfo.availableAuxModels : [];
+          const autoAuxTarget = (cdpInfo && cdpInfo.autoAuxTarget) || '';
+          const cdpProfileDir = (cdpInfo && cdpInfo.profileDir) ? cdpInfo.profileDir : 'localmcp-chrome-profile';
+          const mcpUrl = (state && state.url) || 'http://127.0.0.1:19876/mcp';
+          const mcpListening = Boolean(state && state.listening);
+
+          const handleAuxModeChange = (nextMode) => {
+            let nextProvider = '';
+            let nextModel = '';
+            if (nextMode === 'model') {
+              if (auxRouting.provider && auxRouting.model) {
+                nextProvider = auxRouting.provider;
+                nextModel = auxRouting.model;
+              } else if (availableAuxModels.length > 0) {
+                nextProvider = availableAuxModels[0].provider;
+                nextModel = availableAuxModels[0].model;
+              }
+            }
+            ctrl.runAction(
+              (f) => f.setAuxRouting({ mode: nextMode, provider: nextProvider, model: nextModel }),
+              nextMode === 'auto'
+                ? '后台任务：自动选其他 API 模型'
+                : (nextMode === 'model'
+                  ? '后台任务：已切换为指定模型'
+                  : (nextMode === 'tab' ? '后台任务：独立临时网页标签页' : '后台任务：已关闭分流'))
+            );
+          };
+
+          const handleAuxModelChange = (val) => {
+            const sep = val.indexOf('::');
+            if (sep <= 0) return;
+            const provider = val.slice(0, sep);
+            const model = val.slice(sep + 2);
+            ctrl.runAction(
+              (f) => f.setAuxRouting({ mode: 'model', provider, model }),
+              `后台任务已锁定：${provider} / ${model}`
+            );
+          };
+
+          return h(React.Fragment, null,
+            h('div', { className: 'lmcp-setting-row' },
+              h('div', { className: 'lmcp-setting-label' },
+                h('span', { className: 'lmcp-setting-name' }, '后台任务分流'),
+                h('span', { className: 'lmcp-meta' }, '自动标题、Timeline、摘要等后台插件请求不占用当前网页主对话')
+              ),
+              h('div', { className: 'lmcp-aux-controls' },
+                h('select', {
+                  className: 'lmcp-select',
+                  value: auxRouting.mode || 'auto',
+                  disabled: ctrl.busy,
+                  'aria-label': '后台任务分流策略',
+                  onChange: (e) => handleAuxModeChange(e.target.value),
+                },
+                  h('option', { value: 'auto' }, autoAuxTarget ? `自动 (${autoAuxTarget})` : '自动选其他 API 模型'),
+                  h('option', { value: 'model', disabled: availableAuxModels.length === 0 }, '指定模型…'),
+                  h('option', { value: 'tab' }, '独立临时网页标签页'),
+                  h('option', { value: 'off' }, '关闭（安静跳过）')
+                ),
+                auxRouting.mode === 'model' && availableAuxModels.length > 0
+                  ? h('select', {
+                      className: 'lmcp-select',
+                      value: (auxRouting.provider && auxRouting.model)
+                        ? `${auxRouting.provider}::${auxRouting.model}`
+                        : `${availableAuxModels[0].provider}::${availableAuxModels[0].model}`,
+                      disabled: ctrl.busy,
+                      'aria-label': '指定后台任务模型',
+                      onChange: (e) => handleAuxModelChange(e.target.value),
+                    },
+                      availableAuxModels.map((m) => h('option', {
+                        key: `${m.provider}::${m.model}`,
+                        value: `${m.provider}::${m.model}`,
+                      }, m.label || `${m.provider} / ${m.model}`))
+                    )
+                  : null
+              )
+            ),
+            h('div', { className: 'lmcp-setting-row' },
+              h('div', { className: 'lmcp-setting-label' },
+                h('span', { className: 'lmcp-setting-name' },
+                  '会话工具桥接 MCP ',
+                  h('span', { className: `lmcp-badge ${mcpListening ? 'ok' : ''}` },
+                    mcpListening ? `监听中 :${state.port} · ${state.toolCount || 0} 工具` : '未就绪'
+                  )
+                ),
+                h('span', { className: 'lmcp-mono', title: mcpUrl }, mcpUrl),
+                h('span', { className: 'lmcp-meta', title: BRIDGE_CONNECTOR_HINT }, BRIDGE_CONNECTOR_HINT)
+              ),
+              h('div', { className: 'lmcp-dock-right' },
+                h('button', {
+                  className: 'lmcp-btn',
+                  type: 'button',
+                  onClick: async () => {
+                    try {
+                      await copyToClipboard(mcpUrl);
+                      ctrl.showNotice('已复制桥接 MCP 地址');
+                    } catch (_) { ctrl.showNotice('复制失败', true); }
+                  },
+                }, '复制地址'),
+                h('button', {
+                  className: 'lmcp-btn',
+                  type: 'button',
+                  disabled: ctrl.busy,
+                  onClick: async () => {
+                    const face = readFace(ctx);
+                    if (!face) return;
+                    try {
+                      const data = unwrapRemote(await face.getToken());
+                      await copyToClipboard(data.token);
+                      ctrl.showNotice('已复制 Bearer Token');
+                    } catch (_) { ctrl.showNotice('复制 Token 失败', true); }
+                  },
+                }, '复制 Token'),
+                h('button', {
+                  className: `lmcp-btn ${ctrl.confirmAction === 'rotate' ? 'danger-confirm' : 'ghost'}`,
+                  type: 'button',
+                  disabled: ctrl.busy,
+                  onClick: () => ctrl.armOrRunConfirm('rotate', () => ctrl.runAction((f) => f.rotateToken(), '已轮换 Token，请同步更新公网网关上游配置')),
+                }, ctrl.confirmAction === 'rotate' ? '确认轮换？' : '轮换')
+              )
+            ),
+            h('div', { className: 'lmcp-setting-row' },
+              h('div', { className: 'lmcp-setting-label' },
+                h('span', { className: 'lmcp-setting-name' }, '独立浏览器配置目录'),
+                h('span', { className: 'lmcp-mono', title: cdpProfileDir }, cdpProfileDir)
+              ),
+              h('div', { className: 'lmcp-dock-right' },
+                h('button', {
+                  className: 'lmcp-btn ghost',
+                  type: 'button',
+                  onClick: async () => {
+                    try {
+                      await copyToClipboard(cdpProfileDir);
+                      ctrl.showNotice('已复制浏览器配置目录路径');
+                    } catch (_) { ctrl.showNotice('复制失败', true); }
+                  },
+                }, '复制路径')
+              )
+            )
+          );
+        }
+
+        function PluginBundleConfigPage(props) {
+          if (props && props.view === 'summary') {
+            return '配置独立调试浏览器、刷新 Gemini 网页模型、管理后台分流与会话工具桥接 MCP。';
+          }
+          const ctrl = useGlobalBridgeControls(5000);
+          const state = ctrl.state;
+          const cdpInfo = (state && state.cdp && typeof state.cdp === 'object') ? state.cdp : null;
+          const browserStatus = (cdpInfo && cdpInfo.browserStatus) || 'disconnected';
+          const browserConnected = browserStatus === 'connected' || browserStatus === 'busy';
+          const browserBusy = browserStatus === 'busy';
+          const browserNeedsLogin = browserStatus === 'needs_login';
+          const models = (cdpInfo && Array.isArray(cdpInfo.models)) ? cdpInfo.models : [];
+          const exposedSessions = (state && Array.isArray(state.exposedSessions)) ? state.exposedSessions : [];
+          const exposedCount = exposedSessions.length;
+          const recentCalls = (state && Array.isArray(state.recentCalls)) ? state.recentCalls : [];
+
+          return h('div', { className: 'lmcp-config-page', 'aria-label': '「DSH 原生 Gemini Web 会话」全局设置' },
+            ctrl.notice
+              ? h('div', { className: `lmcp-config-notice-bar${ctrl.noticeIsErr ? ' err' : ''}`, role: 'status', 'aria-live': 'polite' }, ctrl.notice)
+              : null,
+
+            // Card 1: Browser & Web Models
+            h('div', { className: 'lmcp-config-card' },
+              h('div', { className: 'lmcp-config-card-head' },
+                h('div', { className: 'lmcp-config-card-title-wrap' },
+                  h('div', { className: 'lmcp-config-card-title' },
+                    h('span', { className: `lmcp-dot ${browserBusy ? 'pulse' : (browserConnected ? 'ok' : (browserNeedsLogin ? 'warn' : ''))}` }),
+                    '调试浏览器与网页模型'
+                  ),
+                  h('div', { className: 'lmcp-config-card-desc' },
+                    browserConnected
+                      ? (models.length > 0
+                        ? `独立调试浏览器已连接（${cdpInfo.cdpUrl || ''}），已发现 ${models.length} 个网页模型。可直接在 DSH 模型选择器中选择 Gemini Web 开始对话。`
+                        : `独立调试浏览器已连接（${cdpInfo.cdpUrl || ''}）。点击右侧「刷新模型」同步网页端可用模型，或直接选择「Gemini Web (跟随网页)」。`)
+                      : (browserNeedsLogin
+                        ? '独立调试浏览器已启动，请在浏览器窗口中登录 Google / Gemini 账号，登录完成后点击「刷新模型」。'
+                        : '首次使用请先启动独立调试浏览器并登录 Gemini，之后在任意会话中选择 Gemini Web 模型即可原生对话。')
+                  )
+                ),
+                h('div', { className: 'lmcp-dock-right' },
+                  browserConnected
+                    ? h('button', {
+                        className: `lmcp-status-chip${browserBusy ? ' busy' : ''}`,
+                        type: 'button',
+                        disabled: ctrl.busy,
+                        onClick: () => ctrl.runAction((f) => f.launchCdpBrowser(), '调试浏览器已连接'),
+                      },
+                        h('span', { className: `lmcp-dot ${browserBusy ? 'pulse' : 'ok'}` }),
+                        browserBusy ? '网页生成中' : '浏览器已连接'
+                      )
+                    : (browserNeedsLogin
+                      ? h('button', {
+                          className: 'lmcp-status-chip warn',
+                          type: 'button',
+                          disabled: ctrl.busy,
+                          onClick: () => ctrl.runAction((f) => f.launchCdpBrowser(), '请在新窗口中登录 Google / Gemini'),
+                        }, '去登录 Gemini')
+                      : h('button', {
+                          className: 'lmcp-btn primary',
+                          type: 'button',
+                          disabled: ctrl.busy,
+                          onClick: () => ctrl.runAction((f) => f.launchCdpBrowser(), '独立调试浏览器已就绪'),
+                        }, '启动浏览器')),
+                  h('button', {
+                    className: 'lmcp-btn',
+                    type: 'button',
+                    disabled: ctrl.busy || browserBusy,
+                    onClick: () => ctrl.runAction((f) => f.refreshCdpModels(), '已刷新网页模型列表'),
+                  }, '刷新模型')
+                )
+              ),
+              models.length > 0
+                ? h('div', { className: 'lmcp-model-chips' },
+                    models.map((m) => h('span', {
+                      key: m.label,
+                      className: `lmcp-model-chip${m.selected ? ' current' : ''}`,
+                      title: m.description || m.label,
+                    }, m.label, m.selected ? ' · 网页当前' : ''))
+                  )
+                : null
+            ),
+
+            // Card 2: Auxiliary Routing, MCP Bridge Credentials & Chrome Profile
+            h('div', { className: 'lmcp-config-card' },
+              h('div', { className: 'lmcp-config-card-head' },
+                h('div', { className: 'lmcp-config-card-title-wrap' },
+                  h('div', { className: 'lmcp-config-card-title' }, '全局设置与会话工具桥接'),
+                  h('div', { className: 'lmcp-config-card-desc' }, '聊天与上下文同步仅需本机 Chrome；只有让 Gemini 网页端调用本机 DSH 工具时才需要发布下方 MCP 凭据。')
+                )
+              ),
+              renderGlobalSettingsRows(ctrl, { state, cdpInfo })
+            ),
+
+            // Card 3: Active Bridged Sessions & Recent Tool Calls
+            h('div', { className: 'lmcp-config-card' },
+              h('div', { className: 'lmcp-config-card-head' },
+                h('div', { className: 'lmcp-config-card-title-wrap' },
+                  h('div', { className: 'lmcp-config-card-title' }, `已接入工具桥接的会话（${exposedCount}）`),
+                  h('div', { className: 'lmcp-config-card-desc' }, '点击别名可原地改名，多会话共用连接器时通过 dsh_session 路由。对话内的同步、打开网页标签与分叉处理可在对话右上角「DSH 原生 Gemini Web 会话」按钮一键展开。')
+                ),
+                h('div', { className: 'lmcp-dock-right' },
+                  exposedCount > 1
+                    ? h('button', {
+                        className: `lmcp-btn ${ctrl.confirmAction === 'clear' ? 'danger-confirm' : 'danger-ghost'}`,
+                        type: 'button',
+                        disabled: ctrl.busy,
+                        onClick: () => ctrl.armOrRunConfirm('clear', () => ctrl.runAction((f) => f.clearExposed(), '已清空活跃会话')),
+                      }, ctrl.confirmAction === 'clear' ? '确认清空？' : '清空全部')
+                    : null,
+                  h('button', {
+                    className: 'lmcp-btn ghost',
+                    type: 'button',
+                    disabled: ctrl.busy,
+                    onClick: () => ctrl.refresh(),
+                  }, '刷新')
+                )
+              ),
+              exposedCount > 0
+                ? h('div', { className: 'lmcp-sess-list' },
+                    exposedSessions.map((s) => {
+                      const isEditing = ctrl.editingSessionId === s.sessionId;
+                      const activeLabel = formatLastActive(s.lastActiveAt);
+                      const tailMeta = [activeLabel || null, `${s.toolCount} 工具`].filter(Boolean).join(' · ');
+                      return h('div', { key: s.sessionId, className: `lmcp-sess-item${s.isDefault ? ' default' : ''}` },
+                        h('div', { className: 'lmcp-sess-main' },
+                          h('span', { className: 'lmcp-dot ok' }),
+                          h('div', { className: 'lmcp-sess-text' },
+                            h('div', { className: 'lmcp-sess-top' },
+                              isEditing
+                                ? h('input', {
+                                    className: 'lmcp-alias-input',
+                                    type: 'text',
+                                    value: ctrl.editingAlias,
+                                    autoFocus: true,
+                                    disabled: ctrl.busy,
+                                    'aria-label': `编辑会话别名 ${s.alias}`,
+                                    onChange: (e) => ctrl.setEditingAlias(e.target.value),
+                                    onCompositionStart: () => { ctrl.composingRef.current = true; },
+                                    onCompositionEnd: () => { ctrl.composingRef.current = false; },
+                                    onKeyDown: (e) => {
+                                      if (ctrl.composingRef.current || (e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229) return;
+                                      if (e.key === 'Enter') { e.preventDefault(); ctrl.commitRename(s); }
+                                      else if (e.key === 'Escape') { e.preventDefault(); ctrl.cancelRename(); }
+                                    },
+                                    onBlur: () => ctrl.cancelRename(),
+                                  })
+                                : h('button', {
+                                    className: 'lmcp-alias-chip lmcp-alias-btn',
+                                    type: 'button',
+                                    disabled: ctrl.busy,
+                                    title: '点击修改别名（回车保存）',
+                                    'aria-label': `修改别名 ${s.alias}`,
+                                    onClick: () => ctrl.startRename(s),
+                                  }, s.alias),
+                              s.shortId ? h('span', { className: 'lmcp-sid-tag', title: `Session ID: ${s.sessionId}` }, `#${s.shortId}`) : null,
+                              s.isDefault ? h('span', { className: 'lmcp-badge ok' }, '默认') : null,
+                              s.remoteHost ? h('span', { className: 'lmcp-badge' }, `远程:${s.remoteHost}`) : null
+                            ),
+                            isEditing && ctrl.editingError ? h('div', { className: 'lmcp-alias-err', role: 'alert' }, ctrl.editingError) : null,
+                            h('div', { className: 'lmcp-sess-sub', title: `${s.cwd || ''}${s.cwd ? ' · ' : ''}${s.sessionId}` },
+                              h('span', { className: 'lmcp-sess-path' }, s.cwd || '(未知目录)'),
+                              h('span', { className: 'lmcp-sess-tail' }, `· ${tailMeta}`)
+                            )
+                          )
+                        ),
+                        h('div', { className: 'lmcp-dock-right' },
+                          !s.isDefault
+                            ? h('button', {
+                                className: 'lmcp-btn ghost',
+                                type: 'button',
+                                disabled: ctrl.busy,
+                                onClick: () => ctrl.runAction((f) => f.setDefaultSession({ sessionId: s.sessionId }), `已将 ${s.alias} 设为默认会话`),
+                              }, '设为默认')
+                            : null,
+                          h('button', {
+                            className: 'lmcp-btn danger-ghost',
+                            type: 'button',
+                            disabled: ctrl.busy,
+                            onClick: () => ctrl.runAction((f) => f.removeSession({ sessionId: s.sessionId }), `已移出 ${s.alias}`),
+                          }, '移出')
+                        )
+                      );
+                    })
+                  )
+                : h('div', { className: 'lmcp-tip' }, '暂无已接入会话。在任意会话中使用 Gemini Web 模型发消息，或运行 /gemini bind 后会自动出现在这里。'),
+              recentCalls.length > 0
+                ? h(React.Fragment, null,
+                    h('div', { className: 'lmcp-config-divider' }),
+                    h('div', { className: 'lmcp-section-head' },
+                      h('span', { className: 'lmcp-section-title' }, '近期工具调用'),
+                      h('button', {
+                        className: 'lmcp-btn ghost',
+                        type: 'button',
+                        disabled: ctrl.busy,
+                        onClick: () => ctrl.runAction((f) => f.clearRecentCalls(), '已清空记录'),
+                      }, '清空')
+                    ),
+                    h('div', { className: 'lmcp-calls' },
+                      recentCalls.slice(0, 6).map((c) => h('div', { key: c.id, className: 'lmcp-call-item' },
+                        h('div', { className: 'lmcp-call-left' },
+                          c.sessionAlias ? h('span', { className: 'lmcp-alias-chip' }, c.sessionAlias) : null,
+                          h('span', { className: 'lmcp-mono', title: `${c.tool} ${c.argsSummary}` }, `${c.tool} ${c.argsSummary}`)
+                        ),
+                        h('span', { className: 'lmcp-meta' }, `${c.status === 'running' ? '执行中…' : `${c.durationMs}ms · ${c.status}`}`)
+                      ))
+                    )
+                  )
+                : null
+            )
+          );
+        }
+
+        function ModelsFooterCard() {
+          const ctrl = useGlobalBridgeControls(8000);
+          const [showSettings, setShowSettings] = useState(false);
+          const state = ctrl.state;
+          const cdpInfo = (state && state.cdp && typeof state.cdp === 'object') ? state.cdp : null;
+          const browserStatus = (cdpInfo && cdpInfo.browserStatus) || 'disconnected';
+          const browserConnected = browserStatus === 'connected' || browserStatus === 'busy';
+          const browserBusy = browserStatus === 'busy';
+          const browserNeedsLogin = browserStatus === 'needs_login';
+          const models = (cdpInfo && Array.isArray(cdpInfo.models)) ? cdpInfo.models : [];
+          const currentModel = models.find((m) => m.selected);
+
+          return h('div', { className: 'lmcp-models-footer-wrap' },
+            h('div', { className: 'lmcp-config-card', 'aria-label': '「DSH 原生 Gemini Web 会话」模型设置' },
+              h('div', { className: 'lmcp-config-card-head' },
+                h('div', { className: 'lmcp-config-card-title-wrap' },
+                  h('div', { className: 'lmcp-config-card-title' },
+                    h('span', { className: `lmcp-dot ${browserBusy ? 'pulse' : (browserConnected ? 'ok' : (browserNeedsLogin ? 'warn' : ''))}` }),
+                    'Gemini Web',
+                    h('span', { className: 'lmcp-badge' }, 'DSH 原生会话')
+                  ),
+                  h('div', { className: 'lmcp-config-card-desc' },
+                    browserConnected
+                      ? (models.length > 0
+                        ? `已连接调试浏览器 · ${models.length} 个网页模型可用${currentModel ? `（网页当前：${currentModel.label}）` : ''}`
+                        : '已连接调试浏览器 · 点击「刷新模型」获取网页端模型列表')
+                      : (browserNeedsLogin
+                        ? '调试浏览器已启动，请在窗口中完成 Google / Gemini 登录'
+                        : '启动独立调试浏览器登录 Gemini 后，即可在模型选择器中直接使用 Gemini Web')
+                  )
+                ),
+                h('div', { className: 'lmcp-dock-right' },
+                  browserConnected
+                    ? h('button', {
+                        className: `lmcp-status-chip${browserBusy ? ' busy' : ''}`,
+                        type: 'button',
+                        disabled: ctrl.busy,
+                        onClick: () => ctrl.runAction((f) => f.launchCdpBrowser(), '调试浏览器已连接'),
+                      },
+                        h('span', { className: `lmcp-dot ${browserBusy ? 'pulse' : 'ok'}` }),
+                        browserBusy ? '生成中' : '已连接'
+                      )
+                    : (browserNeedsLogin
+                      ? h('button', {
+                          className: 'lmcp-status-chip warn',
+                          type: 'button',
+                          disabled: ctrl.busy,
+                          onClick: () => ctrl.runAction((f) => f.launchCdpBrowser(), '请在新窗口中登录 Google / Gemini'),
+                        }, '去登录')
+                      : h('button', {
+                          className: 'lmcp-btn primary',
+                          type: 'button',
+                          disabled: ctrl.busy,
+                          onClick: () => ctrl.runAction((f) => f.launchCdpBrowser(), '独立调试浏览器已就绪'),
+                        }, '启动浏览器')),
+                  h('button', {
+                    className: 'lmcp-btn',
+                    type: 'button',
+                    disabled: ctrl.busy || browserBusy,
+                    onClick: () => ctrl.runAction((f) => f.refreshCdpModels(), '已刷新网页模型列表'),
+                  }, '刷新模型'),
+                  h('button', {
+                    className: 'lmcp-btn ghost',
+                    type: 'button',
+                    'aria-expanded': showSettings ? 'true' : 'false',
+                    onClick: () => setShowSettings((v) => !v),
+                  }, showSettings ? '收起配置' : '展开配置')
+                )
+              ),
+              ctrl.notice
+                ? h('div', { className: `lmcp-config-notice-bar${ctrl.noticeIsErr ? ' err' : ''}`, role: 'status', 'aria-live': 'polite' }, ctrl.notice)
+                : null,
+              showSettings
+                ? h(React.Fragment, null,
+                    h('div', { className: 'lmcp-config-divider' }),
+                    renderGlobalSettingsRows(ctrl, { state, cdpInfo })
+                  )
+                : null
+            )
+          );
+        }
+
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
           name: 'conversation.input.dock',
           id: 'localmcp-session-bridge',
@@ -1778,8 +2482,20 @@ window.__ModuleLoader__.load({
           name: 'conversation.session.header.utilities',
           id: 'localmcp-session-bridge-toggle',
           order: -2,
-          label: 'DSH 原生 Gemini Web 会话',
+          label: '「DSH 原生 Gemini Web 会话」',
         }, BridgeHeaderToggle));
+
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: PACKAGE_NAME,
+        }, PluginBundleConfigPage));
+
+        ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
+          name: 'settings.models.footer',
+          id: 'gemini-web-native',
+          order: 20,
+          label: '「DSH 原生 Gemini Web 会话」',
+        }, ModelsFooterCard));
       },
     };
   },

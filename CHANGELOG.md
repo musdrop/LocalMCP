@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added native Gemini Web models in DSH with dynamic discovery, consistent **Auto** / **Current** badges, 1:1 web chat binding, and bidirectional context sync over Chrome CDP.
 - Added two native CDP image paths: pasted images travel with the message, and `read_image` uploads queued images in order after the current reply.
 - Split browser control, sync, model routing, and session management into separate modules. The Session Tool Bridge MCP now forwards only DSH session tools, with per-session routing and live native tool cards.
+- Added direct global configuration surfaces in DSH (**Plugins → DSH 原生 Gemini Web 会话 → Settings** via `plugins.bundle.config` and **Settings → Models** footer card via `settings.models.footer`), and changed the conversation header button to open the dock expanded in one click.
 - Fixed a race between web chat write-back and an active DSH turn.
 
 ## [0.4.0] - 2026-12-25
