@@ -428,20 +428,23 @@ export function buildGeminiOutboundPrompt({
 
   let mentionName = '';
   let bindingSection = '';
-  // Re-attach the connector mention and binding/alias rules on every DSH-originated message:
-  // Gemini Web can silently drop a connector between turns (or after a long idle period), so
-  // relying on the first bound message alone makes tools disappear until the user re-@s.
+  // Re-attach the connector mention on every DSH-originated message: Gemini Web can silently
+  // drop a connector between turns (or after a long idle period), so relying on the first
+  // bound message alone makes tools disappear until the user re-@s.
   if (sessionAlias || sessionId) {
-    const targetSession = sessionAlias || sessionId;
-    const attrs = [`session="${escapeAttr(targetSession)}"`];
-    if (sessionId && sessionId !== targetSession) attrs.push(`session_id="${escapeAttr(sessionId)}"`);
-    if (sessionMeta && sessionMeta.cwd) attrs.push(`cwd="${escapeAttr(sessionMeta.cwd)}"`);
-    if (sessionMeta && sessionMeta.remoteHost) attrs.push(`remote_host="${escapeAttr(sessionMeta.remoteHost)}"`);
     // Empty means "not customized": always fall back to the default connector mention.
     const cleanMention = String(mcpMentionName || '').trim().replace(/^@+/, '') || DEFAULT_MCP_MENTION_NAME;
     if (cleanMention) {
       mentionName = cleanMention;
     }
+  }
+  // The verbose binding/isolation/alias block stays first-bound-only to avoid repeating it every turn.
+  if (isFirstBoundMessage && (sessionAlias || sessionId)) {
+    const targetSession = sessionAlias || sessionId;
+    const attrs = [`session="${escapeAttr(targetSession)}"`];
+    if (sessionId && sessionId !== targetSession) attrs.push(`session_id="${escapeAttr(sessionId)}"`);
+    if (sessionMeta && sessionMeta.cwd) attrs.push(`cwd="${escapeAttr(sessionMeta.cwd)}"`);
+    if (sessionMeta && sessionMeta.remoteHost) attrs.push(`remote_host="${escapeAttr(sessionMeta.remoteHost)}"`);
     bindingSection = [
       `<dsh-session-binding ${attrs.join(' ')}>`,
       '- 隔离规则: 会话工具桥接通道可能同时挂载多个 DSH 会话，各会话工作区、终端与工具彼此独立，严禁跨会话操作。',
