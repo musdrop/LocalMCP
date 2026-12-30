@@ -12,6 +12,7 @@ import {
   bindDirtyForm,
 } from '../api.js';
 import { buildSlotsCard } from './slots.js';
+import { fillDshBridge, formatKeyValueLines, parseKeyValueLines } from '../kernel-form.js';
 
 const KERNEL_CHOICES = [
   {
@@ -36,27 +37,6 @@ const MODE_CHOICES = [
   { id: 'write', title: '可写模式', desc: '开放 write_file、edit_file 与 apply_patch。' },
   { id: 'full', title: '完整模式（含 Shell）', desc: '额外开放 run_command，可执行本机命令。' },
 ];
-
-function formatKeyValueLines(obj, sep = ': ') {
-  if (!obj || typeof obj !== 'object') return '';
-  return Object.entries(obj)
-    .map(([k, v]) => `${k}${sep}${v}`)
-    .join('\n');
-}
-
-function parseKeyValueLines(text, sepChar = ':') {
-  const out = {};
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const idx = line.indexOf(sepChar);
-    if (idx <= 0) continue;
-    const k = line.slice(0, idx).trim();
-    const v = line.slice(idx + 1).trim();
-    if (k) out[k] = v;
-  }
-  return out;
-}
 
 export function renderWorkspaceView(root, ctx) {
   const st = ctx.status;
@@ -285,27 +265,10 @@ export function renderWorkspaceView(root, ctx) {
       btnDetectDsh.disabled = true;
       btnDetectDsh.textContent = '检测中…';
       try {
-        const info = await ctx.api('GET', '/api/dsh/detect');
-        httpUrlInput.value = info.mcpUrl || 'http://127.0.0.1:19876/mcp';
-        if (info.token) httpTokenInput.value = info.token;
-        httpTimeoutInput.value = '180000';
-        serverNameInput.value = '';
-        kernelDirty.sync();
-        if (info.healthy && info.token) {
-          const exposed = info.health && typeof info.health.exposedCount === 'number'
-            ? `（在线 · 已开放 ${info.health.exposedCount} 个会话）`
-            : '（服务在线）';
-          ctx.toast(`已自动导入本机 DSH 桥接地址与 Bearer Token ${exposed}`, 'ok');
-        } else if (info.token) {
-          ctx.toast('已自动读取本机 DSH Bearer Token（桥接服务当前未在线，请确认 DSH 插件已启用）', 'warn');
-        } else {
-          ctx.toast('未检测到本机 DSH 桥接凭据，已填入默认地址 127.0.0.1:19876/mcp', 'warn');
-        }
-      } catch (err) {
-        httpUrlInput.value = 'http://127.0.0.1:19876/mcp';
-        httpTimeoutInput.value = '180000';
-        kernelDirty.sync();
-        ctx.toast(`自动检测失败（${err.message}），已填入默认地址`, 'warn');
+        const changed = await fillDshBridge(ctx, {
+          httpUrlInput, httpTokenInput, httpHeadersInput, httpTimeoutInput, serverNameInput,
+        }, () => selectedKernel === 'http');
+        if (changed) kernelDirty.sync();
       } finally {
         btnDetectDsh.disabled = false;
         btnDetectDsh.textContent = '自动读取本机 DSH 桥接凭据';
@@ -536,7 +499,7 @@ export function renderWorkspaceView(root, ctx) {
         countHintEl.textContent = `显示 ${filtered.length} / ${catalog.length} 个工具`;
         if (!filtered.length) {
           tbodyEl.replaceChildren(
-            el('tr', null, el('td', { colspan: '5', className: 'muted-sm', style: 'text-align:center;padding:20px;', text: '没有匹配的工具' }))
+            el('tr', null, el('td', { colspan: '5', className: 'muted-sm cell-empty', text: '没有匹配的工具' }))
           );
           return;
         }
@@ -565,9 +528,8 @@ export function renderWorkspaceView(root, ctx) {
             const inAllow = extAllowSet.has(t.name);
             const allowChip = !t.readOnly
               ? el('button', {
-                  className: `filter-pill${inAllow || t.effectiveReadOnly ? ' active' : ''}`,
+                  className: `filter-pill cell-action${inAllow || t.effectiveReadOnly ? ' active' : ''}`,
                   type: 'button',
-                  style: 'margin-left:6px;height:22px;padding:0 7px;font-size:11px;',
                   title: inAllow
                     ? '已在 readOnlyHint 白名单中，点击移出'
                     : (t.effectiveReadOnly

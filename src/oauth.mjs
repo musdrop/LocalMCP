@@ -6,7 +6,8 @@
 //
 // Hardening added for LocalMCP:
 //   - no wildcard CORS headers (callers pass an empty corsHeaders object)
-//   - every consent approval requires the Workspace Owner Token, loopback included
+//   - a consent form requires the Owner Token when auth is enabled, even on loopback
+//   - the authenticated local admin can approve a pending request separately
 //   - cross-origin browser POSTs to OAuth endpoints are rejected
 
 import crypto from 'node:crypto';
@@ -952,7 +953,7 @@ export function createOAuthManager({
     }
 
     pruneInMemory();
-    // LocalMCP hardening: approval ALWAYS requires the Owner Token, loopback included.
+    // The consent form applies the same token requirement on loopback and public URLs.
     const ownerTokenRequired = isEffectiveAuthEnabled();
     const nonce = crypto.randomBytes(18).toString('base64url');
     pendingNonces.set(nonce, {

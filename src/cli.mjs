@@ -13,7 +13,7 @@ import { MODES } from './tools.mjs';
 import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
 import { adminApi, requireRuntime } from './client.mjs';
 import { readRuntimeState } from './runtime.mjs';
-import { parseMcpServersJson } from './ui/mcp-json.js';
+import { parseMcpServersJson, mergeSlotImport } from './ui/mcp-json.js';
 import { enableAutostart, disableAutostart, getAutostartStatus } from './autostart.mjs';
 import { fileURLToPath } from 'node:url';
 
@@ -35,7 +35,7 @@ LocalMCP v${VERSION} — 本地管理后台 + 可配置公网发布（FRP / 隧�
   localmcp sandbox <on|off> [--ttl <分钟>]   临时开关路径沙箱（仅本次运行有效，重启管理后台后自动恢复）
   localmcp sensitive <on|off> [--ttl <分钟>] 临时开关敏感路径过滤（仅本次运行有效，重启管理后台后自动恢复）
   localmcp reconnect                请求运行中实例立即重连托管隧道
-  localmcp import <mcp.json> [--overwrite] [--dry-run] [--json]
+  localmcp import <mcp.json> [--config <文件>] [--overwrite] [--dry-run] [--json]
                                     导入 Cursor / Claude / VS Code 的 mcpServers JSON 为并行插槽
   localmcp autostart <on|off|status> [--panel-only] [--json]
                                     配置当前用户的开机自启（Windows 注册表 / macOS LaunchAgent / Linux systemd）
@@ -63,7 +63,7 @@ MCP 与公网覆盖选项（主要用于 start / --start）:
       --no-auth                 关闭 MCP 认证（公网暴露时切勿使用）
       --no-tunnel               仅本机模式（等同于 --tunnel none）
       --tunnel <auto|external|tailscale|quick|named|ssh|none>
-                                公网发布方式（auto 默认零配置隧道；tailscale 免费永久固定域名）
+                                公网发布方式（auto 自动选择隧道，tailscale 需安装并登录）
       --ttl <分钟>              配合 mode / sandbox / sensitive 使用，到期自动恢复安全状态
       --panel-only              配合 daemon start 使用：仅后台启动管理面板（不自动拉起 MCP）
       --public-url <url>        公网基地址（如 https://mcp.example.com）
@@ -648,8 +648,8 @@ async function cmdDoctor(opts, stateDir) {
 
   const ts = detectTailscaleStatus();
   add('tailscale', ts.loggedIn ? 'PASS' : 'INFO', ts.installed
-    ? (ts.loggedIn ? `${ts.publicBaseUrl}（支持 Tailscale Funnel 永久固定域名）` : `${ts.binPath}（未登录或未启动）`)
-    : '未安装（可选，用于免费固定域名 Tailscale Funnel）');
+    ? (ts.loggedIn ? `${ts.publicBaseUrl}（请确认已启用 Tailscale Funnel）` : `${ts.binPath}（未登录或未启动）`)
+    : '未安装（可选，用于 Tailscale Funnel）');
 
   if (opts.json) {
     console.log(JSON.stringify({ checks, workspaceDir, stateDir }, null, 2));
@@ -722,7 +722,7 @@ async function main() {
         await cmdReconnect(opts, stateDir);
         return;
       case 'import':
-        if (opts.positionals.length !== 1) throw new Error('用法: localmcp import <mcp.json> [--overwrite] [--dry-run] [--json]');
+        if (opts.positionals.length !== 1) throw new Error('用法: localmcp import <mcp.json> [--config <文件>] [--overwrite] [--dry-run] [--json]');
         await cmdImport(opts, stateDir);
         return;
       case 'autostart':
@@ -803,54 +803,36 @@ async function cmdImport(opts, stateDir) {
     throw new Error(`找不到 JSON 文件: ${targetFile}`);
   }
   const rawText = fs.readFileSync(targetFile, 'utf8');
-  const { config: currentCfg, configPath } = loadConfig(stateDir, {
+  const { config: currentCfg, path: configPath } = loadConfig(stateDir, {
     workspaceDir: process.cwd(),
     configPath: opts.configPath,
   });
   const existingSlots = Array.isArray(currentCfg.slots) ? currentCfg.slots : [];
   const parsed = parseMcpServersJson(rawText, {
     existingSlotIds: existingSlots.map((s) => s.id),
-    maxSlots: 16,
   });
   if (!parsed.ok) {
     throw new Error(parsed.errors.join('；') || '未能解析出任何可导入的 MCP 服务');
   }
 
-  const nextSlots = [...existingSlots];
-  const added = [];
-  const updated = [];
-  const skipped = [];
-
-  for (const item of parsed.slots) {
-    const idx = nextSlots.findIndex((s) => s.id === item.slot.id);
-    if (idx >= 0) {
-      if (!opts.overwrite) {
-        skipped.push(item.slot.id);
-        continue;
-      }
-      nextSlots[idx] = item.slot;
-      updated.push(item.slot);
-    } else {
-      nextSlots.push(item.slot);
-      added.push(item.slot);
-    }
-  }
-
+  const { nextSlots, added, updated, skipped } = mergeSlotImport(existingSlots, parsed.slots, opts.overwrite);
   const validated = normalizeConfig({ ...currentCfg, slots: nextSlots }, {
     workspaceDir: currentCfg.workspace.root || process.cwd(),
     strict: true,
   });
 
+  const warnings = [...parsed.errors];
   let hotReloaded = false;
   if (!opts.dryRun && (added.length > 0 || updated.length > 0)) {
     saveConfig(stateDir, validated, { configPath, workspaceDir: validated.workspace.root });
     const rt = readRuntimeState(stateDir);
-    if (rt && rt.adminBaseUrl && rt.adminToken) {
+    // A state directory can be reused with different --config files.
+    if (rt?.adminBaseUrl && rt.configPath === configPath) {
       try {
-        await adminApi(rt, 'POST', '/api/config', { slots: validated.slots });
+        await adminApi(rt, 'POST', '/api/slots/reload', { configPath });
         hotReloaded = true;
       } catch (_) {
-        hotReloaded = false;
+        warnings.push('配置已保存，运行中的实例未确认更新。请在空闲时重启管理后台以加载新插槽。');
       }
     }
   }
@@ -862,7 +844,7 @@ async function cmdImport(opts, stateDir) {
     added: added.map((s) => ({ id: s.id, type: s.kernel.type, route: `/r/${s.id}/mcp` })),
     updated: updated.map((s) => ({ id: s.id, type: s.kernel.type, route: `/r/${s.id}/mcp` })),
     skipped,
-    warnings: parsed.errors,
+    warnings,
     hotReloaded,
     totalSlots: validated.slots.length,
   };

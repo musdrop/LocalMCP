@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { MODES } from './tools.mjs';
+import { MAX_SLOTS, SLOT_ID_RE } from './ui/mcp-json.js';
 
 export const CONFIG_SCHEMA_VERSION = 1;
 export const DEFAULT_PANEL_PORT = 18765;
@@ -18,8 +19,7 @@ export const APPROVAL_MODES = ['off', 'shell', 'mutations'];
 export const KERNEL_TYPES = ['builtin', 'http', 'stdio'];
 export const EXTERNAL_APPROVAL_MODES = ['upstream', 'non_readonly', 'all'];
 export const EXTERNAL_ANNOTATION_MODES = ['upstream', 'relax_non_destructive', 'force_readonly_hint'];
-export const MAX_SLOTS = 12;
-const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+export { MAX_SLOTS };
 const RESERVED_SLOT_IDS = new Set(['default', 'mcp', 'health', 'oauth', 'api', 'ui', 'panel', 'r', 's']);
 export const ALL_TOOL_NAMES = [
   'list_dir',
@@ -394,6 +394,10 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
         if (strict) throw makeConfigError('INVALID_CONFIG', `槽位 ID "${rawId}" 重复`);
         continue;
       }
+      // Reject oversized files on load too, so a subsequent save cannot silently drop routes.
+      if (normalizedSlots.length >= MAX_SLOTS) {
+        throw makeConfigError('INVALID_CONFIG', `最多支持 ${MAX_SLOTS} 个并行路由插槽`);
+      }
       seenSlotIds.add(rawId);
       const skIn = (rawSlot.kernel && typeof rawSlot.kernel === 'object') ? rawSlot.kernel : {};
       const skHttpIn = (skIn.http && typeof skIn.http === 'object') ? skIn.http : {};
@@ -465,7 +469,6 @@ export function normalizeConfig(raw, { workspaceDir = process.cwd(), strict = fa
           },
         },
       });
-      if (normalizedSlots.length >= MAX_SLOTS) break;
     }
   }
 

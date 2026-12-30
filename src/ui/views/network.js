@@ -8,7 +8,7 @@ import { el, copyText, downloadTextFile, createSettingRow, createEffectBadge, bi
 
 const PROVIDERS = [
   { id: 'auto', title: 'Cloudflare Quick（默认）', desc: '零配置免费 trycloudflare.com 隧道，失败回退 SSH' },
-  { id: 'tailscale', title: 'Tailscale Funnel', desc: '零成本永久固定 .ts.net HTTPS 域名（无需自有服务器）' },
+  { id: 'tailscale', title: 'Tailscale Funnel', desc: '通过已登录的 Tailscale 设备提供 .ts.net HTTPS 地址' },
   { id: 'external', title: '外部 FRP / 反向代理', desc: '由外部 frpc 或反代转发到固定端口（LocalMCP 不托管 frpc）' },
   { id: 'named', title: 'Cloudflare Named', desc: '使用 Tunnel Token 绑定自有域名' },
   { id: 'ssh', title: 'localhost.run SSH', desc: '使用本机 ssh 建立临时公网转发' },
@@ -116,10 +116,10 @@ export function renderNetworkView(root, ctx) {
         el('span', {
           className: tsInfo.loggedIn ? 'mono' : '',
           text: tsInfo.loggedIn
-            ? `${tsInfo.publicBaseUrl}（无需买域名即可永久固定公网地址；请确认在 Tailscale 控制台已开启 Funnel）`
+            ? `${tsInfo.publicBaseUrl}（请确认在 Tailscale 控制台已开启 Funnel）`
             : (tsInfo.installed
               ? `已安装 ${tsInfo.binPath}，但当前未登录或未连接，请先登录 Tailscale。`
-              : '未检测到 tailscale CLI。安装并登录 Tailscale 后即可获得免费永久固定的 .ts.net HTTPS 地址。'),
+              : '未检测到 tailscale CLI。请先安装并登录 Tailscale，再为此设备启用 Funnel。'),
         })
       )
     ),
@@ -458,6 +458,10 @@ export function renderNetworkView(root, ctx) {
         '',
         '    location / {',
         '        proxy_pass http://127.0.0.1:8080; # frps vhostHTTPPort',
+        '        proxy_http_version 1.1;',
+        '        proxy_set_header Connection "";',
+        '        proxy_buffering off;',
+        '        proxy_read_timeout 600s;',
         '        proxy_set_header Host $host;',
         '        proxy_set_header X-Real-IP $remote_addr;',
         '        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',

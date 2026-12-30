@@ -25,6 +25,7 @@ const UI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'ui');
 const UI_ASSET_MAP = new Map([
   ['/ui/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
   ['/ui/api.js', { file: 'api.js', type: 'application/javascript; charset=utf-8' }],
+  ['/ui/kernel-form.js', { file: 'kernel-form.js', type: 'application/javascript; charset=utf-8' }],
   ['/ui/mcp-json.js', { file: 'mcp-json.js', type: 'application/javascript; charset=utf-8' }],
   ['/ui/app.js', { file: 'app.js', type: 'application/javascript; charset=utf-8' }],
   ['/ui/views/overview.js', { file: path.join('views', 'overview.js'), type: 'application/javascript; charset=utf-8' }],
@@ -261,6 +262,7 @@ export function createAdminPanel(options = {}) {
     '/api/kernel/test',
     '/api/kernel/refresh',
     '/api/slots/refresh',
+    '/api/slots/reload',
     '/api/dsh/detect',
     '/api/activity/abort',
     '/api/events',
@@ -599,6 +601,23 @@ export function createAdminPanel(options = {}) {
         writeJson(res, 200, { ok: true, data: result });
       } catch (err) {
         writeJson(res, 409, { ok: false, error: { code: (err && err.code) || 'KERNEL_REFRESH_FAILED', message: (err && err.message) || String(err) } });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/slots/reload') {
+      if (!requireMethod(req, res, 'POST') || !requireHost(res)) return true;
+      const body = await readJsonBody(req, res);
+      if (!body) return true;
+      if (body.configPath !== hostController.getConfig().configPath) {
+        writeJson(res, 409, { ok: false, error: { code: 'CONFIG_MISMATCH', message: '运行中的实例使用另一份配置' } });
+        return true;
+      }
+      try {
+        hostController.reloadSlots();
+        writeJson(res, 200, { ok: true });
+      } catch (err) {
+        writeJson(res, 400, { ok: false, error: { code: err.code || 'INVALID_CONFIG', message: err.message } });
       }
       return true;
     }

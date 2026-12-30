@@ -72,7 +72,7 @@ export function renderLogsView(root, ctx) {
         el('td', { className: 'mono cell-nowrap' },
           el('span', { text: item.tool || '—' }),
           item.slotId && item.slotId !== 'main'
-            ? el('span', { className: 'pill', style: 'margin-left:6px', text: item.slotId })
+            ? el('span', { className: 'pill cell-action', text: item.slotId })
             : null
         ),
         el('td', { className: 'cell-nowrap muted-sm', text: item.clientName || (item.authType === 'owner' ? 'Owner' : '—') }),

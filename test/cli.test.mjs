@@ -7,6 +7,8 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { startLocalMcp } from '../src/app.mjs';
+import { startLocalMcpHost } from '../src/host.mjs';
+import { loadConfig, MAX_SLOTS } from '../src/config.mjs';
 import { readRuntimeState } from '../src/runtime.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -28,6 +30,79 @@ function runCli(args, timeout = 20000) {
     });
   });
 }
+
+test('import keeps custom config paths isolated, previews without writing and rejects overflow atomically', async () => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'localmcp-import-'));
+  const stateDir = path.join(dir, 'state');
+  const active = path.join(dir, 'in use.json');
+  const other = path.join(dir, 'other.json');
+  const input = path.join(dir, 'servers.json');
+  const run = (target, ...args) => runCli(['import', input, '--config', target, '--state-dir', stateDir, '--json', ...args]);
+  const writeServers = (count) => fs.writeFileSync(input, JSON.stringify({
+    servers: Object.fromEntries(Array.from({ length: count }, (_, i) => [`slot-${i}`, { url: `http://127.0.0.1:12345/${i}` }])),
+  }));
+  let host;
+  try {
+    host = await startLocalMcpHost({
+      stateDir, workspaceDir: dir, configPath: active, autoStartMcp: false,
+      configOverrides: { panel: { port: 0 }, publishing: { provider: 'none' }, workspace: { mode: 'write' } },
+    });
+    const before = fs.readFileSync(active, 'utf8');
+    assert.equal(MAX_SLOTS, 16);
+    writeServers(MAX_SLOTS);
+    const preview = await run(other, '--dry-run');
+    assert.equal(preview.code, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).configPath, other);
+    assert.equal(fs.existsSync(other), false);
+    const different = await run(other);
+    assert.equal(different.code, 0, different.stderr);
+    const result = JSON.parse(different.stdout);
+    assert.equal(result.configPath, other);
+    assert.equal(result.hotReloaded, false);
+    assert.equal(result.added.length, MAX_SLOTS);
+    assert.equal(result.totalSlots, MAX_SLOTS);
+    assert.equal(loadConfig(stateDir, { configPath: other }).config.slots.length, MAX_SLOTS);
+    assert.equal(fs.existsSync(path.join(stateDir, 'config.json')), false);
+    assert.equal(fs.readFileSync(active, 'utf8'), before);
+    assert.deepEqual(host.config.slots, []);
+    const mismatch = await fetch(`${host.panelBaseUrl}/api/slots/reload`, {
+      method: 'POST', headers: { 'x-localmcp-admin': host.adminToken, 'content-type': 'application/json' },
+      body: JSON.stringify({ configPath: other }),
+    });
+    assert.equal(mismatch.status, 409);
+    assert.equal((await mismatch.json()).error.code, 'CONFIG_MISMATCH');
+    assert.deepEqual(host.config.slots, []);
+
+    const same = await run(active);
+    assert.equal(same.code, 0, same.stderr);
+    assert.equal(JSON.parse(same.stdout).hotReloaded, true);
+    assert.equal(host.config.slots.length, MAX_SLOTS);
+    assert.equal(host.config.workspace.mode, 'write');
+    const saved = JSON.parse(fs.readFileSync(active, 'utf8'));
+    assert.equal(saved.workspace.mode, 'readonly', 'a CLI import must not persist temporary workspace permissions');
+    assert.deepEqual({ ...saved, slots: [] }, JSON.parse(before));
+    const replace = await run(active, '--overwrite');
+    assert.equal(replace.code, 0, replace.stderr);
+    assert.equal(JSON.parse(replace.stdout).updated.length, MAX_SLOTS);
+    const full = fs.readFileSync(active, 'utf8');
+    for (const count of [1, MAX_SLOTS + 1]) {
+      if (count === 1) fs.writeFileSync(input, JSON.stringify({ servers: { extra: { command: 'example' } } }));
+      else writeServers(count);
+      const failed = await run(active, '--overwrite');
+      assert.equal(failed.code, 1);
+      assert.match(failed.stderr, /最多支持 16/);
+      assert.equal(fs.readFileSync(active, 'utf8'), full);
+    }
+    const oversized = [...host.config.slots, { id: 'extra' }];
+    assert.throws(() => host.updateConfig({ slots: oversized }), /最多支持 16/);
+    assert.equal(fs.readFileSync(active, 'utf8'), full);
+    fs.writeFileSync(other, JSON.stringify({ slots: oversized }));
+    assert.throws(() => loadConfig(stateDir, { configPath: other }), /最多支持 16/);
+  } finally {
+    await host?.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('CLI status/mode/use/doctor/reconnect drive the running instance; runtime.json is cleaned on close', async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'localmcp-cli-test-'));

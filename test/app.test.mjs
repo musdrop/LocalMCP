@@ -53,7 +53,7 @@ test('startLocalMcp boots without a tunnel, persists the Owner Token and closes 
     tunnel: 'none',
   });
   try {
-    assert.equal(VERSION, '0.4.0');
+    assert.equal(VERSION, JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
     assert.ok(first.info.port > 0);
     assert.equal(first.info.mode, 'readonly');
     assert.equal(first.tunnel.skipped, true);

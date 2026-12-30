@@ -259,7 +259,7 @@ export function renderSecurityView(root, ctx) {
       id: 'cfgExtReadOnlyHintTools',
       rows: 2,
       className: 'mono',
-      placeholder: '手动编辑：每行或用逗号分隔工具名，例如 session_sync, edit',
+      placeholder: '每行一个工具名，也可用逗号分隔，例如 read, glob',
       value: curAllowList.join('\n'),
     });
     const parseToolList = (raw) => Array.from(new Set(

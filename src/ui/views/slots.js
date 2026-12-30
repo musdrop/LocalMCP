@@ -12,33 +12,12 @@ import {
   bindDirtyForm,
   copyText,
 } from '../api.js';
-import { parseMcpServersJson, buildClientExportJson } from '../mcp-json.js';
+import { MAX_SLOTS, SLOT_ID_RE, parseMcpServersJson, mergeSlotImport, buildClientExportJson } from '../mcp-json.js';
+import { fillDshBridge, formatKeyValueLines, parseKeyValueLines } from '../kernel-form.js';
 
 const expandedSlotIds = new Set();
 let showNewSlotDrawer = false;
 let showImportJsonDrawer = false;
-const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
-
-function formatKeyValueLines(obj, sep = ': ') {
-  if (!obj || typeof obj !== 'object') return '';
-  return Object.entries(obj)
-    .map(([k, v]) => `${k}${sep}${v}`)
-    .join('\n');
-}
-
-function parseKeyValueLines(text, sepChar = ':') {
-  const out = {};
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const idx = line.indexOf(sepChar);
-    if (idx <= 0) continue;
-    const k = line.slice(0, idx).trim();
-    const v = line.slice(idx + 1).trim();
-    if (k) out[k] = v;
-  }
-  return out;
-}
 
 function slotTypeLabel(type) {
   if (type === 'builtin') return '本地目录';
@@ -157,7 +136,7 @@ function buildSlotEditorControls(initial, ctx, { includeId = false, onDirtyChang
   annotationSelect.value = gw.annotationMode || 'upstream';
   const roAllowInput = el('input', {
     type: 'text',
-    placeholder: '可选，英文逗号分隔工具名，如 edit, session_sync',
+    placeholder: '可选，英文逗号分隔工具名，如 read, glob',
     value: (gw.readOnlyHintTools || []).join(', '),
   });
 
@@ -194,20 +173,10 @@ function buildSlotEditorControls(initial, ctx, { includeId = false, onDirtyChang
       btnSlotDetectDsh.disabled = true;
       btnSlotDetectDsh.textContent = '检测中…';
       try {
-        const info = await ctx.api('GET', '/api/dsh/detect');
-        httpUrlInput.value = info.mcpUrl || 'http://127.0.0.1:19876/mcp';
-        if (info.token) httpTokenInput.value = info.token;
-        httpTimeoutInput.value = '180000';
-        if (onDirtyChange) onDirtyChange();
-        if (info.healthy && info.token) {
-          ctx.toast('已自动读取本机 DSH 桥接地址与 Bearer Token（服务在线）', 'ok');
-        } else if (info.token) {
-          ctx.toast('已填入本机 DSH 桥接 Token（桥接服务暂未在线，请确认 DSH 已启动）', 'warn');
-        } else {
-          ctx.toast('未发现本机 DSH 桥接凭据，已填入默认地址 127.0.0.1:19876/mcp', 'warn');
-        }
-      } catch (err) {
-        ctx.toast(err.message, 'err');
+        const changed = await fillDshBridge(ctx, {
+          httpUrlInput, httpTokenInput, httpHeadersInput, httpTimeoutInput, typeSelect,
+        });
+        if (changed) onDirtyChange?.();
       } finally {
         btnSlotDetectDsh.disabled = false;
         btnSlotDetectDsh.textContent = '自动读取本机 DSH 凭据';
@@ -452,7 +421,7 @@ export function buildSlotsCard(st, cfg, ctx) {
         previewHost.replaceChildren();
         return;
       }
-      const res = parseMcpServersJson(raw, { existingSlotIds: existingIds, maxSlots: 16 });
+      const res = parseMcpServersJson(raw, { existingSlotIds: existingIds });
       lastResult = res;
       const nodes = [];
       if (res.errors.length > 0) {
@@ -497,35 +466,17 @@ export function buildSlotsCard(st, cfg, ctx) {
 
     btnDoImport.addEventListener('click', async () => {
       if (!lastResult || !lastResult.ok) return;
-      const overwrite = overwriteCheck.checked;
-      const nextSlots = [...configuredSlots];
-      let added = 0;
-      let updated = 0;
-      for (const item of lastResult.slots) {
-        const idx = nextSlots.findIndex((s) => s.id === item.slot.id);
-        if (idx >= 0) {
-          if (!overwrite) continue;
-          nextSlots[idx] = item.slot;
-          updated += 1;
-        } else {
-          nextSlots.push(item.slot);
-          added += 1;
-        }
-      }
-      if (added === 0 && updated === 0) {
+      const { nextSlots, added, updated } = mergeSlotImport(configuredSlots, lastResult.slots, overwriteCheck.checked);
+      if (added.length === 0 && updated.length === 0) {
         ctx.toast('没有可导入的插槽', 'warn');
-        return;
-      }
-      if (nextSlots.length > 16) {
-        ctx.toast('最多支持 16 个并行路由插槽，请精简后再导入', 'warn');
         return;
       }
       btnDoImport.disabled = true;
       try {
         showImportJsonDrawer = false;
         const parts = [];
-        if (added > 0) parts.push(`新增 ${added} 个`);
-        if (updated > 0) parts.push(`覆盖 ${updated} 个`);
+        if (added.length > 0) parts.push(`新增 ${added.length} 个`);
+        if (updated.length > 0) parts.push(`覆盖 ${updated.length} 个`);
         await persistSlots(nextSlots, `已导入插槽（${parts.join('，')}）并立即热生效`);
       } catch (err) {
         showImportJsonDrawer = true;
@@ -544,7 +495,7 @@ export function buildSlotsCard(st, cfg, ctx) {
         ),
         previewHost,
         el('div', { className: 'slot-body-foot' },
-          el('label', { className: 'btn-row muted-sm', style: 'cursor:pointer' },
+          el('label', { className: 'btn-row muted-sm' },
             overwriteCheck,
             el('span', { text: '允许覆盖同名插槽' })
           ),
@@ -596,20 +547,11 @@ export function buildSlotsCard(st, cfg, ctx) {
         type: 'button',
         text: '本机 DSH 桥接（自动导入）',
         onClick: async () => {
+          if (!await fillDshBridge(ctx, editor.fields)) return;
           editor.fields.typeSelect.value = 'http';
           editor.fields.idInput.value = editor.fields.idInput.value.trim() || 'dsh';
           editor.fields.labelInput.value = editor.fields.labelInput.value.trim() || 'DSH 会话桥接';
           editor.syncVisible();
-          try {
-            const info = await ctx.api('GET', '/api/dsh/detect');
-            editor.fields.httpUrlInput.value = info.mcpUrl || 'http://127.0.0.1:19876/mcp';
-            if (info.token) editor.fields.httpTokenInput.value = info.token;
-            editor.fields.httpTimeoutInput.value = '180000';
-            ctx.toast(info.token ? '已自动读取本机 DSH 桥接地址与 Token' : '已填入 DSH 默认地址 127.0.0.1:19876/mcp', info.token ? 'ok' : 'warn');
-          } catch (err) {
-            editor.fields.httpUrlInput.value = 'http://127.0.0.1:19876/mcp';
-            ctx.toast(err.message, 'err');
-          }
         },
       }),
       el('button', {
@@ -665,6 +607,10 @@ export function buildSlotsCard(st, cfg, ctx) {
       type: 'button',
       text: '创建并热生效',
       onClick: async () => {
+        if (configuredSlots.length >= MAX_SLOTS) {
+          ctx.toast(`最多支持 ${MAX_SLOTS} 个并行路由插槽`, 'warn');
+          return;
+        }
         const nextSlot = editor.collectSlot('');
         if (!nextSlot.id || !SLOT_ID_RE.test(nextSlot.id)) {
           ctx.toast('请填写合法的插槽路由 ID（仅字母、数字、下划线或短横线，如 docs、cua）', 'warn');
@@ -932,9 +878,8 @@ export function buildSlotsCard(st, cfg, ctx) {
                       : el('span', { className: 'pill warn', text: '操作' }));
                   const allowChip = !t.readOnly
                     ? el('button', {
-                        className: `btn sm${t.inReadOnlyHintAllowlist ? ' primary' : ''}`,
+                        className: `btn sm cell-action${t.inReadOnlyHintAllowlist ? ' primary' : ''}`,
                         type: 'button',
-                        style: 'margin-left:6px',
                         title: t.inReadOnlyHintAllowlist ? '点击移出 readOnlyHint 白名单' : '加入此插槽的 readOnlyHint 白名单（客户端免确认）',
                         text: t.inReadOnlyHintAllowlist ? '白名单只读 ×' : '+ 免确认',
                         onClick: async () => {

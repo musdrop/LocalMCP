@@ -14,10 +14,11 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 
 import { appendAuditEntry } from './tools.mjs';
+import { VERSION } from './version.mjs';
 
 const CLIENT_INFO = {
   name: 'LocalMCP Gateway',
-  version: '0.4.0',
+  version: VERSION,
 };
 const UPSTREAM_PROTOCOL_VERSION = '2025-06-18';
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 120000;

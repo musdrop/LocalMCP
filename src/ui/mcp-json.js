@@ -1,10 +1,12 @@
 // Zero-dependency parser converting standard Claude Desktop / Cursor / VS Code
 // `mcpServers` (or `servers`) JSON snippets into LocalMCP parallel routing slots.
 
+// Shared by the browser, the CLI and the persistent configuration validator.
+export const MAX_SLOTS = 16;
+export const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const RESERVED_SLOT_IDS = new Set([
   'default', 'mcp', 'oauth', 'health', 's', 'r', 'api', 'panel', 'ui', 'well-known',
 ]);
-const SLOT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 
 function clampTimeout(raw) {
   const n = Number(raw);
@@ -81,7 +83,7 @@ function extractServerEntries(parsed) {
   return { entries: [], formatError: '未识别到 mcpServers / servers 映射，也未找到包含 command 或 url 的服务定义。' };
 }
 
-export function parseMcpServersJson(rawInput, { existingSlotIds = [], maxSlots = 16 } = {}) {
+export function parseMcpServersJson(rawInput, { existingSlotIds = [], maxSlots = MAX_SLOTS } = {}) {
   const text = typeof rawInput === 'string' ? rawInput.trim() : '';
   if (!text) {
     return { ok: false, slots: [], errors: ['请先粘贴 mcpServers JSON 配置。'] };
@@ -108,14 +110,11 @@ export function parseMcpServersJson(rawInput, { existingSlotIds = [], maxSlots =
       .filter(Boolean)
   );
   const usedBatchIds = new Set();
+  let totalSlots = existingSet.size;
   const slots = [];
   const errors = [];
 
   for (const [rawKey, rawCfg] of entries) {
-    if (slots.length >= maxSlots) {
-      errors.push(`单次最多解析 ${maxSlots} 个插槽，剩余条目已忽略。`);
-      break;
-    }
     if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
       errors.push(`「${rawKey}」不是有效的对象配置，已跳过。`);
       continue;
@@ -215,6 +214,11 @@ export function parseMcpServersJson(rawInput, { existingSlotIds = [], maxSlots =
       });
     } else {
       errors.push(`「${rawKey}」缺少 command 或 url 字段，已跳过。`);
+      continue;
+    }
+    if (!existingSet.has(slotId)) totalSlots++;
+    if (totalSlots > maxSlots) {
+      return { ok: false, slots: [], errors: [`合计最多支持 ${maxSlots} 个并行路由插槽，请精简后再导入。`] };
     }
   }
 
@@ -223,6 +227,26 @@ export function parseMcpServersJson(rawInput, { existingSlotIds = [], maxSlots =
     slots,
     errors,
   };
+}
+
+export function mergeSlotImport(existingSlots, items, overwrite) {
+  const nextSlots = [...existingSlots];
+  const added = [];
+  const updated = [];
+  const skipped = [];
+  for (const { slot } of items) {
+    const index = nextSlots.findIndex((s) => s.id === slot.id);
+    if (index < 0) {
+      nextSlots.push(slot);
+      added.push(slot);
+    } else if (overwrite) {
+      nextSlots[index] = slot;
+      updated.push(slot);
+    } else {
+      skipped.push(slot.id);
+    }
+  }
+  return { nextSlots, added, updated, skipped };
 }
 
 export function buildClientExportJson(serverKey, mcpUrl) {

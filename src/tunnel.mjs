@@ -623,7 +623,7 @@ export function detectTailscaleStatus(customBin) {
 }
 
 /**
- * Tailscale Funnel manager: exposes 127.0.0.1:<targetPort> on a permanent free
+ * Tailscale Funnel manager: exposes 127.0.0.1:<targetPort> on the node's
  * HTTPS hostname (https://<node>.<tailnet>.ts.net) using `tailscale funnel`.
  */
 export class TailscaleTunnelManager {

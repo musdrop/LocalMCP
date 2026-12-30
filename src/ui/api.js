@@ -329,7 +329,7 @@ export function modeLabel(mode) {
 export function providerLabel(provider) {
   const map = {
     external: '外部 FRP / 反向代理',
-    tailscale: 'Tailscale Funnel（永久固定域名）',
+    tailscale: 'Tailscale Funnel（.ts.net）',
     auto: 'Cloudflare Quick（失败回退 SSH）',
     quick: 'Cloudflare Quick Tunnel',
     named: 'Cloudflare Named Tunnel',

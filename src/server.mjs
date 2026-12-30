@@ -8,8 +8,7 @@
 //   GET  /mcp                               transport metadata (or 405 for SSE probes)
 //   DELETE /mcp                             session cleanup
 //
-// Unlike the original, no wildcard CORS headers are emitted and OAuth consent
-// always requires the Owner Token.
+// No wildcard CORS. OAuth consent uses the Owner Token or local admin approval.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -19,8 +18,9 @@ import path from 'node:path';
 
 import { createOAuthManager, getRequestOrigin } from './oauth.mjs';
 import { createWorkspaceTools } from './tools.mjs';
+import { VERSION } from './version.mjs';
 
-export const VERSION = '0.4.0';
+export { VERSION };
 export const PROTOCOL_VERSION = '2024-11-05';
 export const MODERN_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MODERN_VERSIONS = [MODERN_PROTOCOL_VERSION];

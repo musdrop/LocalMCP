@@ -1055,7 +1055,7 @@ export async function startLocalMcpHost(options = {}) {
     }
     const changes = classifyConfigChanges(prev, config);
     applyHotConfigToRunningMcp();
-    pushLog('config', 'info', `配置已保存 (${configFile})`);
+    pushLog('config', 'info', persist ? `配置已保存 (${configFile})` : '已更新运行时配置');
     syncRuntimeFile();
     return {
       config,
@@ -1221,8 +1221,8 @@ export async function startLocalMcpHost(options = {}) {
     add('frpc', frpc ? 'PASS' : 'INFO', frpc ? `系统已安装 frpc: ${frpc}（LocalMCP 不托管，由你自行运行）` : 'PATH 中未检测到 frpc（若你在别处运行 frpc 可忽略）');
     const ts = getTailscaleSnapshot(true);
     add('tailscale', ts.loggedIn ? 'PASS' : 'INFO', ts.installed
-      ? (ts.loggedIn ? `已就绪 ${ts.publicBaseUrl}（支持免费固定域名 Tailscale Funnel）` : `已安装 ${ts.binPath}（当前未登录或未启动）`)
-      : '未安装 Tailscale（可选，用于免费永久固定 HTTPS 域名）');
+      ? (ts.loggedIn ? `已登录 ${ts.publicBaseUrl}（请确认已启用 Tailscale Funnel）` : `已安装 ${ts.binPath}（当前未登录或未启动）`)
+      : '未安装 Tailscale（可选，用于 Tailscale Funnel）');
     const cfgKernelType = (config.kernel && config.kernel.type) || 'builtin';
     if (cfgKernelType === 'builtin') {
       const sensRoot = checkSensitiveWorkspaceRoot(config.workspace.root, stateDir);
@@ -1432,6 +1432,12 @@ export async function startLocalMcpHost(options = {}) {
     hostController: {
       getStatus: buildFullStatus,
       getConfig: () => ({ config, configPath: configFile, ...computePendingChanges() }),
+      reloadSlots: () => {
+        // The CLI already saved the file. A second save here would persist launch overrides.
+        const saved = loadConfig(stateDir, { configPath: configFile, workspaceDir: config.workspace.root });
+        if (!saved.exists) throw new Error('配置文件不存在，已保留当前插槽');
+        updateConfig({ slots: saved.config.slots }, { persist: false });
+      },
       updateConfig: (patch) => updateConfig(patch, { persist: true }),
       replaceConfig: (full) => replaceConfig(full),
       exportConfig: () => sanitizeConfigForExport(config),

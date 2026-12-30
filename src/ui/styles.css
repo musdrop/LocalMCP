@@ -468,6 +468,7 @@ a { color: var(--accent); text-decoration: none; }
   place-items: center;
 }
 .btn-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+label.btn-row { cursor: pointer; }
 .card-foot {
   margin-top: 20px;
   padding-top: 16px;
@@ -899,6 +900,9 @@ table.data-table tbody tr:hover td { background: var(--bg); }
 .helper-body { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
 .cell-clip { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-nowrap { white-space: nowrap; }
+table.data-table td.cell-empty { text-align: center; padding: 20px; }
+.cell-action { margin-left: 6px; }
+.filter-pill.cell-action { height: 22px; padding: 0 7px; font-size: 11px; }
 .break-all { word-break: break-all; }
 .field-narrow { max-width: 260px; }
 .field-select-sm { width: 180px; }

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createWorkspaceTools } from '../src/tools.mjs';
 import { createAdminPanel, isDirectLoopback } from '../src/admin.mjs';
 import { createWorkspaceServer } from '../src/server.mjs';
+import { fillDshBridge, formatKeyValueLines, parseKeyValueLines } from '../src/ui/kernel-form.js';
 
 let base;
 let ws1;
@@ -139,6 +140,62 @@ test('panel HTML is served only on loopback with strict headers and no embedded 
   const token = admin.adminToken;
   assert.match(admin.buildPanelUrl(info.baseUrl), new RegExp(`^${info.baseUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/panel#token=`));
   assert.ok(token.length >= 32);
+});
+
+test('the panel serves its entire module graph with CSP-compatible views', async () => {
+  const assets = new Set(['/ui/app.js', '/ui/styles.css']);
+  for (const asset of assets) {
+    const res = await fetch(`${info.baseUrl}${asset}`);
+    assert.equal(res.status, 200, asset);
+    assert.match(res.headers.get('content-type'), asset.endsWith('.css') ? /text\/css/ : /javascript/);
+    const source = await res.text();
+    if (asset.endsWith('.css')) continue;
+    assert.doesNotMatch(source, /\bstyle\s*:\s*['"`]/, asset);
+    for (const [, relative] of source.matchAll(/\bfrom\s+['"](\.[^'"]+\.js)['"]/g)) {
+      assets.add(new URL(relative, res.url).pathname);
+    }
+  }
+  assert.ok(assets.has('/ui/kernel-form.js'));
+  assert.ok(assets.has('/ui/mcp-json.js'));
+});
+
+test('DSH detection preserves existing credentials on failure or concurrent edits and replaces them together on success', async () => {
+  const fields = {
+    httpUrlInput: { value: 'https://example.org/mcp' }, httpTokenInput: { value: 'old-token' },
+    httpHeadersInput: { value: 'X-Key: old-key' }, httpTimeoutInput: { value: '60000' },
+    serverNameInput: { value: 'old-server' },
+  };
+  const before = structuredClone(fields);
+  const valid = { mcpUrl: 'http://127.0.0.1:20123/mcp', port: 20123, token: 'new-token', healthy: true, health: { exposedCount: 2 } };
+  const notices = [];
+  const detect = (api) => fillDshBridge({ api, toast: (msg, level) => notices.push({ msg, level }) }, fields);
+  for (const api of [
+    async () => ({ ...valid, token: ' ' }), async () => ({ ...valid, port: 1234 }),
+    async () => ({ ...valid, mcpUrl: 'https://example.org/mcp' }), async () => { throw new Error('offline'); },
+  ]) {
+    assert.equal(await detect(api), false);
+    assert.deepEqual(fields, before);
+  }
+  const pending = detect(async () => valid);
+  fields.httpHeadersInput.value = 'X-Key: user-edit';
+  assert.equal(await pending, false);
+  assert.equal(fields.httpHeadersInput.value, 'X-Key: user-edit');
+  assert.equal(fields.httpUrlInput.value, before.httpUrlInput.value);
+  assert.equal(await detect(async () => valid), true);
+  assert.equal(notices.at(-1).level, 'ok');
+  assert.match(notices.at(-1).msg, /2 个会话/);
+  assert.equal(fields.httpUrlInput.value, valid.mcpUrl);
+  assert.equal(fields.httpTokenInput.value, valid.token);
+  assert.equal(fields.httpTimeoutInput.value, '180000');
+  assert.deepEqual(parseKeyValueLines(fields.httpHeadersInput.value), {});
+  assert.equal(fields.serverNameInput.value, '');
+  assert.equal(await detect(async () => ({ ...valid, healthy: false })), true);
+  assert.equal(notices.at(-1).level, 'warn');
+  assert.doesNotMatch(JSON.stringify(notices), /old-key|old-token|new-token/);
+  for (const sep of [':', '=']) {
+    const pairs = { A: 'http://host:443', B: 'x=y' };
+    assert.deepEqual(parseKeyValueLines(`# comment\n${formatKeyValueLines(pairs, sep)}`, sep), pairs);
+  }
 });
 
 test('loopback detection rejects proxied, non-loopback and spoofed-Host requests', async () => {
