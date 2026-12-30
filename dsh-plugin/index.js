@@ -8,6 +8,7 @@ import { clearInterruptedImports } from './host/import-turn.js';
 import { createAdmissionGate, startActiveSync } from './host/admission.js';
 import { watchModelSelections } from './host/model-selection.js';
 import { effortName } from './cdp/model-picker.js';
+import { tabSettings, validTabIdle, validTabLimit } from './cdp/managed-tabs.js';
 import { BRIDGE_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from './rpc-contract.js';
 import {
   DEFAULT_DEDICATED_CDP_URL,
@@ -187,6 +188,7 @@ export function apply(ctx, config = {}) {
     const obj = (saved && typeof saved === 'object' && !Array.isArray(saved)) ? saved : {};
     return {
       ...waitSettings(obj, config),
+      ...tabSettings(obj, config),
       cdpUrl: (typeof obj.cdpUrl === 'string' && obj.cdpUrl.trim())
         || (typeof config.cdpUrl === 'string' && config.cdpUrl.trim())
         || (typeof process.env.LOCALMCP_CDP_URL === 'string' && process.env.LOCALMCP_CDP_URL.trim())
@@ -234,6 +236,7 @@ export function apply(ctx, config = {}) {
     },
     onSelectionResult: (sid, selection, result) => modelChecks.record(sid, selection, result),
     onBindingCommitted: () => { runtime.refreshPool(); },
+    onTabError: message => ctx.logger?.warn?.(`[gemini] ${message}`),
     flushSession: async sid => {
       const service = ctx.get?.('sessions') || ctx.sessions;
       const session = service?.get(sid);
@@ -243,6 +246,9 @@ export function apply(ctx, config = {}) {
     },
     getDshConversationTurns,
     isSessionBusy: isSessionTurnOpen,
+    // A detached session has no turn boundary to inspect. Its stored delivery
+    // and sync guards still apply even after its agent leaves the registry.
+    isTabSessionBusy: sid => !!ctx.agents.get(sid) && isSessionTurnOpen(sid),
     onWebTurnsPulled: appendWebTurnsToDshSession,
     onReplyRecovered: writer.appendRecoveredReply,
     resolveAttachmentPath: (kind, ref) => {
@@ -272,10 +278,12 @@ export function apply(ctx, config = {}) {
     routeAuxiliary: routeAuxiliaryToApiModel,
   });
   const modelChecks = watchModelSelections(ctx, geminiAdapter);
+  ctx.effect(() => geminiAdapter.startTabCleanup(), 'gemini: idle tab cleanup');
 
   const gate = createAdmissionGate({ bindingStore: geminiBindingStore, adapter: geminiAdapter,
     getAgent: sid => ctx.agents.get(sid), logger: ctx.logger });
   function clearSessionSync(sid) {
+    geminiAdapter.retireSessionTabs(sid);
     modelChecks.clear(sid);
     writer.clearSession(sid);
     gate.clear(sid);
@@ -947,6 +955,14 @@ export function apply(ctx, config = {}) {
         if (!Object.hasOwn(req, key)) continue;
         if (!validWaitMinutes(req[key])) throw new Error('回复等待时间必须为 1–1440 之间的整数分钟。');
         next[key] = req[key];
+      }
+      if (Object.hasOwn(req, 'tabIdleMinutes')) {
+        if (!validTabIdle(req.tabIdleMinutes)) throw new Error('标签页空闲时间必须为 0–1440 之间的整数分钟。');
+        next.tabIdleMinutes = req.tabIdleMinutes;
+      }
+      if (Object.hasOwn(req, 'maxManagedTabs')) {
+        if (!validTabLimit(req.maxManagedTabs)) throw new Error('标签页保留数量必须为 1–50 之间的整数。');
+        next.maxManagedTabs = req.maxManagedTabs;
       }
       if (Object.prototype.hasOwnProperty.call(req, 'cdpUrl')) {
         next.cdpUrl = validateOptionalLoopbackCdpUrl(req.cdpUrl);

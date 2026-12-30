@@ -365,20 +365,25 @@ export function isGeminiChatUrl(urlStr) {
   return Boolean(extractGeminiChatId(urlStr));
 }
 
-export function selectMatchingGeminiTab(tabs, binding) {
+export function matchesGeminiAccount(url, boundUrl) {
+  const pinned = extractGeminiAccountIndex(boundUrl);
+  const actual = extractGeminiAccountIndex(url);
+  // An unprefixed /app is the default account. An explicit /u/N must stay explicit.
+  return pinned ? actual === pinned : !actual || actual === '0';
+}
+
+export function selectMatchingGeminiTab(tabs, binding, isManaged) {
   if (!binding || !Array.isArray(tabs) || tabs.length === 0) return null;
   const boundChatId = binding.chatUrl ? extractGeminiChatId(binding.chatUrl) : null;
   if (boundChatId) {
-    const matches = tabs.filter((t) => t && extractGeminiChatId(t.url) === boundChatId);
-    if (matches.length === 0) return null;
-    const boundAccountIdx = extractGeminiAccountIndex(binding.chatUrl);
-    if (boundAccountIdx) {
-      // If the binding explicitly pins a Google account route (/u/N), never
-      // fall back to a tab on another account even when chatId matches.
-      return matches.find((t) => extractGeminiAccountIndex(t.url) === boundAccountIdx) || null;
-    }
-    return matches[0];
+    const matches = tabs.filter(t => t && extractGeminiChatId(t.url) === boundChatId && matchesGeminiAccount(t.url, binding.chatUrl));
+    const original = t => binding.tabId && (t.id === binding.tabId || t.targetId === binding.tabId);
+    // Preflight may have recreated a parked chat before the next delivery
+    // updates binding.tabId. Prefer that page over a user-opened duplicate.
+    const managed = isManaged ? matches.filter(isManaged) : [];
+    return managed.find(original) || managed[0] || matches.find(original) || matches[0] || null;
   }
+  if (binding.chatUrl) return null;
   if (binding.tabId) {
     const byId = tabs.find((t) => t && (t.id === binding.tabId || t.targetId === binding.tabId));
     if (byId && isGeminiBlankAppUrl(byId.url)) {

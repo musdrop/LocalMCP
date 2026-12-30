@@ -98,6 +98,7 @@ window.__ModuleLoader__.load({
         modelCheckLevelsRemoved: '该模型已无可选推理等级。请先选「跟随网页」，再切回该模型以恢复默认设置。',
         modelCheckEffortMissingAvailable: '所选推理强度已不可用，请改选{efforts}，或使用默认值',
         modelCheckBusy: '网页端正忙或有草稿，暂未核对当前选择，发送前会复核',
+        modelCheckLoadingTimeout: '新标签页的模型菜单尚未就绪。消息未发送，请等页面加载完成后在本会话重试。',
         modelCheckUnverified: '暂未确认网页端是否支持当前选择，可刷新模型后重试',
         modelCheckNoLevels: '该模型当前没有可选推理强度，可直接使用',
         webModelsCount: '网页 {turns} 轮',
@@ -168,7 +169,7 @@ window.__ModuleLoader__.load({
         syncPulled: '已拉取 {count} 轮网页对话',
         syncDiverged: '检测到两端分叉，请选择处理方式',
         syncUpToDate: '两端对话已是最新',
-        modelsSynced: '已同步 {count} 个网页模型至 DSH 模型选择器',
+        modelsSynced: '已更新模型列表，共 {count} 个。发送时会在目标标签页核对所选模型。',
         modelsUnverified: '暂时无法核实网页模型和推理等级，保留上次读取的列表。请在网页空闲后重试。',
         modelsNone: '未检测到网页模型，请确认已在浏览器登录 Gemini',
         launchNeedsLogin: '浏览器已打开，请在窗口中登录 Google / Gemini',
@@ -211,7 +212,7 @@ window.__ModuleLoader__.load({
         auxOff: '关闭（安静跳过）',
         mcpTitle: '会话工具桥接 MCP',
         advancedTitle: '高级设置',
-        advancedDesc: '可调整等待时间、连接器和浏览器参数。两项等待时间均填 1 到 1440 之间的整数分钟，从下一轮生效。',
+        advancedDesc: '可调整等待时间、标签页自动清理、连接器和浏览器参数。两项等待时间均填 1 到 1440 之间的整数分钟，从下一轮生效。',
         advCdpUrl: 'CDP 调试地址',
         advCdpUrlHint: '留空使用插件默认地址',
         advMentionName: '连接器 @ 名称',
@@ -249,6 +250,20 @@ window.__ModuleLoader__.load({
         advPostToolTimeout: '工具后超时（分钟）',
         advPostToolTimeoutHint: '默认 10 分钟。工具返回后，网页空闲且没有新正文时开始计时。',
         advTimeoutInvalid: '请输入 1–1440 的整数分钟',
+        advTabCleanupTitle: '标签页自动清理',
+        advTabCleanupSummary: '标签页清理 {minutes} 分钟 · {max} 页',
+        advTabCleanupSummaryOff: '标签页清理已关闭',
+        advTabCleanupOffBadge: '已关闭',
+        advTabIdleMinutes: '后台空闲回收（分钟）',
+        advTabIdleMinutesHint: '默认 10 分钟，填 0 完全关闭自动回收。',
+        advTabIdleMinutesOffHint: '自动回收已关闭，填 1–1440 可重新开启。',
+        advTabIdleInvalid: '请输入 0–1440 的整数分钟',
+        advMaxManagedTabs: '托管标签页软上限',
+        advMaxManagedTabsHint: '默认 5 页。超过后优先清理最久未用、已空闲至少 1 分钟的页面。',
+        advMaxManagedTabsOffHint: '关闭清理后，数量限制不生效。',
+        advMaxTabsInvalid: '请输入 1–50 的整数',
+        advTabCleanupTip: '每 30 秒检查一次，只清理插件自动打开的后台空闲页。确认刷新的是原对话后重新计时。在同一页切到其他对话后，即使切回也会保留该页。草稿和正在处理的页面会保留，数量可暂时超限。清理后保留绑定，下次发送可继续原对话。',
+        advTabCleanupOffTip: '保存后将停止自动清理，已打开的对话页会保留。',
         waitStageWaiting: '等待回复',
         waitStageGenerating: '正在生成',
         waitStageAfterTool: '工具执行后等待',
@@ -478,6 +493,7 @@ window.__ModuleLoader__.load({
         modelCheckLevelsRemoved: 'This model no longer offers reasoning levels. Select Follow web, then switch back to this model to restore the default.',
         modelCheckEffortMissingAvailable: 'This reasoning level is unavailable. Choose from {efforts} or use the default.',
         modelCheckBusy: 'Gemini Web is busy or has a draft. We’ll check the selection before sending.',
+        modelCheckLoadingTimeout: 'The model menu in the new tab is not ready. Nothing was sent. Wait for the page to load, then retry in this session.',
         modelCheckUnverified: 'Could not verify this selection on Gemini Web. Please refresh models to retry.',
         modelCheckNoLevels: 'This model currently has no selectable reasoning levels and can be used as-is',
         webModelsCount: '{turns} web turns',
@@ -548,7 +564,7 @@ window.__ModuleLoader__.load({
         syncPulled: 'Pulled {count} web turn(s)',
         syncDiverged: 'Conversation diverged — choose how to resolve',
         syncUpToDate: 'Already up to date',
-        modelsSynced: 'Synced {count} web model(s) to DSH model selector',
+        modelsSynced: 'Model list updated ({count}). We’ll check your selection in the target tab before sending.',
         modelsUnverified: 'Could not verify web models and reasoning levels. Showing the previous list. Retry when Gemini Web is idle.',
         modelsNone: 'No web models detected — sign in to Gemini in Chrome first',
         launchNeedsLogin: 'Browser opened — sign in to Google / Gemini in the window',
@@ -591,7 +607,7 @@ window.__ModuleLoader__.load({
         auxOff: 'Off (skip quietly)',
         mcpTitle: 'Session Tool Bridge MCP',
         advancedTitle: 'Advanced settings',
-        advancedDesc: 'Adjust wait times, the connector and browser settings. Each timeout takes a whole number of minutes from 1 to 1440 and applies to the next turn.',
+        advancedDesc: 'Adjust wait times, automatic tab cleanup, the connector and browser settings. Each timeout takes a whole number of minutes from 1 to 1440 and applies to the next turn.',
         advCdpUrl: 'CDP endpoint URL',
         advCdpUrlHint: 'Leave empty for default',
         advMentionName: 'Connector @ mention',
@@ -629,6 +645,20 @@ window.__ModuleLoader__.load({
         advPostToolTimeout: 'Post-tool timeout (minutes)',
         advPostToolTimeoutHint: 'Defaults to 10 minutes. Starts when the page is idle with no new text after a tool returns.',
         advTimeoutInvalid: 'Enter an integer from 1 to 1440 minutes',
+        advTabCleanupTitle: 'Automatic tab cleanup',
+        advTabCleanupSummary: 'Tab cleanup {minutes}m · {max} tabs',
+        advTabCleanupSummaryOff: 'Tab cleanup off',
+        advTabCleanupOffBadge: 'Off',
+        advTabIdleMinutes: 'Idle tab cleanup (minutes)',
+        advTabIdleMinutesHint: 'Defaults to 10 minutes. Set 0 to turn off auto-cleanup.',
+        advTabIdleMinutesOffHint: 'Auto-cleanup is off. Enter 1–1440 to turn it back on.',
+        advTabIdleInvalid: 'Enter an integer from 0 to 1440 minutes',
+        advMaxManagedTabs: 'Soft limit for managed tabs',
+        advMaxManagedTabsHint: 'Defaults to 5. Above this limit, the least recently used tabs close first after at least 1 idle minute.',
+        advMaxManagedTabsOffHint: 'The limit is inactive when cleanup is off.',
+        advMaxTabsInvalid: 'Enter an integer from 1 to 50',
+        advTabCleanupTip: 'Every 30 seconds, the plugin checks idle background tabs it opened automatically. A verified reload restarts the timer. Switching chats in a tab keeps it open even if you switch back. Tabs with drafts or active requests stay open, so the count may temporarily exceed the limit. The next message reopens the same chat.',
+        advTabCleanupOffTip: 'Save to stop automatic cleanup and keep the current chat tabs open.',
         waitStageWaiting: 'Waiting for reply',
         waitStageGenerating: 'Generating',
         waitStageAfterTool: 'Waiting after tool',
@@ -1249,6 +1279,12 @@ window.__ModuleLoader__.load({
     const DEFAULT_POST_TOOL_TIMEOUT_MINUTES = 10;
     const MIN_TIMEOUT_MINUTES = 1;
     const MAX_TIMEOUT_MINUTES = 1440;
+    const DEFAULT_TAB_IDLE_MINUTES = 10;
+    const MIN_TAB_IDLE_MINUTES = 0;
+    const MAX_TAB_IDLE_MINUTES = 1440;
+    const DEFAULT_MAX_MANAGED_TABS = 5;
+    const MIN_MAX_MANAGED_TABS = 1;
+    const MAX_MAX_MANAGED_TABS = 50;
     const WAIT_STAGE_LABEL_KEYS = Object.freeze({
       waiting: 'waitStageWaiting',
       generating: 'waitStageGenerating',
@@ -1266,17 +1302,15 @@ window.__ModuleLoader__.load({
     });
 
     function parseTimeoutMinutes(raw) {
+      return parseIntInRange(raw, MIN_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES);
+    }
+
+    function parseIntInRange(raw, min, max) {
       const str = raw === null || raw === undefined ? '' : String(raw).trim();
       if (!/^\d+$/.test(str)) return null;
       const num = Number(str);
-      if (!Number.isInteger(num) || num < MIN_TIMEOUT_MINUTES || num > MAX_TIMEOUT_MINUTES) return null;
+      if (!Number.isInteger(num) || num < min || num > max) return null;
       return num;
-    }
-
-    function resolveTimeoutSetting(rtSettings, key, fallback) {
-      if (!rtSettings || typeof rtSettings !== 'object') return fallback;
-      const parsed = parseTimeoutMinutes(rtSettings[key]);
-      return parsed === null ? fallback : parsed;
     }
 
     const PROFILE_MIGRATION_STATUSES = new Set([
@@ -1556,6 +1590,8 @@ window.__ModuleLoader__.load({
         }
         case 'busy':
           return { status: check.status, text: t('modelCheckBusy'), tone: 'warn', isAlert: false, canRefresh: false };
+        case 'loading_timeout':
+          return { status: check.status, text: t('modelCheckLoadingTimeout'), tone: 'warn', isAlert: false, canRefresh: false };
         case 'unverified':
           return { status: check.status, text: t('modelCheckUnverified'), tone: 'warn', isAlert: false, canRefresh: true };
         case 'no_levels':
@@ -3830,7 +3866,7 @@ window.__ModuleLoader__.load({
           const needsVerifyTag = Boolean(
             actualWebModel
             && modelCheck
-            && (modelCheck.status === 'checking' || modelCheck.status === 'busy' || modelCheck.status === 'unverified')
+            && ['checking', 'busy', 'loading_timeout', 'unverified'].includes(modelCheck.status)
           );
           return h('div', { className: 'lmcp-model-summary', 'data-model-summary': 'true' },
             dshLabel
@@ -4019,8 +4055,10 @@ window.__ModuleLoader__.load({
             ? cdpInfo.canEditPort
             : (rtSettings.canEditPort !== false);
           const currentPortVal = rtSettings.port ?? (state && state.port) ?? '';
-          const currentReplyTimeout = resolveTimeoutSetting(rtSettings, 'replyTimeoutMinutes', DEFAULT_REPLY_TIMEOUT_MINUTES);
-          const currentPostToolTimeout = resolveTimeoutSetting(rtSettings, 'postToolTimeoutMinutes', DEFAULT_POST_TOOL_TIMEOUT_MINUTES);
+          const currentReplyTimeout = parseTimeoutMinutes(rtSettings.replyTimeoutMinutes) ?? DEFAULT_REPLY_TIMEOUT_MINUTES;
+          const currentPostToolTimeout = parseTimeoutMinutes(rtSettings.postToolTimeoutMinutes) ?? DEFAULT_POST_TOOL_TIMEOUT_MINUTES;
+          const currentTabIdleMinutes = parseIntInRange(rtSettings.tabIdleMinutes, MIN_TAB_IDLE_MINUTES, MAX_TAB_IDLE_MINUTES) ?? DEFAULT_TAB_IDLE_MINUTES;
+          const currentMaxManagedTabs = parseIntInRange(rtSettings.maxManagedTabs, MIN_MAX_MANAGED_TABS, MAX_MAX_MANAGED_TABS) ?? DEFAULT_MAX_MANAGED_TABS;
           const effectiveProfileDir = (cdpInfo && typeof cdpInfo.profileDir === 'string') ? cdpInfo.profileDir.trim() : '';
           const profileMigration = normalizeProfileMigration(cdpInfo && cdpInfo.profileMigration);
           const isProfileDraftMigration = isProfileMigrationDraftStatus(profileMigration);
@@ -4040,9 +4078,14 @@ window.__ModuleLoader__.load({
             postToolTimeoutMinutes: String(currentPostToolTimeout),
           }));
           const [profileDirDraft, setProfileDirDraft] = useState(() => syncedProfileDir);
+          // Preserve edited fields across polls while following the saved value of other fields.
+          const [tabDraft, setTabDraft] = useState({});
+          const tabIdleDraft = tabDraft.tabIdleMinutes ?? String(currentTabIdleMinutes);
+          const maxTabsDraft = tabDraft.maxManagedTabs ?? String(currentMaxManagedTabs);
           const [otherDirty, setOtherDirty] = useState(false);
           const [profileDirDirty, setProfileDirDirty] = useState(false);
           const [fieldErrors, setFieldErrors] = useState({});
+          const [tabErrors, setTabErrors] = useState({});
 
           useEffect(() => {
             if (otherDirty) return;
@@ -4092,6 +4135,12 @@ window.__ModuleLoader__.load({
               setProfileDirDraft(val);
               return;
             }
+            if (key === 'tabIdleMinutes' || key === 'maxManagedTabs') {
+              setTabDraft(prev => ({ ...prev, [key]: val }));
+              const off = key === 'tabIdleMinutes' && parseIntInRange(val, MIN_TAB_IDLE_MINUTES, MAX_TAB_IDLE_MINUTES) === 0;
+              setTabErrors(prev => off ? {} : { ...prev, [key]: undefined });
+              return;
+            }
             setOtherDirty(true);
             setDraft((prev) => ({ ...prev, [key]: val }));
             setFieldErrors((prev) => {
@@ -4112,18 +4161,29 @@ window.__ModuleLoader__.load({
             if (res) setProfileDirDirty(false);
           };
 
+          const parsedTabIdle = parseIntInRange(tabIdleDraft, MIN_TAB_IDLE_MINUTES, MAX_TAB_IDLE_MINUTES);
+          const tabCleanupDisabled = parsedTabIdle === 0;
           const handleSave = async () => {
             const parsedReply = parseTimeoutMinutes(draft.replyTimeoutMinutes);
             const parsedPostTool = parseTimeoutMinutes(draft.postToolTimeoutMinutes);
+            const parsedMaxTabs = parseIntInRange(maxTabsDraft, MIN_MAX_MANAGED_TABS, MAX_MAX_MANAGED_TABS);
             const nextErrors = {};
+            const nextTabErrors = {};
             if (parsedReply === null) nextErrors.replyTimeoutMinutes = 'advTimeoutInvalid';
             if (parsedPostTool === null) nextErrors.postToolTimeoutMinutes = 'advTimeoutInvalid';
-            if (Object.keys(nextErrors).length > 0) {
+            if (parsedTabIdle === null) nextTabErrors.tabIdleMinutes = 'advTabIdleInvalid';
+            if (!tabCleanupDisabled && parsedMaxTabs === null) nextTabErrors.maxManagedTabs = 'advMaxTabsInvalid';
+            if (Object.keys(nextErrors).length > 0 || Object.keys(nextTabErrors).length > 0) {
               setFieldErrors(nextErrors);
-              ctrl.showNotice(t('advTimeoutInvalid'), 'err', 'advTimeoutInvalid');
+              setTabErrors(nextTabErrors);
+              const noticeKey = Object.keys(nextErrors).length > 0
+                ? 'advTimeoutInvalid'
+                : (nextTabErrors.tabIdleMinutes || nextTabErrors.maxManagedTabs);
+              ctrl.showNotice(t(noticeKey), 'err', noticeKey);
               return;
             }
             setFieldErrors({});
+            setTabErrors({});
             const nextProfileDir = (isProfileMoving || !profileDirDirty)
               ? syncedProfileDir
               : profileDirDraft.trim();
@@ -4135,6 +4195,8 @@ window.__ModuleLoader__.load({
               replyTimeoutMinutes: parsedReply,
               postToolTimeoutMinutes: parsedPostTool,
             };
+            if (tabDraft.tabIdleMinutes !== undefined) payload.tabIdleMinutes = parsedTabIdle;
+            if (tabDraft.maxManagedTabs !== undefined && !tabCleanupDisabled) payload.maxManagedTabs = parsedMaxTabs;
             if (canEditPort && draft.port.trim()) {
               const parsedPort = Number(draft.port.trim());
               const curPortNum = Number(currentPortVal);
@@ -4150,9 +4212,13 @@ window.__ModuleLoader__.load({
             if (res) {
               setOtherDirty(false);
               setProfileDirDirty(false);
+              setTabDraft({});
             }
           };
 
+          const savedTabCleanupSummary = currentTabIdleMinutes === 0
+            ? t('advTabCleanupSummaryOff')
+            : t('advTabCleanupSummary', { minutes: currentTabIdleMinutes, max: currentMaxManagedTabs });
           const profileInputValue = (isProfileMoving || !profileDirDirty)
             ? syncedProfileDir
             : profileDirDraft;
@@ -4252,6 +4318,10 @@ window.__ModuleLoader__.load({
           return h('details', { className: 'lmcp-advanced' },
             h('summary', { className: 'lmcp-advanced-summary' },
               h('span', null, t('advancedTitle')),
+              h('span', {
+                className: 'lmcp-adv-status-tag',
+                'data-tab-cleanup-summary': currentTabIdleMinutes === 0 ? 'off' : 'active',
+              }, savedTabCleanupSummary),
               summaryBadge ? h('span', {
                 className: `lmcp-adv-status-tag is-${summaryBadge.tone}`,
                 'data-profile-migration-summary': profileMigration.status,
@@ -4364,6 +4434,56 @@ window.__ModuleLoader__.load({
                     fieldErrors.postToolTimeoutMinutes ? t(fieldErrors.postToolTimeoutMinutes) : t('advPostToolTimeoutHint'))
                 )
               ),
+              h('div', { className: 'lmcp-config-divider' }),
+              h('div', { className: 'lmcp-section-head' },
+                h('span', { className: 'lmcp-section-title' }, t('advTabCleanupTitle')),
+                tabCleanupDisabled
+                  ? h('span', { className: 'lmcp-adv-status-tag', 'data-tab-cleanup-state': 'off' }, t('advTabCleanupOffBadge'))
+                  : null
+              ),
+              h('div', { className: 'lmcp-field-grid' },
+                h('label', { className: 'lmcp-field' },
+                  h('span', { className: 'lmcp-field-label' }, t('advTabIdleMinutes')),
+                  h('input', {
+                    className: 'lmcp-text-input',
+                    type: 'number',
+                    min: MIN_TAB_IDLE_MINUTES,
+                    max: MAX_TAB_IDLE_MINUTES,
+                    step: 1,
+                    inputMode: 'numeric',
+                    'aria-label': t('advTabIdleMinutes'),
+                    'aria-invalid': tabErrors.tabIdleMinutes ? 'true' : undefined,
+                    value: tabIdleDraft,
+                    disabled: ctrl.busy,
+                    onChange: (e) => updateField('tabIdleMinutes', e.target.value),
+                  }),
+                  h('span', { className: tabErrors.tabIdleMinutes ? 'lmcp-field-error' : 'lmcp-field-hint' },
+                    tabErrors.tabIdleMinutes
+                      ? t(tabErrors.tabIdleMinutes)
+                      : t(tabCleanupDisabled ? 'advTabIdleMinutesOffHint' : 'advTabIdleMinutesHint'))
+                ),
+                h('label', { className: 'lmcp-field' },
+                  h('span', { className: 'lmcp-field-label' }, t('advMaxManagedTabs')),
+                  h('input', {
+                    className: 'lmcp-text-input',
+                    type: 'number',
+                    min: MIN_MAX_MANAGED_TABS,
+                    max: MAX_MAX_MANAGED_TABS,
+                    step: 1,
+                    inputMode: 'numeric',
+                    'aria-label': t('advMaxManagedTabs'),
+                    'aria-invalid': tabErrors.maxManagedTabs ? 'true' : undefined,
+                    value: maxTabsDraft,
+                    disabled: ctrl.busy || tabCleanupDisabled,
+                    onChange: (e) => updateField('maxManagedTabs', e.target.value),
+                  }),
+                  h('span', { className: tabErrors.maxManagedTabs ? 'lmcp-field-error' : 'lmcp-field-hint' },
+                    tabErrors.maxManagedTabs
+                      ? t(tabErrors.maxManagedTabs)
+                      : t(tabCleanupDisabled ? 'advMaxManagedTabsOffHint' : 'advMaxManagedTabsHint'))
+                )
+              ),
+              h('div', { className: 'lmcp-tip' }, t(tabCleanupDisabled ? 'advTabCleanupOffTip' : 'advTabCleanupTip')),
               h('div', { className: 'lmcp-dock-right' },
                 h('button', {
                   className: 'lmcp-btn primary',

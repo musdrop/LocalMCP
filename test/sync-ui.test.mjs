@@ -1326,6 +1326,214 @@ test('Review fix ③: draft is an attention blocker with Open web + Recheck acti
   h.dispose();
 });
 
+test('Advanced tab cleanup settings validate both languages, preserve edits on polls and disable the limit when off', async () => {
+  const sid = 'sess-tab-cleanup-settings';
+
+  const makeConfigState = (rtOverrides = {}) => makeBaseState(sid, {}, {
+    runtimeSettings: {
+      cdpUrl: 'http://127.0.0.1:9444',
+      mcpMentionName: 'MyMCP',
+      port: 19876,
+      chromeBin: 'C:/Chrome/chrome.exe',
+      chromeProfileDir: 'D:/profile',
+      replyTimeoutMinutes: 15,
+      postToolTimeoutMinutes: 10,
+      ...rtOverrides,
+    },
+    canEditPort: true,
+  });
+
+  const getInputByLabel = (root, label) => collectNodes(root.getTree()).find(
+    (n) => n.tag === 'input' && n.props?.['aria-label'] === label
+  );
+  const getSummaryTag = (root) => collectNodes(root.getTree()).find(
+    (n) => n.props && Object.prototype.hasOwnProperty.call(n.props, 'data-tab-cleanup-summary')
+  );
+  const getOffBadge = (root) => collectNodes(root.getTree()).find(
+    (n) => n.props?.['data-tab-cleanup-state'] === 'off'
+  );
+
+  async function mount(lang, settings) {
+    const h = createHarness({ lang, initialState: makeConfigState(settings) });
+    const { Comp: ConfigComp } = h.registeredSlots.get('plugins.bundle.config');
+    const root = h.createRoot(ConfigComp);
+    root.render({});
+    await h.flushMicrotasks();
+    root.rerender();
+    return { h, root };
+  }
+
+  {
+    const { h, root } = await mount('zh');
+    assert.equal(getSummaryTag(root)?.props['data-tab-cleanup-summary'], 'active');
+    assert.match(textOf(getSummaryTag(root)), /标签页清理 10 分钟 · 5 页/);
+    assert.equal(getOffBadge(root), undefined);
+
+    const zhText = textOf(root.getTree());
+    assert.match(zhText, /标签页自动清理/);
+    assert.match(zhText, /每 30 秒.*插件自动打开的后台空闲页/);
+    assert.match(zhText, /刷新.*重新计时.*切回也会保留该页/);
+    assert.match(zhText, /最久未用.*至少 1 分钟/);
+    assert.match(zhText, /草稿.*暂时超限.*保留绑定.*原对话/);
+
+    assert.equal(getInputByLabel(root, '后台空闲回收（分钟）')?.props.value, '10');
+    assert.equal(getInputByLabel(root, '托管标签页软上限')?.props.value, '5');
+    assert.equal(getInputByLabel(root, '托管标签页软上限')?.props.disabled, false);
+
+    // Switch to EN and confirm zero CJK leak
+    h.setLang('en');
+    root.rerender();
+    const enText = textOf(root.getTree());
+    assert.ok(!CJK_RE.test(enText), `EN tab cleanup config leaked CJK: ${enText}`);
+    assert.match(textOf(getSummaryTag(root)), /Tab cleanup 10m · 5 tabs/);
+    assert.match(enText, /automatic tab cleanup/i);
+    assert.match(enText, /Every 30 seconds.*idle background tabs.*automatically/);
+    assert.match(enText, /verified reload restarts the timer.*even if you switch back/);
+    assert.match(enText, /least recently used.*1 idle minute/);
+    assert.match(enText, /drafts.*temporarily exceed the limit.*reopens the same chat/);
+
+    // Independent validation for tabIdleMinutes (0–1440)
+    h.setLang('zh');
+    root.rerender();
+    for (const badIdle of ['-1', '1441', '10.5', '', 'abc']) {
+      getInputByLabel(root, '后台空闲回收（分钟）').props.onChange({ target: { value: badIdle } });
+      root.rerender();
+      findButtons(root.getTree(), '保存高级设置')[0].props.onClick();
+      await h.flushMicrotasks();
+      root.rerender();
+      assert.equal(h.rpcCalls.filter((c) => c.method === 'updateSettings').length, 0, `Should block invalid tabIdleMinutes=${badIdle}`);
+      assert.equal(getInputByLabel(root, '后台空闲回收（分钟）')?.props['aria-invalid'], 'true');
+      assert.match(textOf(root.getTree()), /请输入 0–1440 的整数分钟/);
+    }
+
+    // Switching to EN re-localizes active tabIdleMinutes error without CJK leak
+    h.setLang('en');
+    root.rerender();
+    const enIdleErr = textOf(root.getTree());
+    assert.match(enIdleErr, /Enter an integer from 0 to 1440 minutes/);
+    assert.ok(!CJK_RE.test(enIdleErr), `EN leaked CJK during tabIdleMinutes validation: ${enIdleErr}`);
+
+    // Independent validation for maxManagedTabs (1–50)
+    h.setLang('zh');
+    root.rerender();
+    getInputByLabel(root, '后台空闲回收（分钟）').props.onChange({ target: { value: '15' } });
+    root.rerender();
+    for (const badMax of ['0', '51', '2.5', '-1', '', 'xyz']) {
+      getInputByLabel(root, '托管标签页软上限').props.onChange({ target: { value: badMax } });
+      root.rerender();
+      findButtons(root.getTree(), '保存高级设置')[0].props.onClick();
+      await h.flushMicrotasks();
+      root.rerender();
+      assert.equal(h.rpcCalls.filter((c) => c.method === 'updateSettings').length, 0, `Should block invalid maxManagedTabs=${badMax}`);
+      assert.equal(getInputByLabel(root, '托管标签页软上限')?.props['aria-invalid'], 'true');
+      assert.match(textOf(root.getTree()), /请输入 1–50 的整数/);
+    }
+
+    // EN re-localization for maxManagedTabs error
+    h.setLang('en');
+    root.rerender();
+    const enMaxErr = textOf(root.getTree());
+    assert.match(enMaxErr, /Enter an integer from 1 to 50/);
+    assert.ok(!CJK_RE.test(enMaxErr), `EN leaked CJK during maxManagedTabs validation: ${enMaxErr}`);
+
+    // Setting tabIdleMinutes to 0 disables maxManagedTabs, clears its error, updates copy, and saves 0 without invalid maxManagedTabs
+    getInputByLabel(root, 'Idle tab cleanup (minutes)').props.onChange({ target: { value: '0' } });
+    root.rerender();
+    const disabledMaxInput = getInputByLabel(root, 'Soft limit for managed tabs');
+    assert.equal(disabledMaxInput?.props.disabled, true);
+    assert.equal(disabledMaxInput?.props['aria-invalid'], undefined);
+    assert.ok(getOffBadge(root), 'Expected Off badge when draft idle minutes is 0');
+    const offDraftText = textOf(root.getTree());
+    assert.match(offDraftText, /limit is inactive/);
+    assert.doesNotMatch(offDraftText, /least recently used/);
+    assert.ok(!CJK_RE.test(offDraftText));
+
+    findButtons(root.getTree(), 'Save settings')[0].props.onClick();
+    await h.flushMicrotasks();
+    root.rerender();
+    const calls = h.rpcCalls.filter((c) => c.method === 'updateSettings');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].req.tabIdleMinutes, 0);
+    assert.equal(Object.hasOwn(calls[0].req, 'maxManagedTabs'), false);
+    root.unmount();
+    h.dispose();
+  }
+
+  // 2. Editing only maxManagedTabs sends only maxManagedTabs (not tabIdleMinutes), and valid boundaries work
+  {
+    const { h, root } = await mount('en', { tabIdleMinutes: 20, maxManagedTabs: 8 });
+
+    assert.equal(getInputByLabel(root, 'Idle tab cleanup (minutes)')?.props.value, '20');
+    assert.equal(getInputByLabel(root, 'Soft limit for managed tabs')?.props.value, '8');
+    getInputByLabel(root, 'Soft limit for managed tabs').props.onChange({ target: { value: '50' } });
+    root.rerender();
+    findButtons(root.getTree(), 'Save settings')[0].props.onClick();
+    await h.flushMicrotasks();
+    const calls = h.rpcCalls.filter((c) => c.method === 'updateSettings');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].req.maxManagedTabs, 50);
+    assert.equal(Object.prototype.hasOwnProperty.call(calls[0].req, 'tabIdleMinutes'), false);
+    root.unmount();
+    h.dispose();
+  }
+
+  // 3. Saved tabIdleMinutes=0 renders summary off state and disabled maxManagedTabs in zh/en
+  {
+    const { h, root } = await mount('zh', { tabIdleMinutes: 0, maxManagedTabs: 12 });
+
+    assert.equal(getSummaryTag(root)?.props['data-tab-cleanup-summary'], 'off');
+    assert.match(textOf(getSummaryTag(root)), /标签页清理已关/);
+    assert.equal(getInputByLabel(root, '后台空闲回收（分钟）')?.props.value, '0');
+    assert.equal(getInputByLabel(root, '托管标签页软上限')?.props.value, '12');
+    assert.equal(getInputByLabel(root, '托管标签页软上限')?.props.disabled, true);
+    assert.match(textOf(root.getTree()), /数量限制不生效/);
+
+    h.setLang('en');
+    root.rerender();
+    assert.match(textOf(getSummaryTag(root)), /Tab cleanup off/);
+    assert.ok(!CJK_RE.test(textOf(root.getTree())));
+    root.unmount();
+    h.dispose();
+  }
+
+  // 4. Dirty edits and active validation errors survive background refresh polls
+  {
+    const { h, root } = await mount('en', { tabIdleMinutes: 10, maxManagedTabs: 5 });
+
+    getInputByLabel(root, 'Idle tab cleanup (minutes)').props.onChange({ target: { value: '1440' } });
+    getInputByLabel(root, 'Soft limit for managed tabs').props.onChange({ target: { value: '0' } });
+    root.rerender();
+    findButtons(root.getTree(), 'Save settings')[0].props.onClick();
+    await h.flushMicrotasks();
+    root.rerender();
+    assert.equal(getInputByLabel(root, 'Soft limit for managed tabs')?.props['aria-invalid'], 'true');
+
+    // Simulate background state poll changing unrelated and tab settings
+    h.setState(makeConfigState({ cdpUrl: 'http://127.0.0.1:9555', tabIdleMinutes: 30, maxManagedTabs: 9 }));
+    const pollTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms >= 2500);
+    assert.ok(pollTimer, 'Expected background poll timer');
+    pollTimer.fn();
+    await h.flushMicrotasks();
+    root.rerender();
+    assert.equal(getInputByLabel(root, 'Idle tab cleanup (minutes)')?.props.value, '1440');
+    assert.equal(getInputByLabel(root, 'Soft limit for managed tabs')?.props.value, '0');
+    assert.equal(getInputByLabel(root, 'Soft limit for managed tabs')?.props['aria-invalid'], 'true');
+
+    // Fix maxManagedTabs to lower boundary 1 and save both edited fields
+    getInputByLabel(root, 'Soft limit for managed tabs').props.onChange({ target: { value: '1' } });
+    root.rerender();
+    findButtons(root.getTree(), 'Save settings')[0].props.onClick();
+    await h.flushMicrotasks();
+    const calls = h.rpcCalls.filter((c) => c.method === 'updateSettings');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].req.cdpUrl, 'http://127.0.0.1:9555');
+    assert.equal(calls[0].req.tabIdleMinutes, 1440);
+    assert.equal(calls[0].req.maxManagedTabs, 1);
+    root.unmount();
+    h.dispose();
+  }
+});
+
 test('Chrome profile directory migration renders all statuses, full-width wrapping CSS, active vs target separation, and updateSettings feedback in zh/en', async () => {
   const sid = 'sess-profile-migration';
   const activeDir = 'D:\\Profiles\\GeminiVeryLongCurrentActiveDirectoryPath\\UserData';
@@ -2515,6 +2723,14 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
       canRefresh: false,
     },
     {
+      entry: { model: 'web:Helium', status: 'loading_timeout' },
+      sel: { current: { provider: 'gemini-web-cdp', model: 'web:Helium' } },
+      role: 'status',
+      zhMatch: /模型菜单尚未就绪.*未发送.*本会话重试/,
+      enMatch: /model menu.*not ready.*Nothing was sent.*retry in this session/,
+      canRefresh: false,
+    },
+    {
       entry: { model: 'web:Neon', reasoningEffort: 'high', status: 'unverified' },
       sel: { current: { provider: 'gemini-web-cdp', model: 'web:Neon', reasoningEffort: 'high' } },
       role: 'status',
@@ -2539,11 +2755,14 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
 
   for (const lang of ['zh', 'en']) {
     for (const tc of statuses) {
-      const state = makeBaseState(sid, { syncStatus: 'in_sync' }, { modelChecks: { [sid]: tc.entry } });
+      const blank = tc.entry.status === 'loading_timeout';
+      const state = makeBaseState(sid, { syncStatus: 'in_sync' }, {
+        modelChecks: { [sid]: tc.entry }, ...(blank && { bindings: {}, connectorStatus: 'ok' }),
+      });
       const h = createHarness({ lang, initialState: state });
       const { Comp: DockComp } = h.registeredSlots.get('conversation.input.dock');
       const root = h.createRoot(DockComp);
-      root.render(makeCheckProps(sid, tc.sel, false));
+      root.render(makeCheckProps(sid, tc.sel, blank));
       await h.flushMicrotasks();
       root.rerender();
 
@@ -2674,11 +2893,12 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
   }
 });
 
-test('refresh failing to verify the browser labels a cached catalog and keeps the missing-selection warning', async () => {
+test('successful refresh describes the list and target-tab check, a failed refresh keeps the cache warning', async () => {
   const sid = 'unverified-refresh';
   const selection = { provider: 'gemini-web-cdp', model: 'web:Neon' };
-  for (const lang of ['zh', 'en']) {
-    const h = createHarness({ lang, modelsVerified: false, initialState: makeBaseState(sid, {}, {
+  for (const lang of ['zh', 'en']) for (const modelsVerified of [false, true]) {
+    const h = createHarness({ lang, modelsVerified, initialState: makeBaseState(sid, {}, {
+      bindings: {}, connectorStatus: 'ok',
       modelChecks: { [sid]: { model: selection.model, status: 'model_missing' } },
     }) });
     const root = h.createRoot(h.registeredSlots.get('conversation.input.dock').Comp);
@@ -2688,9 +2908,14 @@ test('refresh failing to verify the browser labels a cached catalog and keeps th
     findButtons(root.getTree(), lang === 'zh' ? '刷新模型' : 'Refresh models')[0].props.onClick();
     await h.flushMicrotasks();
     root.rerender();
-    assert.match(textOf(root.getTree()), /保留上次读取的列表|Showing the previous list/);
-    assert.match(textOf(root.getTree()), /已不可用|no longer available/);
-    assert.doesNotMatch(textOf(root.getTree()), /已同步 2|Synced 2/);
+    const text = textOf(root.getTree());
+    if (modelsVerified) {
+      assert.match(text, lang === 'zh' ? /已更新模型列表.*2.*目标标签页核对/ : /Model list updated.*2.*target tab before sending/);
+    } else {
+      assert.match(text, /保留上次读取的列表|Showing the previous list/);
+      assert.doesNotMatch(text, /已更新模型列表|Model list updated/);
+    }
+    assert.match(text, /已不可用|no longer available/);
     root.unmount();
     h.dispose();
   }

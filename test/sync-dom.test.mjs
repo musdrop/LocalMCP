@@ -21,6 +21,8 @@ import {
   buildReadyAndBaselineScript,
   buildThinkingLevelScript,
   buildVerifyComposerScript,
+  buildWatchTabScript,
+  guardPickerPage,
 } from '../dsh-plugin/cdp/dom-scripts.js';
 import { syncModelPicker } from '../dsh-plugin/cdp/model-picker.js';
 import { createGeminiBindingStore, createGeminiCdpLlmAdapter, GEMINI_CDP_PROVIDER_ID } from '../dsh-plugin/gemini-cdp-llm.js';
@@ -295,6 +297,7 @@ function makeDomEnv(rootChildren = [], { href = 'https://gemini.google.com/app/c
   const run = (script) => vm.runInNewContext(script, {
     document: doc,
     window: win,
+    performance: win.performance,
     Event: class Event { constructor(type) { this.type = type; } },
     URL,
     Map,
@@ -309,6 +312,69 @@ test('dom-selectors exports isolated selector groups', () => {
   assert.ok(GEMINI_CONVERSATION_CONTAINER_SELECTORS.includes('.conversation-container'));
   assert.ok(GEMINI_COMPOSER_ATTACHMENT_SELECTORS.includes('uploader-file-preview'));
   assert.ok(GEMINI_USER_ATTACHMENT_SELECTORS.includes('user-query-file-preview'));
+});
+
+test('tab cleanup requires a background document and respects recent visibility, focus, menus and attachments', () => {
+  const { doc, el, run, win } = makeDomEnv([], { href: 'https://gemini.google.com/app' });
+  const input = el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } });
+  doc.childNodes = [input];
+  const probe = () => run(buildReadyAndBaselineScript({ probe: true, forCleanup: true }));
+  const entries = [];
+  win.performance = { timeOrigin: 1234, now: () => 200000, getEntriesByType: () => entries };
+  assert.equal(probe().background, false);
+  Object.assign(doc, { hidden: true, visibilityState: 'hidden', hasFocus: () => true });
+  assert.equal(probe().background, false);
+  doc.hasFocus = () => false;
+  assert.equal(probe().background, true);
+  entries.push({ name: 'visible', startTime: 0 }, { name: 'hidden', startTime: 190000 });
+  assert.equal(probe().background, false);
+  entries.at(-1).startTime = 50000;
+  assert.equal(probe().hiddenForMs, 150000);
+  assert.equal(probe().background, true);
+  doc.childNodes.push(el('gem-menu', { attrs: { 'data-test-id': 'gem-mode-menu' } }));
+  assert.equal(probe().background, false);
+  doc.childNodes = [input, el('uploader-file-preview')];
+  assert.equal(probe().hasDraft, true);
+  assert.equal(run(buildReadyAndBaselineScript({ probe: true })).background, undefined);
+});
+
+test('navigation observation is opt-in, survives detached reads and stops picker actions after a quick return', () => {
+  const blank = 'https://gemini.google.com/app';
+  const { win, run, setHref } = makeDomEnv([], { href: blank });
+  const events = new EventTarget();
+  const nav = new EventTarget();
+  nav.currentEntry = { key: 'blank' };
+  nav.entries = () => [nav.currentEntry];
+  win.addEventListener = events.addEventListener.bind(events);
+  win.removeEventListener = events.removeEventListener.bind(events);
+  win.navigation = nav;
+  win.performance = { timeOrigin: 1234 };
+  const read = () => run(buildReadyAndBaselineScript({ probe: true, forCleanup: true }));
+  const initial = read();
+  assert.equal(initial.tabTaken, undefined);
+  assert.equal(run(buildWatchTabScript({ ...initial, documentId: 1 })), false);
+  assert.equal(read().tabTaken, undefined);
+  assert.equal(run(buildWatchTabScript(initial)), true);
+  assert.equal(run(buildWatchTabScript(initial)), true);
+  const change = url => {
+    setHref(url);
+    nav.dispatchEvent(new Event('currententrychange'));
+  };
+  const chat = `${blank}/one-chat`;
+  change(chat);
+  change(`${chat}#section`);
+  change(chat);
+  const before = read();
+  assert.equal(before.tabTaken, false, 'opening the first chat and moving inside it are allowed');
+  const touch = guardPickerPage('++window.actions', before);
+  win.actions = 0;
+  assert.equal(run(touch), 1);
+  change(`${blank}/another-chat`);
+  change(chat);
+  assert.equal(read().tabTaken, true);
+  assert.equal(run(buildWatchTabScript(before)), false, 'a later observation cannot re-arm it');
+  assert.equal(run(touch).code, 'CHAT_ID_MISMATCH');
+  assert.equal(win.actions, 1);
 });
 
 test('buildReadConversationTurnsScript: container mode preserves gaps, rejects reversed pairing, and describes attachments', () => {
@@ -1244,6 +1310,27 @@ function makePickerPage() {
   });
   return { ...env, state, client, sync, root, button, open, close, updateButton };
 }
+
+test('a first-send picker never changes or dismisses a menu on a replacement document or account', async () => {
+  for (const change of ['reload', 'account']) {
+    const { sync, run, win, setHref, button, open, state } = makePickerPage();
+    setHref('https://gemini.google.com/app');
+    win.performance = { timeOrigin: 1234 };
+    const startupPage = run(buildReadyAndBaselineScript({ probe: true }));
+    assert.equal(startupPage.documentId, 1234);
+    button.onClick = () => {
+      open();
+      if (change === 'reload') win.performance.timeOrigin++;
+      else setHref('https://gemini.google.com/u/1/app');
+    };
+    await assert.rejects(sync({ modelLabel: 'Helium', expectedChatId: null, startupPage, startupTimeoutMs: 500 }),
+      { message: /网页对话已变化/, submitted: false });
+    assert.equal(state.opens, 1);
+    assert.deepEqual(state.clicks, []);
+    assert.equal(state.escapes, 0);
+    assert.deepEqual(state.snapshots, []);
+  }
+});
 
 test('model picker reads only the selected model after switching, without inventing levels or changing provider defaults', async () => {
   const { sync, state, root } = makePickerPage();

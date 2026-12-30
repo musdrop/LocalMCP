@@ -4,7 +4,7 @@ import { assertLoopbackWsUrl, createCdpClient, evalJson, fetchWithTimeout, GEMIN
 import { GEMINI_THINKING_LEVELS } from './dom-selectors.js';
 import {
   buildClickModelOptionScript, buildDetectModelSwitcherScript, buildOpenModelMenuScript,
-  buildReadModelMenuOptionsScript, buildReadyAndBaselineScript, buildThinkingLevelScript,
+  buildReadModelMenuOptionsScript, buildReadyAndBaselineScript, buildThinkingLevelScript, guardPickerPage,
 } from './dom-scripts.js';
 
 export const effortName = id => GEMINI_THINKING_LEVELS.find(level => level.id === id)?.name;
@@ -47,21 +47,34 @@ function unavailable(status, message, efforts) {
 
 export async function syncModelPicker(client, cdpSessionId, {
   modelLabel = '', reasoningEffort, expectedChatId, signal, timeoutMs = 2200, pollIntervalMs = 100,
-  inspectOnly = false, onSnapshot = () => {},
+  inspectOnly = false, onSnapshot = () => {}, startupTimeoutMs = 0, startupPage, onWaiting,
 } = {}) {
   const target = modelLabel.toLowerCase();
   const requested = reasoningEffort !== undefined;
   const effort = effortName(reasoningEffort);
   const tick = Math.max(1, Math.min(100, pollIntervalMs, timeoutMs / 6));
   const settle = Math.min(400, timeoutMs / 2);
+  // A fresh /app can render the editor before the picker is wired up. Share
+  // one startup allowance across the trigger, overlay and selected button.
+  const started = performance.now();
+  const startupUntil = startupTimeoutMs ? started + startupTimeoutMs : 0;
+  const deadline = start => Math.max(start + timeoutMs, startupUntil);
+  let notified = false;
   const evaluate = async script => {
     signal?.throwIfAborted();
-    const result = await evalJson(client, script, cdpSessionId, { signal, timeoutMs: Math.max(1000, timeoutMs) });
+    if (startupUntil && !notified && performance.now() - started >= timeoutMs) {
+      notified = true;
+      onWaiting?.();
+    }
+    const result = await evalJson(client, guardPickerPage(script, startupPage), cdpSessionId, { signal, timeoutMs: Math.max(1000, timeoutMs) });
     if (result?.code === 'CHAT_ID_MISMATCH') throw unavailable('unverified', '核对模型时网页对话已变化，已停止操作。');
     return result;
   };
   const detect = label => evaluate(buildDetectModelSwitcherScript(label, { open: false, expectedChatId }));
-  const unconfirmed = () => unavailable('unverified', `无法确认 Gemini 网页${target ? `模型「${modelLabel}」` : '模型'}${requested ? `的推理等级「${effort || reasoningEffort}」` : ''}。请刷新模型后重试。`);
+  const unconfirmed = () => unavailable('unverified', `无法确认 Gemini 网页${target ? `模型「${modelLabel}」` : '模型'}${requested ? `的推理等级「${effort || reasoningEffort}」` : ''}。未发送消息，请在网页核对当前选择后重试。`);
+  const notReady = () => startupUntil
+    ? unavailable('loading_timeout', `Gemini 新标签页的模型菜单尚未就绪，无法确认模型「${modelLabel}」。消息未发送，请等网页加载完成后在本会话重试。`)
+    : unconfirmed();
   let ownsMenu = false;
   let switched = false;
   let sawAmbiguous = false;
@@ -79,23 +92,30 @@ export async function syncModelPicker(client, cdpSessionId, {
     const page = await evaluate(buildReadyAndBaselineScript({ probe: true }));
     if (!page?.ready) throw unconfirmed();
     if (page.busy || page.hasDraft || page.editing) throw unavailable('busy', 'Gemini 网页正在生成或有草稿，已暂停切换。');
+    if (startupPage && (page.userQueryCount !== startupPage.userQueryCount || page.responseCount !== startupPage.responseCount)) {
+      throw unavailable('unverified', '核对模型时网页内容已变化，消息未发送。');
+    }
   }
 
   async function openMenu(waitForSelection = '') {
-    const start = performance.now();
+    const triggerDeadline = deadline(performance.now());
     let opened = await evaluate(buildOpenModelMenuScript(expectedChatId));
-    // A new background tab can expose its composer before the model button.
-    while (opened?.found === false && performance.now() - start < timeoutMs) {
+    while (opened?.found === false && performance.now() < triggerDeadline) {
       await sleep(tick, signal);
+      if (startupPage) {
+        if (!(await detect(modelLabel))?.found) continue;
+        await checkIdleBeforeChange();
+      }
       opened = await evaluate(buildOpenModelMenuScript(expectedChatId));
     }
-    if (!opened?.found) throw unconfirmed();
+    if (!opened?.found) throw notReady();
     if (!ownsMenu && opened.alreadyOpen) throw unavailable('busy', 'Gemini 网页模型菜单已打开，请关闭后重试。');
     ownsMenu ||= Boolean(opened.openedMenu);
     const openedAt = performance.now();
-    let retried = false;
+    const menuDeadline = deadline(openedAt);
+    let retryAt = openedAt + settle;
     let signature, stableSince;
-    do {
+    for (;;) {
       await sleep(tick, signal);
       const menu = await evaluate(readMenu);
       const now = performance.now();
@@ -108,15 +128,22 @@ export async function syncModelPicker(client, cdpSessionId, {
         // Missing rows and level groups often render after the first frame.
         const delay = !found || !menu.options.length || (menu.menu && (!menu.hasThinkingLevels || selected.length !== 1))
           ? settle : menu.menu ? tick : 0;
-        if (ready && now - stableSince >= delay) return menu;
-      } else if (!retried && !menu?.menu && now - openedAt >= settle && ownsMenu) {
-        // Some background tabs ignore the outer custom element's first click.
-        // The script checks again for an open menu before clicking its button.
+        // A mounted shell or partial list is not proof that a model vanished.
+        const loading = !menu.options.length || !found || (menu.menu && selected.length !== 1);
+        if (ready && now - stableSince >= delay && (!loading || now >= startupUntil)) {
+          if (startupUntil && !menu.options.length && !hasAmbiguous(menu)) throw notReady();
+          return menu;
+        }
+      } else if (!menu?.menu && now >= retryAt && now < menuDeadline && ownsMenu) {
+        // The trigger may be visible before it has a click handler. Only
+        // re-open an absent overlay, never re-click a model or the send button.
+        if (startupUntil) await checkIdleBeforeChange();
         await evaluate(buildOpenModelMenuScript(expectedChatId, { retry: true }));
-        retried = true;
+        retryAt = now < startupUntil ? now + Math.max(250, timeoutMs) : Infinity;
       }
-    } while (performance.now() - openedAt < timeoutMs);
-    throw unconfirmed();
+      if (now >= menuDeadline) break;
+    }
+    throw waitForSelection ? unconfirmed() : notReady();
   }
 
   async function readLevels(menu, label, afterClick = false) {
@@ -152,12 +179,12 @@ export async function syncModelPicker(client, cdpSessionId, {
   }
 
   async function waitForButton(label, checkEffort = false) {
-    const start = performance.now();
+    const until = deadline(performance.now());
     do {
       const pill = await detect(label);
       if (pill?.alreadySelected && (!checkEffort || !pill.reasoningEffort || pill.reasoningEffort === reasoningEffort)) return pill;
       await sleep(tick, signal);
-    } while (performance.now() - start < timeoutMs);
+    } while (performance.now() < until);
     throw unconfirmed();
   }
 
@@ -226,7 +253,7 @@ export async function syncModelPicker(client, cdpSessionId, {
   } finally {
     if (ownsMenu) {
       // Avoid sending Escape to the composer when the option closed its menu.
-      const visible = await evalJson(client, readMenu, cdpSessionId, { timeoutMs: 800 }).catch(() => null);
+      const visible = await evalJson(client, guardPickerPage(readMenu, startupPage), cdpSessionId, { timeoutMs: 800 }).catch(() => null);
       if (visible?.menu || visible?.options?.length) await client.send('Input.dispatchKeyEvent', {
         type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
       }, cdpSessionId, { timeoutMs: 800 }).catch(() => {});

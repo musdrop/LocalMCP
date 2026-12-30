@@ -344,7 +344,82 @@ export function buildCheckLoginStateScript() {
   })()`;
 }
 
-export function buildReadyAndBaselineScript({ probe = false } = {}) {
+// CDP detaches between turns. Observe committed SPA navigations in the tab
+// itself, without polling, intercepting clicks or wrapping the site's history.
+const TAB_WATCH = '__localmcp_tab_navigation_v1';
+
+function watchTab(key, href, doc, previousDoc, chatId) {
+  const slot = Symbol.for(key);
+  const nav = window.navigation;
+  if (!nav?.currentEntry?.key || window.location.href !== href || performance.timeOrigin !== doc) return false;
+  if (window[slot]) return !window[slot].taken && window[slot].from === previousDoc;
+
+  let chat = chatId(href);
+  if (previousDoc !== null) {
+    // A clean pagehide in the previous document must belong to THIS load.
+    // Back/forward, a subsequent reload after leaving, and a copied tab can't
+    // establish ownership. Storage denial only disables reload recovery.
+    const timing = performance.getEntriesByType('navigation')[0];
+    if (!chat || timing?.type !== 'reload' || timing.name !== href || timing.redirectCount || doc <= previousDoc) return false;
+    const ticket = JSON.parse(window.sessionStorage.getItem(key));
+    window.sessionStorage.removeItem(key);
+    if (ticket?.doc !== previousDoc || ticket.entry !== nav.currentEntry.key || ticket.length !== nav.entries().length
+        || !(ticket.at >= doc && ticket.at <= doc + performance.now())) return false;
+  }
+
+  const state = { taken: false, from: previousDoc };
+  const account = url => new URL(url).pathname.match(/^\/u\/(\d+)(?:\/|$)/)?.[1] || '0';
+  const initialAccount = account(href);
+  // Capture these while the document is fully active. During pagehide the
+  // Navigation API may already expose a null entry or an empty history.
+  let entry = nav.currentEntry.key;
+  let length = nav.entries().length;
+  function abandon() {
+    state.taken = true;
+    nav.removeEventListener('navigate', navigating);
+    nav.removeEventListener('currententrychange', changed);
+    window.removeEventListener('pagehide', leaving);
+  }
+  function check(url) {
+    if (url === href && !chat) return;
+    const next = chatId(url);
+    if (!next || (chat && next !== chat) || account(url) !== initialAccount) return abandon();
+    // A new /app may transition once to its first chat. The host still
+    // requires the journal's acknowledgement before converting the blank.
+    chat = next;
+  }
+  function navigating(event) {
+    if (event.navigationType !== 'reload') check(event.destination.url);
+  }
+  function changed() {
+    check(window.location.href);
+    entry = nav.currentEntry?.key;
+    length = nav.entries().length;
+  }
+  function leaving(event) {
+    abandon(); // A document restored from the back/forward cache stays protected.
+    if (!chat || !entry || event.persisted) return;
+    try {
+      // One per-tab handoff. No URL, session ID, user content or credentials.
+      window.sessionStorage.setItem(key, JSON.stringify({ doc, entry, length, at: doc + performance.now() }));
+    } catch { /* storage unavailable */ }
+  }
+  nav.addEventListener('navigate', navigating);
+  nav.addEventListener('currententrychange', changed);
+  window.addEventListener('pagehide', leaving);
+  window[slot] = state;
+  return true;
+}
+
+export function buildWatchTabScript({ href, documentId }, previousDoc = null) {
+  return `(() => {
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    try { return (${watchTab})(${JSON.stringify(TAB_WATCH)}, ${JSON.stringify(href)}, ${JSON.stringify(documentId)}, ${JSON.stringify(previousDoc)}, extractGeminiChatIdInPage); }
+    catch { return false; }
+  })()`;
+}
+
+export function buildReadyAndBaselineScript({ probe = false, forCleanup = false } = {}) {
   return `(() => {
     const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
     const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
@@ -432,10 +507,18 @@ export function buildReadyAndBaselineScript({ probe = false } = {}) {
     }
     const busy = isPageBusy(lastResp, Boolean(lastResp));
     const needsLogin = detectNeedsLogin(inputFound);
+    ${forCleanup ? `const visibility = globalThis.performance?.getEntriesByType?.('visibility-state')?.at(-1);
+    const hiddenForMs = visibility?.name === 'hidden' ? performance.now() - visibility.startTime : null;
+    const background = document.hidden === true && document.visibilityState === 'hidden' && document.hasFocus?.() === false
+      && (!visibility || hiddenForMs >= 60000)
+      && !${visibleModelMenus}.length;` : ''}
     return {
       ready: inputFound,
       readyState: document.readyState || 'complete',
+      documentId: globalThis.performance?.timeOrigin,
+      tabTaken: window[Symbol.for('${TAB_WATCH}')]?.taken,
       hidden: document.hidden === true,
+      ${forCleanup ? 'background, hiddenForMs,' : ''}
       busy,
       hasDraft,
       editing: draftInfo.editing,
@@ -1133,6 +1216,18 @@ export function buildClickMentionOptionScript(mentionName) {
     const best = candidates[0];
     best.el.click();
     return { selected: true, text: best.txt, tool: best.tool };
+  })()`;
+}
+
+// A reload or account switch can still look like a blank /app. Check inside
+// the same evaluation that would click a control or read its selected state.
+export function guardPickerPage(script, page) {
+  if (!Number.isFinite(page?.documentId)) return script;
+  return `(() => {
+    if (globalThis.performance?.timeOrigin !== ${JSON.stringify(page.documentId)}
+        ${page.tabTaken ? '' : `|| window[Symbol.for('${TAB_WATCH}')]?.taken === true`}
+        || window.location.href !== ${JSON.stringify(page.href)}) return { code: 'CHAT_ID_MISMATCH' };
+    return ${script};
   })()`;
 }
 

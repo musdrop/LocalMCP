@@ -82,6 +82,8 @@ const REQUEST_VALIDATORS = {
     checkOptionalNumber(v, 'port', 'updateSettings');
     checkOptionalNumber(v, 'replyTimeoutMinutes', 'updateSettings');
     checkOptionalNumber(v, 'postToolTimeoutMinutes', 'updateSettings');
+    checkOptionalNumber(v, 'tabIdleMinutes', 'updateSettings');
+    checkOptionalNumber(v, 'maxManagedTabs', 'updateSettings');
   },
 };
 

@@ -4299,13 +4299,27 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
       await assert.rejects(() => svc.updateSettings({ [key]: value }), /1–1440/);
     }
   }
+  for (const tabIdleMinutes of [null, -1, 1.5, 1441, '10']) {
+    await assert.rejects(() => svc.updateSettings({ tabIdleMinutes }), /0–1440/);
+  }
+  for (const maxManagedTabs of [null, 0, 2.5, 51, '5']) {
+    await assert.rejects(() => svc.updateSettings({ tabIdleMinutes: 1, maxManagedTabs }), /1–50/);
+  }
   const defaults = (await svc.updateSettings({})).cdp.runtimeSettings;
   assert.equal(defaults.replyTimeoutMinutes, 15);
   assert.equal(defaults.postToolTimeoutMinutes, 10);
+  assert.equal(defaults.tabIdleMinutes, 10);
+  assert.equal(defaults.maxManagedTabs, 5);
+  const off = await svc.updateSettings({ tabIdleMinutes: 0, maxManagedTabs: 1 });
+  assert.equal(off.cdp.runtimeSettings.tabIdleMinutes, 0);
+  assert.equal(off.cdp.runtimeSettings.maxManagedTabs, 1);
+  assert.equal(off.cdpAction.restartPending, false);
   const saved = await svc.updateSettings({
     cdpUrl: 'http://127.0.0.1:9444',
     replyTimeoutMinutes: 1,
     postToolTimeoutMinutes: 1440,
+    tabIdleMinutes: 1440,
+    maxManagedTabs: 50,
     mcpMentionName: 'MyMCP',
     chromeBin: 'C:\\Chrome\\chrome.exe',
     chromeProfileDir: path.join(dir, 'custom-profile'),
@@ -4323,6 +4337,8 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
   assert.equal(saved.cdp.runtimeSettings.mcpMentionName, 'MyMCP');
   assert.equal(saved.cdp.runtimeSettings.replyTimeoutMinutes, 1);
   assert.equal(saved.cdp.runtimeSettings.postToolTimeoutMinutes, 1440);
+  assert.equal(saved.cdp.runtimeSettings.tabIdleMinutes, 1440);
+  assert.equal(saved.cdp.runtimeSettings.maxManagedTabs, 50);
   const stale = await svc.syncCdpSession({ mode: 'stop_waiting', sessionId: 'none', waitId: 'old' });
   assert.equal(stale.cdpAction.status, 'stale_confirmation');
   assert.equal(editedConfigs.length, 1);

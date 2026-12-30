@@ -245,6 +245,9 @@ export function createGeminiBindingStore({ stateFile, onError = null } = {}) {
     get corruptBackupPath() {
       return corruptBackupPath;
     },
+    has(sessionId) {
+      return Object.hasOwn(bindings, sessionId);
+    },
     get(sessionId) {
       if (!sessionId) return null;
       const key = String(sessionId);
@@ -299,6 +302,16 @@ export function createGeminiBindingStore({ stateFile, onError = null } = {}) {
         sessionId,
         ...cloneValue(bindings[sessionId]),
       }));
+    },
+    // Cleanup rechecks ownership just before closing. Do not copy every
+    // session's conversation ledger for each page on every pass.
+    isTabClaimedByOther(sessionId, tabId, chatId) {
+      return Object.keys(bindings).some(sid => {
+        if (sid === sessionId) return false;
+        const b = bindings[sid];
+        return b.tabId === tabId || b.pendingDelivery?.tabId === tabId || b.reviewedDelivery?.tabId === tabId
+          || (chatId && (b.chatId === chatId || extractGeminiChatId(b.chatUrl) === chatId));
+      });
     },
     getMeta(key) {
       if (!key) return null;
