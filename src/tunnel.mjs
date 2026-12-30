@@ -7,7 +7,22 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const runFile = promisify(execFile);
+const exists = (file) => fs.promises.access(file).then(() => true, () => false);
+
+export async function findCommand(name) {
+  try {
+    const { stdout } = await runFile(process.platform === 'win32' ? 'where.exe' : 'which', [name], {
+      encoding: 'utf8', windowsHide: true, timeout: 3000, killSignal: 'SIGKILL',
+    });
+    const first = stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+    if (first && await exists(first)) return first;
+  } catch (_) { /* unavailable */ }
+  return null;
+}
 
 export const QUICK_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 // The free localhost.run tunnels are served from <id>.<region>.lhr.life.
@@ -35,29 +50,19 @@ function downloadAssetForPlatform() {
   return null;
 }
 
-export function findInstalledCloudflared(stateDir) {
+export async function findInstalledCloudflared(stateDir) {
   const envBin = (process.env.LOCALMCP_CLOUDFLARED_BIN || process.env.GB_CLOUDFLARED_BIN)
     && String(process.env.LOCALMCP_CLOUDFLARED_BIN || process.env.GB_CLOUDFLARED_BIN).trim();
-  if (envBin && fs.existsSync(envBin)) return envBin;
+  if (envBin && await exists(envBin)) return envBin;
 
   const asset = downloadAssetForPlatform();
   const managedPath = asset ? path.join(stateDir, 'bin', asset.binaryName) : null;
-  if (managedPath && fs.existsSync(managedPath)) return managedPath;
-
-  const whichCmd = process.platform === 'win32' ? 'where.exe' : 'which';
-  try {
-    const res = spawnSync(whichCmd, ['cloudflared'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
-    if (res.status === 0 && res.stdout) {
-      const first = res.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-      if (first && fs.existsSync(first)) return first;
-    }
-  } catch (_) { /* not in PATH */ }
-
-  return null;
+  if (managedPath && await exists(managedPath)) return managedPath;
+  return findCommand('cloudflared');
 }
 
 export async function ensureCloudflaredBinary(stateDir, { autoDownload = true, log = () => {} } = {}) {
-  const existing = findInstalledCloudflared(stateDir);
+  const existing = await findInstalledCloudflared(stateDir);
   if (existing) return existing;
 
   if (!autoDownload) {
@@ -70,7 +75,7 @@ export async function ensureCloudflaredBinary(stateDir, { autoDownload = true, l
   }
 
   const binDir = path.join(stateDir, 'bin');
-  fs.mkdirSync(binDir, { recursive: true });
+  await fs.promises.mkdir(binDir, { recursive: true });
   const targetPath = path.join(binDir, asset.binaryName);
 
   log('downloading cloudflared from', asset.url);
@@ -83,7 +88,7 @@ export async function ensureCloudflaredBinary(stateDir, { autoDownload = true, l
     // Some networks reset Node's fetch/TLS connection to GitHub release assets
     // while the system crypto stack works. Fall back to PowerShell / curl.
     log('direct download failed:', String((fetchErr && fetchErr.message) || fetchErr), '- trying system fallback');
-    buf = downloadWithSystemTool(asset.url, binDir, log);
+    buf = await downloadWithSystemTool(asset.url, binDir, log);
   }
   if (buf.length < 1024 * 1024) {
     throw new Error('下载的 cloudflared 文件异常过小，已中止');
@@ -91,20 +96,19 @@ export async function ensureCloudflaredBinary(stateDir, { autoDownload = true, l
 
   if (asset.isTgz) {
     const tgzPath = path.join(binDir, 'cloudflared.tgz');
-    fs.writeFileSync(tgzPath, buf);
-    const ex = spawnSync('tar', ['-xzf', tgzPath, '-C', binDir], { encoding: 'utf8', timeout: 30000 });
-    try { fs.unlinkSync(tgzPath); } catch (_) { /* ignore */ }
-    if (ex.status !== 0 || !fs.existsSync(targetPath)) {
-      throw new Error('解压 cloudflared.tgz 失败: ' + (ex.stderr || 'unknown error'));
-    }
+    await fs.promises.writeFile(tgzPath, buf);
+    try {
+      await runFile('tar', ['-xzf', tgzPath, '-C', binDir], { timeout: 30000, killSignal: 'SIGKILL' });
+      await fs.promises.access(targetPath);
+    } finally { await fs.promises.unlink(tgzPath).catch(() => {}); }
   } else {
     const tmpPath = targetPath + '.tmp';
-    fs.writeFileSync(tmpPath, buf);
-    fs.renameSync(tmpPath, targetPath);
+    await fs.promises.writeFile(tmpPath, buf);
+    await fs.promises.rename(tmpPath, targetPath);
   }
 
   if (process.platform !== 'win32') {
-    try { fs.chmodSync(targetPath, 0o755); } catch (_) { /* ignore */ }
+    try { await fs.promises.chmod(targetPath, 0o755); } catch (_) { /* ignore */ }
   }
   return targetPath;
 }
@@ -117,7 +121,7 @@ function escapePsSingleQuoted(s) {
  * Fallback downloader for networks where Node fetch fails but a system HTTP
  * client succeeds. Returns the downloaded bytes; throws on failure.
  */
-function downloadWithSystemTool(url, binDir, log) {
+async function downloadWithSystemTool(url, binDir, log) {
   const tmpPath = path.join(binDir, `cloudflared-download-${process.pid}-${Date.now()}.tmp`);
   try {
     if (process.platform === 'win32') {
@@ -127,27 +131,23 @@ function downloadWithSystemTool(url, binDir, log) {
         "-UseBasicParsing -MaximumRedirection 5 -TimeoutSec 300;",
       ].join(' ');
       log('fallback: powershell Invoke-WebRequest');
-      const ex = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+      await runFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
         encoding: 'utf8',
         timeout: 330000,
+        killSignal: 'SIGKILL',
         windowsHide: true,
       });
-      if (ex.status !== 0 || !fs.existsSync(tmpPath)) {
-        throw new Error(`PowerShell 下载失败: ${(ex.stderr || ex.error?.message || 'unknown error').toString().slice(0, 300)}`);
-      }
     } else {
       log('fallback: curl');
-      const ex = spawnSync('curl', ['-fL', '--retry', '2', '--connect-timeout', '20', '--max-time', '300', '-o', tmpPath, url], {
+      await runFile('curl', ['-fL', '--retry', '2', '--connect-timeout', '20', '--max-time', '300', '-o', tmpPath, url], {
         encoding: 'utf8',
         timeout: 330000,
+        killSignal: 'SIGKILL',
       });
-      if (ex.status !== 0 || !fs.existsSync(tmpPath)) {
-        throw new Error(`curl 下载失败: ${(ex.stderr || ex.error?.message || 'unknown error').toString().slice(0, 300)}`);
-      }
     }
-    return fs.readFileSync(tmpPath);
+    return await fs.promises.readFile(tmpPath);
   } finally {
-    try { fs.unlinkSync(tmpPath); } catch (_) { /* ignore */ }
+    await fs.promises.unlink(tmpPath).catch(() => {});
   }
 }
 
@@ -205,8 +205,8 @@ export class TunnelManager {
       mode: running ? this.mode : (hasTunnelToken ? 'named' : 'quick'),
       pid: running && this.proc ? this.proc.pid : null,
       startedAt: running ? this.startedAt : null,
-      binaryPath: this.binaryPath || findInstalledCloudflared(this.stateDir),
-      binaryInstalled: !!(this.binaryPath || findInstalledCloudflared(this.stateDir)),
+      binaryPath: this.binaryPath,
+      binaryInstalled: !!this.binaryPath,
       hasTunnelToken,
       tunnelPublicUrl: cleanCustomUrl || null,
       publicBaseUrl: effectiveBase || null,
@@ -567,40 +567,34 @@ export class SshTunnelManager {
   }
 }
 
-export function findInstalledTailscale(customBin) {
+export async function findInstalledTailscale(customBin) {
   const candidates = [];
   if (typeof customBin === 'string' && customBin.trim()) candidates.push(customBin.trim());
   if (process.env.LOCALMCP_TAILSCALE_BIN && String(process.env.LOCALMCP_TAILSCALE_BIN).trim()) {
     candidates.push(String(process.env.LOCALMCP_TAILSCALE_BIN).trim());
   }
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (await exists(c)) return c;
   }
-  const whichCmd = process.platform === 'win32' ? 'where.exe' : 'which';
-  try {
-    const res = spawnSync(whichCmd, ['tailscale'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
-    if (res.status === 0 && res.stdout) {
-      const first = res.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-      if (first && fs.existsSync(first)) return first;
-    }
-  } catch (_) { /* ignore */ }
+  const found = await findCommand('tailscale');
+  if (found) return found;
   const known = process.platform === 'win32'
     ? ['C:\\Program Files\\Tailscale\\tailscale.exe', 'C:\\Program Files (x86)\\Tailscale\\tailscale.exe']
     : (process.platform === 'darwin'
       ? ['/Applications/Tailscale.app/Contents/MacOS/Tailscale', '/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale']
       : ['/usr/bin/tailscale', '/usr/local/bin/tailscale']);
   for (const p of known) {
-    if (fs.existsSync(p)) return p;
+    if (await exists(p)) return p;
   }
   return null;
 }
 
-export function detectTailscaleStatus(customBin) {
-  const bin = findInstalledTailscale(customBin);
+export async function detectTailscaleStatus(customBin) {
+  const bin = await findInstalledTailscale(customBin);
   if (!bin) return { installed: false, binPath: null, loggedIn: false, dnsName: null, publicBaseUrl: null };
   try {
-    const res = spawnSync(bin, ['status', '--json'], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
-    if (res.status !== 0 || !res.stdout) {
+    const res = await runFile(bin, ['status', '--json'], { encoding: 'utf8', windowsHide: true, timeout: 4000, killSignal: 'SIGKILL' });
+    if (!res.stdout) {
       return { installed: true, binPath: bin, loggedIn: false, dnsName: null, publicBaseUrl: null, error: (res.stderr || '').trim().slice(0, 200) || null };
     }
     const data = JSON.parse(res.stdout);
@@ -661,7 +655,7 @@ export class TailscaleTunnelManager {
       provider: 'tailscale-funnel',
       pid: running && this.proc ? this.proc.pid : null,
       startedAt: running ? this.startedAt : null,
-      binaryPath: this.binaryPath || findInstalledTailscale(),
+      binaryPath: this.binaryPath,
       publicBaseUrl: running ? this.publicBaseUrl : null,
       lastError: this.lastError,
       lastExitCode: this.lastExitCode,
@@ -679,7 +673,7 @@ export class TailscaleTunnelManager {
       this.publicBaseUrl = null;
       this.recentLogs = [];
 
-      const status = detectTailscaleStatus(tailscaleBin);
+      const status = await detectTailscaleStatus(tailscaleBin);
       if (!status.installed || !status.binPath) {
         this.starting = false;
         this.lastError = '未检测到 tailscale CLI，请先安装并登录 Tailscale（https://tailscale.com）并在后台启用 Funnel。';

@@ -12,7 +12,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
+import { createHttpServer } from './reliability.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -507,7 +507,7 @@ export function createWorkspaceServer(options = {}) {
     };
   }
 
-  const server = http.createServer(async (req, res) => {
+  const server = createHttpServer(async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
     let urlObj;
     try {

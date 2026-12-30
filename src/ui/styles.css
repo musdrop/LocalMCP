@@ -304,6 +304,50 @@ a { color: var(--accent); text-decoration: none; }
   gap: 20px;
 }
 
+/* ---- Boot Loading & Recovery State ---- */
+.boot-state {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 640px;
+}
+.boot-state-main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.boot-state-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.boot-spinner {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 2.5px solid var(--border-strong);
+  border-top-color: var(--accent);
+  flex: none;
+  animation: boot-spin 0.8s linear infinite;
+}
+.boot-slow-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  animation: boot-reveal 0.2s ease 10s forwards;
+}
+@keyframes boot-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes boot-reveal {
+  from { opacity: 0; visibility: hidden; }
+  to { opacity: 1; visibility: visible; pointer-events: auto; }
+}
+
 /* ---- Banners ---- */
 .banner {
   margin-bottom: 16px;

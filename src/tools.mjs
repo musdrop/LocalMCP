@@ -36,6 +36,7 @@ import {
   computeDiffPreview,
   summarizeToolArgs,
   appendAuditEntry,
+  appendAuditEntryAsync,
   cleanupToolOutputDir,
   readSpilledCommandOutput,
   toolReadCommandOutput,
@@ -2457,7 +2458,7 @@ export function createWorkspaceTools({
     const clientName = (caller && caller.clientName) || null;
     const authType = (caller && caller.type) || null;
 
-    const recordAudit = ({ ok, exitCode = null, errorCode = null, errorMessage = null }) => {
+    const recordAudit = async ({ ok, exitCode = null, errorCode = null, errorMessage = null }) => {
       const entry = {
         id: auditId,
         ts: Date.now(),
@@ -2479,8 +2480,9 @@ export function createWorkspaceTools({
         errorMessage: errorMessage || null,
       };
       if (auditEnabled) {
-        appendAuditEntry(stateDir, entry, maxAuditLines);
+        await appendAuditEntryAsync(stateDir, entry, maxAuditLines);
       }
+      activeCalls.delete(auditId);
       emitEvent({ type: 'call_end', entry });
     };
 
@@ -2602,12 +2604,12 @@ export function createWorkspaceTools({
       }
 
       const ok = !(result && result.ok === false);
-      recordAudit({ ok, exitCode: result && typeof result.exitCode === 'number' ? result.exitCode : null });
+      await recordAudit({ ok, exitCode: result && typeof result.exitCode === 'number' ? result.exitCode : null });
       return { result, workspace: { root: callRoot }, mode: effMode, auditId, snapshotId };
     } catch (err) {
       const errorCode = (err && (err.toolCode || err.code)) || 'TOOL_ERROR';
       const errorMessage = (err && err.message) || String(err);
-      recordAudit({ ok: false, errorCode, errorMessage });
+      await recordAudit({ ok: false, errorCode, errorMessage });
       log(`[tool] ${name} failed: ${errorCode}: ${errorMessage}`);
       throw err;
     } finally {

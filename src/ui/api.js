@@ -85,28 +85,133 @@ export function saveStoredToken(token) {
   } catch (_) { /* ignore */ }
 }
 
-export async function apiRequest(method, pathname, body, tokenOverride) {
+export const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+
+export const LONG_REQUEST_TIMEOUTS = Object.freeze({
+  '/api/mcp/start': 60000,
+  '/api/mcp/restart': 60000,
+  '/api/mcp/stop': 30000,
+  '/api/mcp/kill-switch': 20000,
+  '/api/mcp/pause': 15000,
+  '/api/mcp/resume': 15000,
+  '/api/tunnel/reconnect': 30000,
+  '/api/kernel/test': 45000,
+  '/api/kernel/refresh': 45000,
+  '/api/slots/refresh': 45000,
+  '/api/slots/reload': 30000,
+  '/api/publishing/probe': 30000,
+  '/api/diagnostics': 30000,
+  '/api/tailscale': 15000,
+  '/api/config/import': 20000,
+  '/api/config/reset': 20000,
+  '/api/dsh/detect': 15000,
+  '/api/audit/output': 15000,
+});
+
+export function resolveRequestTimeoutMs(method, pathname, explicitTimeoutMs) {
+  if (Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return Math.trunc(explicitTimeoutMs);
+  }
+  const rawPath = String(pathname || '').split('?')[0];
+  const cleanPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+  if (Object.prototype.hasOwnProperty.call(LONG_REQUEST_TIMEOUTS, cleanPath)) {
+    return LONG_REQUEST_TIMEOUTS[cleanPath];
+  }
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
+
+function createTimeoutError(method, pathname, timeoutMs) {
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const isMutating = upperMethod !== 'GET' && upperMethod !== 'HEAD';
+  const sec = Math.max(1, Math.round(timeoutMs / 1000));
+  const message = isMutating
+    ? `等待响应超时（${sec}s），服务端可能仍在执行；请先刷新确认状态，避免重复操作`
+    : `请求超时（${sec}s），请检查后台状态后重试`;
+  const err = new Error(message);
+  err.code = 'REQUEST_TIMEOUT';
+  err.isTimeout = true;
+  err.timeoutMs = timeoutMs;
+  err.method = upperMethod;
+  err.pathname = pathname;
+  err.isMutating = isMutating;
+  return err;
+}
+
+function createAbortError() {
+  const err = new Error('请求已取消');
+  err.code = 'REQUEST_ABORTED';
+  err.name = 'AbortError';
+  err.isAborted = true;
+  return err;
+}
+
+export async function apiRequest(method, pathname, body, tokenOverride, options = {}) {
   const token = tokenOverride !== undefined ? tokenOverride : readStoredToken();
   const headers = { 'x-localmcp-admin': token };
   if (body !== undefined) headers['content-type'] = 'application/json';
-  const res = await fetch(pathname, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    credentials: 'same-origin',
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch (_) { /* non-JSON */ }
-  if (!res.ok || !json || json.ok === false) {
-    const code = (json && json.error && json.error.code) || `HTTP_${res.status}`;
-    const message = (json && json.error && json.error.message) || `请求失败 (HTTP ${res.status})`;
-    const err = new Error(message);
-    err.code = code;
-    err.status = res.status;
-    throw err;
+
+  const timeoutMs = resolveRequestTimeoutMs(method, pathname, options && options.timeoutMs);
+  const externalSignal = (options && options.signal) || null;
+  if (externalSignal && externalSignal.aborted) {
+    throw createAbortError();
   }
-  return json.data;
+
+  const controller = new AbortController();
+  let activeResponse = null;
+
+  const cancelActiveBody = () => {
+    const res = activeResponse;
+    if (res && res.body && typeof res.body.cancel === 'function') {
+      try { res.body.cancel().catch(() => {}); } catch (_) { /* ignore */ }
+    }
+  };
+
+  // Settle even if a stalled fetch or response body ignores abort().
+  let rejectRequest;
+  const cancelled = new Promise((_, reject) => { rejectRequest = reject; });
+  function cancel(reason) {
+    if (controller.signal.aborted) return;
+    rejectRequest(reason);
+    controller.abort(reason);
+    cancelActiveBody();
+  }
+  const onExternalAbort = () => cancel(createAbortError());
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => cancel(createTimeoutError(method, pathname, timeoutMs)), timeoutMs);
+
+  const runFetchAndRead = async () => {
+    const res = await fetch(pathname, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
+    activeResponse = res;
+    if (controller.signal.aborted) {
+      cancelActiveBody();
+      throw controller.signal.reason;
+    }
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch (_) { /* non-JSON */ }
+    if (!res.ok || !json || json.ok === false) {
+      const code = (json && json.error && json.error.code) || `HTTP_${res.status}`;
+      const message = (json && json.error && json.error.message) || `请求失败 (HTTP ${res.status})`;
+      const err = new Error(message);
+      err.code = code;
+      err.status = res.status;
+      throw err;
+    }
+    return json.data;
+  };
+
+  try {
+    return await Promise.race([runFetchAndRead(), cancelled]);
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
 }
 
 /**
@@ -119,8 +224,16 @@ export function el(tag, props = null, ...children) {
       if (v === undefined || v === null || v === false) continue;
       if (k === 'className') node.className = String(v);
       else if (k === 'text') node.textContent = String(v);
-      else if (k === 'value') node.value = String(v);
-      else if (k === 'checked') node.checked = Boolean(v);
+      else if (k === 'value') {
+        const strVal = String(v);
+        node.value = strVal;
+        const lowerTag = tag.toLowerCase();
+        if (lowerTag === 'input' || lowerTag === 'textarea') node.defaultValue = strVal;
+      } else if (k === 'checked') {
+        const boolVal = Boolean(v);
+        node.checked = boolVal;
+        if (tag.toLowerCase() === 'input') node.defaultChecked = boolVal;
+      }
       else if (k === 'disabled') node.disabled = Boolean(v);
       else if (k === 'hidden') node.hidden = Boolean(v);
       else if (k === 'dataset' && typeof v === 'object') {
@@ -381,8 +494,12 @@ export function openLocalFolderPicker(ctx, { initialPath = '', onSelect } = {}) 
 
   let currentPath = initialPath || (ctx.status && ctx.status.workspaceRoot) || '';
   let currentWarning = null;
+  let closed = false;
+  let loadSeq = 0;
 
   const cleanup = () => {
+    closed = true;
+    loadSeq += 1;
     btnClose.onclick = null;
     btnCancel.onclick = null;
     btnSelect.onclick = null;
@@ -390,10 +507,12 @@ export function openLocalFolderPicker(ctx, { initialPath = '', onSelect } = {}) 
   };
 
   async function loadDir(targetPath) {
+    const seq = ++loadSeq;
     body.replaceChildren(el('div', { className: 'empty-state', text: '正在读取目录…' }));
     try {
       const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : '';
       const data = await ctx.api('GET', `/api/fs/dirs${qs}`);
+      if (closed || seq !== loadSeq) return;
       currentPath = data.current;
       currentWarning = data.sensitiveWarning || null;
 
@@ -455,6 +574,7 @@ export function openLocalFolderPicker(ctx, { initialPath = '', onSelect } = {}) 
 
       body.replaceChildren(toolbar, pathBar, ...(warnBanner ? [warnBanner] : []), list);
     } catch (err) {
+      if (closed || seq !== loadSeq) return;
       body.replaceChildren(
         el('div', { className: 'banner danger banner-inline' },
           el('div', { className: 'banner-body' }, el('span', { text: err.message }))),

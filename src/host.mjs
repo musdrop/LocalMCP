@@ -10,10 +10,10 @@
 //     physically cannot expose the management backend.
 
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { createMonitor, createHttpServer } from './reliability.mjs';
+import { panelEventStats } from './panel-events.mjs';
 import crypto from 'node:crypto';
 
 import {
@@ -28,7 +28,7 @@ import { createOAuthManager } from './oauth.mjs';
 import { createWorkspaceTools, getBlockedCommandRules, MODES, readSpilledCommandOutput } from './tools.mjs';
 import { createExternalMcpKernel, probeExternalKernel } from './kernel.mjs';
 import { TunnelSupervisor } from './supervisor.mjs';
-import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
+import { findCommand, findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
 import { listSnapshots, restoreSnapshot } from './snapshots.mjs';
 import {
   loadConfig,
@@ -49,17 +49,6 @@ import { createAdminPanel } from './admin.mjs';
 export { VERSION, defaultStateDir };
 
 const MAX_LOG_ENTRIES = 300;
-
-function hasCommand(name) {
-  const tool = process.platform === 'win32' ? 'where.exe' : 'which';
-  try {
-    const r = spawnSync(tool, [name], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
-    if (r.status === 0 && r.stdout) {
-      return r.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || null;
-    }
-  } catch (_) { /* not found */ }
-  return null;
-}
 
 function formatListenError(err, host, port, label) {
   if (err && err.code === 'EADDRINUSE') {
@@ -117,11 +106,14 @@ export async function startLocalMcpHost(options = {}) {
   fs.mkdirSync(stateDir, { recursive: true });
   const configPath = options.configPath ? path.resolve(options.configPath) : undefined;
   const externalLog = options.log || (() => {});
+  const monitor = createMonitor(stateDir);
+  const runtimeMetrics = () => ({ ...monitor.snapshot(), events: panelEventStats(), watchdog: !!options.onWatchState });
 
   const logs = [];
   function pushLog(source, level, ...args) {
     const message = args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
     const entry = { ts: Date.now(), source, level, message };
+    if (level === 'error') monitor.record('host_error');
     logs.push(entry);
     if (logs.length > MAX_LOG_ENTRIES) logs.splice(0, logs.length - MAX_LOG_ENTRIES);
     externalLog(`[${source}] ${message}`);
@@ -201,15 +193,26 @@ export async function startLocalMcpHost(options = {}) {
   let elevationExpiresAt = null;
   let elevationRevertMode = null;
   let lastTunnelUrlChange = null;
-  let cachedTailscale = null;
-  let cachedTailscaleAt = 0;
-
-  function getTailscaleSnapshot(force = false) {
-    const now = Date.now();
-    if (!force && cachedTailscale && (now - cachedTailscaleAt) < 15000) return cachedTailscale;
-    cachedTailscale = detectTailscaleStatus(config.publishing.tailscale && config.publishing.tailscale.binPath);
-    cachedTailscaleAt = now;
-    return cachedTailscale;
+  // Status reads use only the last result. Probe on explicit diagnostics or
+  // provider selection, coalescing checks for the same configured executable.
+  let tailscaleCheck;
+  const tailscaleBin = () => config.publishing.tailscale?.binPath || '';
+  function checkTailscale(force = false) {
+    const bin = tailscaleBin();
+    if (tailscaleCheck?.bin === bin && (!tailscaleCheck.result || (!force && Date.now() - tailscaleCheck.at < 15000))) {
+      return tailscaleCheck.pending;
+    }
+    const check = { bin };
+    tailscaleCheck = check;
+    check.pending = detectTailscaleStatus(bin).then(result => {
+      check.at = Date.now();
+      check.result = result;
+      return result;
+    }).catch(err => {
+      if (tailscaleCheck === check) tailscaleCheck = null;
+      throw err;
+    });
+    return check.pending;
   }
 
   function clearElevationTimer() {
@@ -338,12 +341,23 @@ export async function startLocalMcpHost(options = {}) {
   const hostStartedAt = Date.now();
   const runtimeFile = runtimeStatePath(stateDir);
 
+  // A restart must not silently change the workspace, privileges, routing or
+  // expose a service which the operator paused or which had pending changes.
+  const configId = () => crypto.createHash('sha256').update(JSON.stringify(config)).digest('hex');
+  function notifyWatchdog() {
+    if (!options.onWatchState) return;
+    const running = mcpState === 'running' && !mcpServer?.paused && !computePendingChanges().pendingMcpRestart.length;
+    options.onWatchState({ running, configId: running ? configId() : null });
+  }
+
   function syncRuntimeFile() {
     if (!panelPort) return;
+    notifyWatchdog();
     try {
       const tunnel = buildEffectiveTunnelStatus();
       writeRuntimeState(stateDir, {
         pid: process.pid,
+        watchdogPid: options.onWatchState ? process.ppid : null,
         port: panelPort,
         adminPort: panelPort,
         adminBaseUrl: panelBaseUrl,
@@ -821,7 +835,7 @@ export async function startLocalMcpHost(options = {}) {
         onEvent: (evt) => {
           if (!evt) return;
           if (evt.type === 'call_start' || evt.type === 'call_end') {
-            broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
+            broadcastEvent('activity', listAllActiveCalls());
             if (evt.type === 'call_end' && evt.entry) {
               broadcastEvent('audit', evt.entry);
             }
@@ -856,7 +870,7 @@ export async function startLocalMcpHost(options = {}) {
         onEvent: (evt) => {
           if (!evt) return;
           if (evt.type === 'call_start' || evt.type === 'call_end') {
-            broadcastEvent('activity', mcpTools ? mcpTools.listActiveCalls() : []);
+            broadcastEvent('activity', listAllActiveCalls());
             if (evt.type === 'call_end' && evt.entry) {
               broadcastEvent('audit', evt.entry);
             }
@@ -901,6 +915,7 @@ export async function startLocalMcpHost(options = {}) {
       admin: null,
     });
 
+    monitor.track(server.server, 'mcp');
     let info;
     try {
       info = await server.start();
@@ -1193,33 +1208,33 @@ export async function startLocalMcpHost(options = {}) {
     return { ok, targetUrl: target, checkedAt: Date.now(), checks };
   }
 
-  function runDiagnostics() {
+  async function runDiagnostics() {
     const checks = [];
     const add = (name, status, detail) => checks.push({ name, status, detail });
     const major = Number(process.versions.node.split('.')[0]);
     add('node', major >= 20 ? 'PASS' : 'FAIL', `Node ${process.versions.node}（要求 >= 20）`);
 
     let wsOk = false;
-    try { wsOk = fs.statSync(config.workspace.root).isDirectory(); } catch (_) { wsOk = false; }
+    try { wsOk = (await fs.promises.stat(config.workspace.root)).isDirectory(); } catch (_) { wsOk = false; }
     add('workspace', wsOk ? 'PASS' : 'FAIL', `${config.workspace.root}${wsOk ? '' : '（不存在或不是目录）'}`);
 
     let stateOk = false;
-    try { fs.accessSync(stateDir, fs.constants.W_OK); stateOk = true; } catch (_) { stateOk = false; }
+    try { await fs.promises.access(stateDir, fs.constants.W_OK); stateOk = true; } catch (_) { stateOk = false; }
     add('stateDir', stateOk ? 'PASS' : 'FAIL', `${stateDir}${stateOk ? '（可写）' : '（不可写）'}`);
 
-    add('config', fs.existsSync(configFile) ? 'PASS' : 'WARN', `${configFile}`);
+    const configExists = await fs.promises.access(configFile).then(() => true, () => false);
+    add('config', configExists ? 'PASS' : 'WARN', `${configFile}`);
     add('panel', 'PASS', `运行中 ${panelBaseUrl}（仅本机回环监听）`);
     add('mcp', mcpState === 'running' ? 'PASS' : 'WARN', mcpState === 'running' && mcpInfo
       ? `运行中 ${mcpInfo.endpointUrl}（模式=${mcpTools.mode}）`
       : `当前未启动（状态=${mcpState}）`);
 
-    const cf = findInstalledCloudflared(stateDir);
+    const [cf, ssh, frpc, ts] = await Promise.all([
+      findInstalledCloudflared(stateDir), findCommand('ssh'), findCommand('frpc'), checkTailscale(true),
+    ]);
     add('cloudflared', cf ? 'PASS' : 'INFO', cf || '未安装（使用自建 FRP 时无需安装）');
-    const ssh = hasCommand('ssh');
     add('ssh', ssh ? 'PASS' : 'INFO', ssh || '未找到 ssh（使用自建 FRP 时无需使用）');
-    const frpc = hasCommand('frpc');
     add('frpc', frpc ? 'PASS' : 'INFO', frpc ? `系统已安装 frpc: ${frpc}（LocalMCP 不托管，由你自行运行）` : 'PATH 中未检测到 frpc（若你在别处运行 frpc 可忽略）');
-    const ts = getTailscaleSnapshot(true);
     add('tailscale', ts.loggedIn ? 'PASS' : 'INFO', ts.installed
       ? (ts.loggedIn ? `已登录 ${ts.publicBaseUrl}（请确认已启用 Tailscale Funnel）` : `已安装 ${ts.binPath}（当前未登录或未启动）`)
       : '未安装 Tailscale（可选，用于 Tailscale Funnel）');
@@ -1245,17 +1260,24 @@ export async function startLocalMcpHost(options = {}) {
       }
     }
 
-    return { checks, stateDir, configPath: configFile, checkedAt: Date.now() };
+    const metrics = runtimeMetrics();
+    add('运行监测', metrics.delayMs >= 1000 ? 'WARN' : 'INFO',
+      `常驻内存 ${Math.round(metrics.rss / 1048576)} MB，事件循环延迟 ${metrics.delayMs} ms，启动后峰值 ${metrics.peakDelayMs} ms，独立守护${metrics.watchdog ? '已启用' : '未启用'}`);
+    for (const [label, data] of [['管理后台', metrics.panel], ['MCP', metrics.mcp]]) {
+      add(label, 'INFO', `${data.connections} 个连接，${data.active} 个在途请求，最近耗时 ${data.lastMs} ms，最慢 ${data.maxMs} ms，累计慢请求 ${data.slow} 次，异常 ${data.errors} 次`);
+    }
+    add('实时推送', 'INFO', `${metrics.events.connections} 条实时连接，已断开 ${metrics.events.slowDisconnects} 条积压连接`);
+    add('故障记录', metrics.log.errors || metrics.log.dropped ? 'WARN' : 'INFO', `状态目录下的 reliability.jsonl，写入失败 ${metrics.log.errors} 次，丢弃 ${metrics.log.dropped} 条`);
+    return { checks, metrics, stateDir, configPath: configFile, checkedAt: Date.now() };
   }
 
-  function browseLocalDirs(requestedPath) {
+  async function browseLocalDirs(requestedPath) {
     const isWin = process.platform === 'win32';
     const drives = [];
     if (isWin) {
-      for (let code = 65; code <= 90; code++) {
-        const drv = `${String.fromCharCode(code)}:\\`;
-        try { if (fs.existsSync(drv)) drives.push(drv); } catch (_) { /* ignore */ }
-      }
+      const paths = Array.from({ length: 26 }, (_, i) => `${String.fromCharCode(65 + i)}:\\`);
+      const available = await Promise.all(paths.map(d => fs.promises.access(d).then(() => d, () => null)));
+      drives.push(...available.filter(Boolean));
     }
     let current = typeof requestedPath === 'string' && requestedPath.trim()
       ? requestedPath.trim()
@@ -1265,7 +1287,7 @@ export async function startLocalMcpHost(options = {}) {
     }
     current = path.resolve(current);
     let st;
-    try { st = fs.statSync(current); } catch (_) {
+    try { st = await fs.promises.stat(current); } catch (_) {
       throw Object.assign(new Error(`目录不存在: ${current}`), { code: 'DIR_NOT_FOUND' });
     }
     if (!st.isDirectory()) {
@@ -1274,28 +1296,30 @@ export async function startLocalMcpHost(options = {}) {
     const parent = path.dirname(current);
     const entries = [];
     let dirents = [];
-    try { dirents = fs.readdirSync(current, { withFileTypes: true }); } catch (err) {
+    try { dirents = await fs.promises.readdir(current, { withFileTypes: true }); } catch (err) {
       throw Object.assign(new Error(`无法读取目录 ${current}: ${err.message}`), { code: 'DIR_UNREADABLE' });
     }
     for (const d of dirents) {
       if (!d.isDirectory()) continue;
       const full = path.join(current, d.name);
-      let isGitRepo = false;
-      try { isGitRepo = fs.existsSync(path.join(full, '.git')); } catch (_) { /* ignore */ }
-      entries.push({ name: d.name, path: full, isGitRepo, hidden: d.name.startsWith('.') });
+      entries.push({ name: d.name, path: full, isGitRepo: false, hidden: d.name.startsWith('.') });
     }
     entries.sort((a, b) => {
       if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
       return a.name.localeCompare(b.name);
     });
     const sens = checkSensitiveWorkspaceRoot(current, stateDir);
+    const visible = entries.slice(0, 300);
+    await Promise.all(visible.map(async entry => {
+      try { await fs.promises.access(path.join(entry.path, '.git')); entry.isGitRepo = true; } catch { /* absent */ }
+    }));
     return {
       current,
       parent: parent !== current ? parent : null,
       home: os.homedir(),
       drives,
       sensitiveWarning: sens.sensitive ? sens.reason : null,
-      entries: entries.slice(0, 300),
+      entries: visible,
       truncated: entries.length > 300,
     };
   }
@@ -1413,7 +1437,8 @@ export async function startLocalMcpHost(options = {}) {
       slots: buildSlotsStatus(tunnel, mcp),
       elevationExpiresAt,
       workspaceWarning: checkSensitiveWorkspaceRoot(activeRoot, stateDir).reason,
-      tailscale: getTailscaleSnapshot(false),
+      tailscale: (tailscaleCheck?.bin === tailscaleBin() && tailscaleCheck.result) || { installed: false, loggedIn: false, unchecked: true },
+      metrics: runtimeMetrics(),
       tunnelUrlChanged: lastTunnelUrlChange,
       pendingMcpRestart,
       pendingPanelRestart,
@@ -1449,6 +1474,7 @@ export async function startLocalMcpHost(options = {}) {
       pauseMcp: () => {
         if (!mcpServer) throw Object.assign(new Error('MCP 服务当前未运行'), { code: 'MCP_NOT_RUNNING' });
         mcpServer.setPaused(true);
+        notifyWatchdog();
         pushLog('mcp', 'warn', 'MCP 服务已暂停对外响应（隧道保持在线，公网地址不变）');
         broadcastEvent('status', buildFullStatus());
         return buildFullStatus();
@@ -1456,6 +1482,7 @@ export async function startLocalMcpHost(options = {}) {
       resumeMcp: () => {
         if (!mcpServer) throw Object.assign(new Error('MCP 服务当前未运行'), { code: 'MCP_NOT_RUNNING' });
         mcpServer.setPaused(false);
+        notifyWatchdog();
         pushLog('mcp', 'info', 'MCP 服务已恢复响应');
         broadcastEvent('status', buildFullStatus());
         return buildFullStatus();
@@ -1467,6 +1494,7 @@ export async function startLocalMcpHost(options = {}) {
         }
         const denied = denyAllPendingApprovals('Kill Switch activated by owner');
         if (mcpServer) mcpServer.setPaused(true);
+        notifyWatchdog();
         clearElevationTimer();
         const isExt = (mcpTools && mcpTools.kernelType && mcpTools.kernelType !== 'builtin') || (config.kernel && config.kernel.type !== 'builtin');
         const safeSlots = (config.slots || []).map((s) => ({
@@ -1613,6 +1641,7 @@ export async function startLocalMcpHost(options = {}) {
         return () => { sseListeners.delete(fn); };
       },
       requestShutdown: () => {
+        options.onWatchState?.({ shutdown: true });
         pushLog('panel', 'info', '收到本机 CLI 关闭请求，正在优雅停止 LocalMCP ...');
         setTimeout(() => { close().then(() => process.exit(0)).catch(() => process.exit(0)); }, 120).unref();
         return { shuttingDown: true };
@@ -1621,6 +1650,7 @@ export async function startLocalMcpHost(options = {}) {
       rotateAdminToken,
       probePublicConnectivity,
       runDiagnostics,
+      checkTailscale,
       getLogs: (limit = 150) => logs.slice(-Math.max(1, Math.min(MAX_LOG_ENTRIES, limit))),
       clearLogs: () => { logs.length = 0; return { cleared: true }; },
     },
@@ -1631,7 +1661,7 @@ export async function startLocalMcpHost(options = {}) {
   const panelUrlHost = panelHost.includes(':') ? `[${panelHost}]` : panelHost;
   const configuredPanelPort = config.panel.port;
 
-  panelServer = http.createServer(async (req, res) => {
+  panelServer = createHttpServer(async (req, res) => {
     const method = (req.method || 'GET').toUpperCase();
     let urlObj;
     try {
@@ -1648,6 +1678,7 @@ export async function startLocalMcpHost(options = {}) {
     }
   });
 
+  monitor.track(panelServer, 'panel');
   await new Promise((resolve, reject) => {
     const onErr = (err) => reject(formatListenError(err, panelHost, configuredPanelPort, '管理面板'));
     panelServer.once('error', onErr);
@@ -1661,18 +1692,21 @@ export async function startLocalMcpHost(options = {}) {
     });
   });
 
-  const dashboardUrl = admin.buildPanelUrl(panelBaseUrl);
+  monitor.start();
+  let closed = false;
   pushLog('panel', 'info', `管理后台已启动：${panelBaseUrl}/panel（仅本机回环监听）`);
   syncRuntimeFile();
 
-  if (options.autoStartMcp === true) {
-    await startMcp();
+  if (options.recoveryId && options.recoveryId !== configId()) {
+    pushLog('panel', 'warn', '已恢复管理后台。MCP 此前未运行、已暂停或配置有变化，请核实后手动启动。');
+  } else if (options.autoStartMcp === true || options.recoveryId) {
+    try { await startMcp(); } catch (err) { await close(); throw err; }
   }
 
-  let closed = false;
   async function close() {
     if (closed) return;
     closed = true;
+    options.onWatchState?.({ shutdown: true });
     clearElevationTimer();
     denyAllPendingApprovals('Host closing');
     try { await stopMcp(); } catch (_) { /* ignore */ }
@@ -1683,6 +1717,7 @@ export async function startLocalMcpHost(options = {}) {
       setTimeout(resolve, 1500).unref();
     });
     removeRuntimeState(stateDir, process.pid);
+    await monitor.close();
   }
 
   return {

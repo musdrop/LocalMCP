@@ -82,6 +82,27 @@ The following example shows startup with MCP running. The Admin Console URL and 
   Keep this terminal running; press Ctrl+C for graceful shutdown.
 ```
 
+### Long-running hosts and recovery
+
+The console times out a status request after 8 seconds and retries with delays from 2 to 30 seconds. Verify the result of a timed-out write before repeating it. The console checks the host when the tab becomes visible and reconnects after 60 seconds of stream silence. Browsers with Web Locks share a limit of three live streams per origin. Additional visible tabs poll every 10 seconds. Hidden tabs release their streams.
+
+For optional automatic recovery, choose one command below. Regular startup remains unchanged.
+
+```bash
+# Start just the console, then enable MCP from the UI
+node src/cli.mjs --watchdog --open
+
+# Start MCP with the configured publishing provider, which may expose it publicly
+node src/cli.mjs start --watchdog
+
+# Run in the background and use daemon stop to shut down
+node src/cli.mjs daemon start --watchdog
+```
+
+The supervisor checks the child over IPC every 10 seconds. It terminates an unresponsive child after about 60 seconds without a reply and also recovers unexpected failures after startup. It allows up to three restarts per 10 minutes. A forced restart interrupts in-flight calls and clients may need to reconnect. The supervisor never replays tool calls. Only the console restarts when MCP was stopped, paused, subject to the kill switch, or the previous configuration cannot be verified. Recovery skips temporary privilege increases. Press `Ctrl+C` or run `node src/cli.mjs daemon stop` to shut down.
+
+Run diagnostics under System and Configuration to inspect memory, event loop delay, connections, request times and slow stream disconnects. The state directory contains `reliability.jsonl` for slow requests, errors and event loop stalls, and `watchdog.jsonl` for recovery events. Each rotates at about 1 MiB and retains one previous file. These records contain only timestamps, event categories and numeric measurements. Keep full `status --json` output private because it includes credentials.
+
 ## Connect to Web AI
 
 1. Copy the public MCP URL from the terminal or Admin Console (ending in `/mcp`, or `/r/<slot>/mcp` for a parallel slot).

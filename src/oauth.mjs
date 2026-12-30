@@ -624,6 +624,58 @@ export function createOAuthManager({
     accessTokens: {},
     refreshTokens: {},
   };
+  let cachedMeta = null; // null = unknown/untrusted, { exists: false }, or { exists: true, dev, ino, size, mtimeNs, ctimeNs }
+  let earliestExpiryAt = Infinity;
+
+  function hasOwn(obj, key) {
+    return Boolean(obj && Object.prototype.hasOwnProperty.call(obj, key));
+  }
+
+  function readFileMeta(filePath) {
+    try {
+      const st = fs.statSync(filePath, { bigint: true });
+      if (!st.isFile()) return null;
+      return {
+        exists: true,
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+      };
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return { exists: false };
+      return null;
+    }
+  }
+
+  function sameFileMeta(a, b) {
+    if (!a || !b) return false;
+    if (!a.exists && !b.exists) return true;
+    if (a.exists !== b.exists) return false;
+    return (
+      a.dev === b.dev &&
+      a.ino === b.ino &&
+      a.size === b.size &&
+      a.mtimeNs === b.mtimeNs &&
+      a.ctimeNs === b.ctimeNs
+    );
+  }
+
+  function computeEarliestExpiry(s) {
+    let min = Infinity;
+    for (const rec of Object.values((s && s.accessTokens) || {})) {
+      if (rec && typeof rec.expiresAt === 'number' && rec.expiresAt < min) {
+        min = rec.expiresAt;
+      }
+    }
+    for (const rec of Object.values((s && s.refreshTokens) || {})) {
+      if (rec && typeof rec.expiresAt === 'number' && rec.expiresAt < min) {
+        min = rec.expiresAt;
+      }
+    }
+    return min;
+  }
 
   function pruneMapEntries(obj, now, maxCount) {
     const entries = Object.entries(obj || {}).filter(([, v]) => {
@@ -640,14 +692,28 @@ export function createOAuthManager({
 
   function loadStore() {
     const now = Date.now();
-    try {
-      if (!fs.existsSync(oauthFilePath)) {
-        store = { clients: {}, accessTokens: {}, refreshTokens: {} };
-        return store;
+    const meta = readFileMeta(oauthFilePath);
+    if (meta && cachedMeta && sameFileMeta(cachedMeta, meta)) {
+      if (meta.exists && now >= earliestExpiryAt) {
+        store.accessTokens = pruneMapEntries(store.accessTokens, now, MAX_TOKENS);
+        store.refreshTokens = pruneMapEntries(store.refreshTokens, now, MAX_TOKENS);
+        earliestExpiryAt = computeEarliestExpiry(store);
       }
+      return store;
+    }
+    if (meta && !meta.exists) {
+      store = { clients: {}, accessTokens: {}, refreshTokens: {} };
+      earliestExpiryAt = Infinity;
+      cachedMeta = meta;
+      return store;
+    }
+    try {
       const raw = fs.readFileSync(oauthFilePath, 'utf8').trim();
+      const afterMeta = meta ? readFileMeta(oauthFilePath) : null;
       if (!raw) {
         store = { clients: {}, accessTokens: {}, refreshTokens: {} };
+        earliestExpiryAt = Infinity;
+        cachedMeta = (meta && afterMeta && sameFileMeta(meta, afterMeta)) ? afterMeta : null;
         return store;
       }
       const parsed = JSON.parse(raw);
@@ -656,9 +722,14 @@ export function createOAuthManager({
         accessTokens: pruneMapEntries(parsed && parsed.accessTokens, now, MAX_TOKENS),
         refreshTokens: pruneMapEntries(parsed && parsed.refreshTokens, now, MAX_TOKENS),
       };
+      earliestExpiryAt = computeEarliestExpiry(store);
+      cachedMeta = (meta && afterMeta && sameFileMeta(meta, afterMeta)) ? afterMeta : null;
       return store;
     } catch (_) {
       store = { clients: {}, accessTokens: {}, refreshTokens: {} };
+      earliestExpiryAt = Infinity;
+      // Do not cache read/parse failures so the next call retries once the file recovers.
+      cachedMeta = null;
       return store;
     }
   }
@@ -668,6 +739,9 @@ export function createOAuthManager({
     store.clients = pruneMapEntries(store.clients, now, MAX_CLIENTS);
     store.accessTokens = pruneMapEntries(store.accessTokens, now, MAX_TOKENS);
     store.refreshTokens = pruneMapEntries(store.refreshTokens, now, MAX_TOKENS);
+    earliestExpiryAt = computeEarliestExpiry(store);
+    // Invalidate before writing so a thrown error or concurrent rename never leaves stale metadata cached.
+    cachedMeta = null;
 
     fs.mkdirSync(dir, { recursive: true });
     const payload = JSON.stringify(store, null, 2) + '\n';
@@ -675,14 +749,26 @@ export function createOAuthManager({
 
     try {
       fs.writeFileSync(tmpFile, payload, { encoding: 'utf8', mode: 0o600 });
+      const tmpMeta = readFileMeta(tmpFile);
       fs.renameSync(tmpFile, oauthFilePath);
+      const afterMeta = readFileMeta(oauthFilePath);
+      if (tmpMeta && afterMeta && tmpMeta.exists && afterMeta.exists &&
+          tmpMeta.dev === afterMeta.dev && tmpMeta.ino === afterMeta.ino && tmpMeta.size === afterMeta.size) {
+        cachedMeta = afterMeta;
+      } else {
+        cachedMeta = null;
+      }
     } catch (_) {
+      let fallbackOk = false;
       try {
         fs.writeFileSync(oauthFilePath, payload, { encoding: 'utf8', mode: 0o600 });
+        try { fs.chmodSync(oauthFilePath, 0o600); } catch (__) { /* best-effort on Windows */ }
+        fallbackOk = true;
       } catch (__) { /* ignore */ }
       try {
         if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
       } catch (__) { /* ignore */ }
+      cachedMeta = fallbackOk ? readFileMeta(oauthFilePath) : null;
     }
   }
 
@@ -764,18 +850,15 @@ export function createOAuthManager({
   function verifyAccessTokenInfo(bearerToken) {
     if (typeof bearerToken !== 'string' || !bearerToken) return null;
     const now = Date.now();
-    let rec = store.accessTokens[bearerToken];
-    if (!rec) {
-      loadStore();
-      rec = store.accessTokens[bearerToken];
-    }
+    loadStore();
+    const rec = hasOwn(store.accessTokens, bearerToken) ? store.accessTokens[bearerToken] : null;
     if (!rec || typeof rec !== 'object') return null;
     if (typeof rec.expiresAt !== 'number' || rec.expiresAt <= now) {
       delete store.accessTokens[bearerToken];
       return null;
     }
     if (!safeEqual(bearerToken, rec.token || bearerToken)) return null;
-    const client = (rec.client_id && store.clients[rec.client_id]) || null;
+    const client = (rec.client_id && hasOwn(store.clients, rec.client_id)) ? store.clients[rec.client_id] : null;
     return {
       ok: true,
       clientId: rec.client_id || null,
@@ -920,11 +1003,8 @@ export function createOAuthManager({
       writeJson(res, 400, { error: 'invalid_request', error_description: 'client_id is required' }, corsHeaders);
       return;
     }
-    let client = store.clients[clientId];
-    if (!client) {
-      loadStore();
-      client = store.clients[clientId];
-    }
+    loadStore();
+    const client = hasOwn(store.clients, clientId) ? store.clients[clientId] : null;
     if (!client) {
       writeJson(res, 400, { error: 'invalid_client', error_description: 'Unknown client_id' }, corsHeaders);
       return;
@@ -1074,11 +1154,8 @@ export function createOAuthManager({
       return;
     }
 
-    let client = store.clients[pending.client_id];
-    if (!client) {
-      loadStore();
-      client = store.clients[pending.client_id];
-    }
+    loadStore();
+    const client = hasOwn(store.clients, pending.client_id) ? store.clients[pending.client_id] : null;
     if (!client || !Array.isArray(client.redirect_uris) || !client.redirect_uris.includes(pending.redirect_uri)) {
       sendAuthorizeError(req, res, {
         status: 400, code: 'invalid_client',
@@ -1218,7 +1295,7 @@ export function createOAuthManager({
       }
 
       loadStore();
-      const client = store.clients[rec.client_id];
+      const client = hasOwn(store.clients, rec.client_id) ? store.clients[rec.client_id] : null;
       if (!client) {
         writeJson(res, 400, { error: 'invalid_client', error_description: 'Client no longer registered' }, corsHeaders);
         return;
@@ -1258,7 +1335,7 @@ export function createOAuthManager({
       }
 
       loadStore();
-      const stored = store.refreshTokens[refreshToken];
+      const stored = hasOwn(store.refreshTokens, refreshToken) ? store.refreshTokens[refreshToken] : null;
       if (!stored || typeof stored.expiresAt !== 'number' || stored.expiresAt <= Date.now()) {
         if (stored) {
           delete store.refreshTokens[refreshToken];
@@ -1273,7 +1350,7 @@ export function createOAuthManager({
         return;
       }
 
-      const client = store.clients[stored.client_id];
+      const client = hasOwn(store.clients, stored.client_id) ? store.clients[stored.client_id] : null;
       if (client && client.token_endpoint_auth_method === 'client_secret_post') {
         if (!clientSecret || !safeEqual(clientSecret, client.client_secret)) {
           writeJson(res, 401, { error: 'invalid_client', error_description: 'Invalid client_secret' }, corsHeaders);
@@ -1546,7 +1623,7 @@ export function createOAuthManager({
       throw Object.assign(new Error('maxMode 必须是 null/inherit | readonly | write | full'), { code: 'INVALID_MODE' });
     }
     loadStore();
-    const client = store.clients && store.clients[id];
+    const client = hasOwn(store.clients, id) ? store.clients[id] : null;
     if (!client) return { found: false, maxMode: null };
     if (normalized === null) delete client.maxMode;
     else client.maxMode = normalized;
@@ -1590,7 +1667,7 @@ export function createOAuthManager({
     const id = typeof clientId === 'string' ? clientId.trim() : '';
     if (!id) return { found: false, accessTokens: 0, refreshTokens: 0 };
     loadStore();
-    const existed = Object.prototype.hasOwnProperty.call(store.clients || {}, id);
+    const existed = hasOwn(store.clients, id);
     delete store.clients[id];
     let accessTokens = 0;
     let refreshTokens = 0;

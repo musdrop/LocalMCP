@@ -17,6 +17,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { MODES } from './tools.mjs';
+import { readAuditTailAsync } from './tools/audit.mjs';
+import { openPanelEvents } from './panel-events.mjs';
 
 const ADMIN_HEADER = 'x-localmcp-admin';
 const MAX_BODY_BYTES = 256 * 1024;
@@ -148,40 +150,10 @@ function fetchSiteIsSafe(req) {
   return !s || s === 'same-origin' || s === 'none';
 }
 
-function readAuditTail(tools, stateDir, limit, filters = {}) {
-  const file = (tools && tools.auditFile) || (stateDir ? path.join(stateDir, 'mcp-audit.jsonl') : null);
-  if (!file) return [];
-  try {
-    if (!fs.existsSync(file)) return [];
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
-    const out = [];
-    const toolFilter = filters.tool ? String(filters.tool).trim().toLowerCase() : '';
-    const okFilter = filters.ok === 'true' ? true : (filters.ok === 'false' ? false : null);
-    const slotFilter = filters.slot ? String(filters.slot).trim().toLowerCase() : '';
-    const qFilter = filters.q ? String(filters.q).trim().toLowerCase() : '';
-
-    for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
-      let item;
-      try { item = JSON.parse(lines[i]); } catch (_) { continue; }
-      if (toolFilter && String(item.tool || '').toLowerCase() !== toolFilter) continue;
-      if (slotFilter && String(item.slotId || 'main').toLowerCase() !== slotFilter) continue;
-      if (okFilter !== null && Boolean(item.ok) !== okFilter) continue;
-      if (qFilter) {
-        const hay = `${item.tool || ''} ${item.slotId || 'main'} ${item.argsSummary || ''} ${item.errorCode || ''} ${item.errorMessage || ''} ${item.workspace || ''}`.toLowerCase();
-        if (!hay.includes(qFilter)) continue;
-      }
-      out.push(item);
-    }
-    return out;
-  } catch (_) {
-    return [];
-  }
-}
-
-function loadDashboardHtml() {
+async function loadDashboardHtml() {
   const indexFile = path.join(UI_DIR, 'index.html');
   return {
-    html: fs.readFileSync(indexFile, 'utf8'),
+    html: await fs.promises.readFile(indexFile, 'utf8'),
     csp: "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   };
 }
@@ -275,6 +247,7 @@ export function createAdminPanel(options = {}) {
     '/api/frp/config',
     '/api/publishing/probe',
     '/api/diagnostics',
+    '/api/tailscale',
     '/api/oauth/clients',
     '/api/oauth/client-mode',
     '/api/oauth/pending',
@@ -326,7 +299,7 @@ export function createAdminPanel(options = {}) {
 
     if (isPanel) {
       if (!requireMethod(req, res, 'GET')) return true;
-      const page = loadDashboardHtml();
+      const page = await loadDashboardHtml();
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Length': Buffer.byteLength(page.html, 'utf8'),
@@ -350,7 +323,7 @@ export function createAdminPanel(options = {}) {
       const absFile = path.join(UI_DIR, asset.file);
       let content;
       try {
-        content = fs.readFileSync(absFile);
+        content = await fs.promises.readFile(absFile);
       } catch (_) {
         writeJson(res, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'Asset missing on disk' } });
         return true;
@@ -399,7 +372,8 @@ export function createAdminPanel(options = {}) {
       if (!requireMethod(req, res, 'GET')) return true;
       const rawLimit = Number(urlObj.searchParams.get('limit'));
       const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 50;
-      const entries = readAuditTail(tools, stateDir, limit, {
+      const file = (tools && tools.auditFile) || (stateDir ? path.join(stateDir, 'mcp-audit.jsonl') : null);
+      const entries = await readAuditTailAsync(file, limit, {
         tool: urlObj.searchParams.get('tool') || '',
         ok: urlObj.searchParams.get('ok') || '',
         slot: urlObj.searchParams.get('slot') || '',
@@ -411,30 +385,7 @@ export function createAdminPanel(options = {}) {
 
     if (pathname === '/api/events') {
       if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-store',
-        Connection: 'keep-alive',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-      });
-      const send = (event, data) => {
-        if (res.writableEnded || res.destroyed) return;
-        try {
-          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-        } catch (_) { /* ignore */ }
-      };
-      send('status', hostController.getStatus());
-      const unsubscribe = hostController.subscribeEvents((type, payload) => send(type, payload));
-      const heartbeat = setInterval(() => {
-        if (res.writableEnded || res.destroyed) return;
-        try { res.write(': ping\n\n'); } catch (_) { /* ignore */ }
-      }, 20000);
-      if (typeof heartbeat.unref === 'function') heartbeat.unref();
-      req.on('close', () => {
-        clearInterval(heartbeat);
-        unsubscribe();
-      });
+      openPanelEvents(req, res, hostController);
       return true;
     }
 
@@ -490,7 +441,7 @@ export function createAdminPanel(options = {}) {
       if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
       const target = urlObj.searchParams.get('path') || '';
       try {
-        const data = hostController.browseLocalDirs(target);
+        const data = await hostController.browseLocalDirs(target);
         writeJson(res, 200, { ok: true, data });
       } catch (err) {
         writeJson(res, 400, { ok: false, error: { code: (err && err.code) || 'DIR_BROWSE_FAILED', message: (err && err.message) || String(err) } });
@@ -751,9 +702,15 @@ export function createAdminPanel(options = {}) {
       return true;
     }
 
+    if (pathname === '/api/tailscale') {
+      if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
+      writeJson(res, 200, { ok: true, data: await hostController.checkTailscale() });
+      return true;
+    }
+
     if (pathname === '/api/diagnostics') {
       if (!requireMethod(req, res, 'GET') || !requireHost(res)) return true;
-      writeJson(res, 200, { ok: true, data: hostController.runDiagnostics() });
+      writeJson(res, 200, { ok: true, data: await hostController.runDiagnostics() });
       return true;
     }
 

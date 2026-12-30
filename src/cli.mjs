@@ -4,15 +4,16 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import process from 'node:process';
 
 import { VERSION, defaultStateDir, startLocalMcpHost } from './app.mjs';
 import { PUBLISHING_PROVIDERS, loadConfig, saveConfig, normalizeConfig } from './config.mjs';
 import { MODES } from './tools.mjs';
-import { findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
+import { findCommand, findInstalledCloudflared, detectTailscaleStatus } from './tunnel.mjs';
 import { adminApi, requireRuntime } from './client.mjs';
 import { readRuntimeState } from './runtime.mjs';
+import { supervise, launchHost, watchChannel, requestWatchdogStop } from './watchdog.mjs';
 import { parseMcpServersJson, mergeSlotImport } from './ui/mcp-json.js';
 import { enableAutostart, disableAutostart, getAutostartStatus } from './autostart.mjs';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +50,7 @@ LocalMCP v${VERSION} — 本地管理后台 + 可配置公网发布（FRP / 隧�
       --config <文件>           指定配置文件路径（默认: <stateDir>/config.json）
       --state-dir <目录>        状态目录（默认: ${defaultStateDir()}）
       --open                    启动后在默认浏览器打开本地管理面板
+      --watchdog                独立进程守护，连续约 60 秒无响应时自动恢复
       --save                    将本次命令行覆盖的参数写回 config.json
 
 MCP 与公网覆盖选项（主要用于 start / --start）:
@@ -188,6 +190,9 @@ function parseArgs(argv) {
         break;
       case '--open':
         opts.open = true;
+        break;
+      case '--watchdog':
+        opts.watchdog = true;
         break;
       case '--json':
         opts.json = true;
@@ -491,6 +496,11 @@ async function cmdDaemon(opts, stateDir, rawArgv) {
       await adminApi(rt, 'POST', '/api/host/shutdown', {});
       console.log(`已向 LocalMCP (pid=${rt.pid}) 发送优雅关闭指令。`);
     } catch (_) {
+      if (rt.watchdogPid) {
+        await requestWatchdogStop(stateDir, rt);
+        console.log('已向独立守护进程请求停止服务。');
+        return;
+      }
       try {
         process.kill(rt.pid, 'SIGTERM');
         console.log(`已终止进程 pid=${rt.pid}。`);
@@ -538,7 +548,7 @@ async function cmdDaemon(opts, stateDir, rawArgv) {
   for (let i = 0; i < 80; i++) {
     await sleep(100);
     const cand = readRuntimeState(stateDir);
-    if (cand && cand.pid === child.pid) {
+    if (cand && (cand.pid === child.pid || (opts.watchdog && cand.watchdogPid === child.pid))) {
       rt = cand;
       break;
     }
@@ -581,17 +591,6 @@ async function cmdProtection(opts, stateDir, feature) {
   } else {
     console.log(`敏感路径过滤已${d.sensitiveFilter ? '开启' : '关闭（仅本次运行有效，重启管理后台后自动恢复）'}。${d.sensitiveFilter ? '' : ' 警告：网页 AI 现在可以读取 .env、私钥以及 LocalMCP 状态目录中的 Owner Token/OAuth 数据/管理令牌。'}`);
   }
-}
-
-function hasCommand(name) {
-  const tool = process.platform === 'win32' ? 'where.exe' : 'which';
-  try {
-    const r = spawnSync(tool, [name], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
-    if (r.status === 0 && r.stdout) {
-      return r.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || null;
-    }
-  } catch (_) { /* not found */ }
-  return null;
 }
 
 async function cmdDoctor(opts, stateDir) {
@@ -640,13 +639,11 @@ async function cmdDoctor(opts, stateDir) {
     add('running', 'WARN', '未检测到运行中的实例（仅检查静态环境）');
   }
 
-  const cf = findInstalledCloudflared(stateDir);
+  const [cf, ssh, ts] = await Promise.all([findInstalledCloudflared(stateDir), findCommand('ssh'), detectTailscaleStatus()]);
   add('cloudflared', cf ? 'PASS' : 'WARN', cf || '未找到（若使用外部自建 FRP 可忽略）');
 
-  const ssh = hasCommand('ssh');
   add('ssh', ssh ? 'PASS' : 'WARN', ssh || '未找到 ssh（若使用外部自建 FRP 可忽略）');
 
-  const ts = detectTailscaleStatus();
   add('tailscale', ts.loggedIn ? 'PASS' : 'INFO', ts.installed
     ? (ts.loggedIn ? `${ts.publicBaseUrl}（请确认已启用 Tailscale Funnel）` : `${ts.binPath}（未登录或未启动）`)
     : '未安装（可选，用于 Tailscale Funnel）');
@@ -748,21 +745,39 @@ async function main() {
     process.exit(2);
   }
 
-  const autoStartMcp = opts.explicitStart === true;
+  const watchChild = opts.watchdog && process.send && process.env.LOCALMCP_WATCH_CHILD;
+  if (opts.watchdog && !watchChild) {
+    const cli = fileURLToPath(import.meta.url);
+    process.exitCode = await supervise({ stateDir, launch: recovery => launchHost(cli, process.argv.slice(2), recovery) });
+    return;
+  }
+  delete process.env.LOCALMCP_WATCH_CHILD;
+  const recoveryId = watchChild && watchChild !== 'initial' ? watchChild : null;
+  const autoStartMcp = !recoveryId && opts.explicitStart === true;
+  let host;
+  let stopRequested = false;
+  let requestStop = () => { stopRequested = true; };
+  const onWatchState = watchChild ? watchChannel(() => requestStop()) : null;
+  if (recoveryId) {
+    // Never replay one-off privilege increases or overwrite saved settings.
+    if (opts.mode !== 'readonly') opts.mode = undefined;
+    opts.allowSensitive = opts.sandbox = opts.noAuth = undefined;
+  }
   const configOverrides = buildOverridesFromOpts(opts);
 
   console.log(autoStartMcp
     ? '正在启动 LocalMCP 管理后台与 MCP 服务 ...'
     : '正在启动 LocalMCP 本地 Web 管理后台（MCP 待机，可在页面内启动） ...');
 
-  let host;
   try {
     host = await startLocalMcpHost({
       stateDir,
       configPath: opts.configPath,
       workspaceDir: opts.workspace ? path.resolve(opts.workspace) : process.cwd(),
       configOverrides,
-      saveOverrides: opts.save === true,
+      saveOverrides: !recoveryId && opts.save === true,
+      onWatchState,
+      recoveryId,
       autoStartMcp,
       log: (...a) => console.log(...a),
     });
@@ -771,10 +786,10 @@ async function main() {
     process.exit(1);
   }
 
-  printHostBanner(host, autoStartMcp);
+  printHostBanner(host, !!host.mcpServer);
 
   const shouldOpen = opts.open || (host.config && host.config.panel && host.config.panel.autoOpenBrowser === true);
-  if (shouldOpen && host.dashboardUrl) {
+  if (!recoveryId && shouldOpen && host.dashboardUrl) {
     if (openInBrowser(host.dashboardUrl)) console.log('已在默认浏览器中打开本地管理后台。');
     else console.log('无法自动打开浏览器，请手动复制上面的管理后台链接。');
   }
@@ -783,6 +798,7 @@ async function main() {
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    onWatchState?.({ shutdown: true });
     console.log(`\n收到 ${signal}，正在关闭 MCP 服务与管理后台 ...`);
     try { await host.close(); } catch (_) { /* ignore */ }
     process.exit(0);
@@ -790,6 +806,8 @@ async function main() {
   process.on('SIGINT', () => { shutdown('SIGINT'); });
   process.on('SIGTERM', () => { shutdown('SIGTERM'); });
   process.on('SIGHUP', () => { shutdown('SIGHUP'); });
+  requestStop = () => shutdown('watchdog');
+  if (stopRequested) requestStop();
 }
 
 main().catch((err) => {

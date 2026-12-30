@@ -78,7 +78,6 @@ export function renderNetworkView(root, ctx) {
     placeholder: '留空自动使用系统 ssh',
     value: (pubCfg.ssh && pubCfg.ssh.binPath) || '',
   });
-  const tsInfo = st.tailscale || {};
   const tsBinInput = el('input', {
     id: 'cfgTailscaleBin',
     type: 'text',
@@ -109,20 +108,23 @@ export function renderNetworkView(root, ctx) {
     sshBinInput
   );
 
+  const tsNotice = el('div', { className: 'banner info banner-inline' });
+  let checkingTs = false;
+  async function showTailscaleStatus() {
+    if (checkingTs) return;
+    checkingTs = true;
+    tsNotice.textContent = '正在检测本机 Tailscale…';
+    try {
+      const ts = await ctx.api('GET', '/api/tailscale');
+      tsNotice.className = `banner ${ts.loggedIn ? 'info' : 'warn'} banner-inline`;
+      tsNotice.textContent = ts.loggedIn
+        ? `已检测到 ${ts.publicBaseUrl}（请确认已开启 Funnel）`
+        : ts.installed ? `已安装 ${ts.binPath}，请先登录并连接 Tailscale。` : '未检测到 tailscale CLI。请先安装并登录 Tailscale，再为此设备启用 Funnel。';
+    } catch { tsNotice.textContent = '检测未完成。请在「系统与配置」中重新运行自检。'; }
+    finally { checkingTs = false; }
+  }
   const tailscaleSection = el('div', { className: 'stack' },
-    el('div', { className: `banner ${tsInfo.loggedIn ? 'info' : 'warn'} banner-inline` },
-      el('div', { className: 'banner-body' },
-        el('strong', { text: tsInfo.loggedIn ? '已检测到本机 Tailscale：' : 'Tailscale 状态：' }),
-        el('span', {
-          className: tsInfo.loggedIn ? 'mono' : '',
-          text: tsInfo.loggedIn
-            ? `${tsInfo.publicBaseUrl}（请确认在 Tailscale 控制台已开启 Funnel）`
-            : (tsInfo.installed
-              ? `已安装 ${tsInfo.binPath}，但当前未登录或未连接，请先登录 Tailscale。`
-              : '未检测到 tailscale CLI。请先安装并登录 Tailscale，再为此设备启用 Funnel。'),
-        })
-      )
-    ),
+    tsNotice,
     el('div', { className: 'field' },
       el('label', { for: 'cfgTailscaleBin', text: 'tailscale 可执行文件路径（可选）' }),
       tsBinInput
@@ -178,6 +180,7 @@ export function renderNetworkView(root, ctx) {
     if (cfTokenWrap) cfTokenWrap.hidden = selectedProvider !== 'named';
     sshSection.hidden = selectedProvider !== 'ssh' && selectedProvider !== 'auto';
     tailscaleSection.hidden = selectedProvider !== 'tailscale';
+    if (!tailscaleSection.hidden) void showTailscaleStatus();
     if (helperDetailsNode && selectedProvider === 'external') {
       helperDetailsNode.open = true;
     }

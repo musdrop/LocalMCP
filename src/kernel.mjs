@@ -9,11 +9,12 @@
 //     caller maxMode cap, optional LocalMCP HITL approval (or delegation to upstream),
 //     unified JSONL audit logging, active-call tracking, and abort / kill-switch.
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import path from 'node:path';
 
-import { appendAuditEntry } from './tools.mjs';
+import { appendAuditEntryAsync } from './tools/audit.mjs';
 import { VERSION } from './version.mjs';
 
 const CLIENT_INFO = {
@@ -380,7 +381,7 @@ export function createHttpMcpClient(options = {}) {
 // 2. Stdio Upstream MCP Client
 // ---------------------------------------------------------------------------
 
-function resolveSpawnSpec(command, args) {
+async function resolveSpawnSpec(command, args) {
   const cmd = String(command || '').trim();
   const argList = Array.isArray(args) ? args.map(String) : [];
   if (process.platform !== 'win32') {
@@ -392,8 +393,8 @@ function resolveSpawnSpec(command, args) {
   }
   if (!path.isAbsolute(cmd) && !lower.endsWith('.exe') && !lower.endsWith('.com')) {
     try {
-      const r = spawnSync('where.exe', [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
-      if (r.status === 0 && r.stdout) {
+      const r = await promisify(execFile)('where.exe', [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000, killSignal: 'SIGKILL' });
+      if (r.stdout) {
         const lines = r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         const exeMatch = lines.find((l) => /\.(exe|com)$/i.test(l));
         if (exeMatch) return { command: exeMatch, args: argList };
@@ -511,12 +512,15 @@ export function createStdioMcpClient(options = {}) {
     }
   }
 
-  function ensureProcess() {
+  async function ensureProcess(signal) {
     if (closed) throw makeKernelError('UPSTREAM_CLOSED', '上游 Stdio MCP 客户端已关闭');
     if (!rawCommand) throw makeKernelError('UPSTREAM_NOT_CONFIGURED', '尚未配置外部 Stdio MCP 启动命令');
     if (child && child.exitCode === null && !child.killed) return child;
 
-    const spec = resolveSpawnSpec(rawCommand, rawArgs);
+    const spec = await resolveSpawnSpec(rawCommand, rawArgs);
+    if (closed) throw makeKernelError('UPSTREAM_CLOSED', '上游 Stdio MCP 客户端已关闭');
+    if (signal?.aborted) throw makeKernelError('CALL_ABORTED', '调用已被中止');
+    if (child && child.exitCode === null && !child.killed) return child;
     clearRestartTimer();
     lastSpawnedAt = Date.now();
     const proc = spawn(spec.command, spec.args, {
@@ -578,8 +582,8 @@ export function createStdioMcpClient(options = {}) {
   }
 
   function sendJson(payload) {
-    const proc = ensureProcess();
-    if (!proc.stdin || proc.stdin.destroyed) {
+    const proc = child;
+    if (!proc?.stdin || proc.stdin.destroyed || proc.killed || proc.exitCode !== null) {
       throw makeKernelError('UPSTREAM_EXITED', '上游 Stdio MCP 标准输入不可用');
     }
     proc.stdin.write(JSON.stringify(payload) + '\n', 'utf8');
@@ -599,7 +603,7 @@ export function createStdioMcpClient(options = {}) {
       };
       if (combined.signal.aborted) {
         combined.cleanup();
-        onAbort();
+        reject(makeKernelError('CALL_ABORTED', '调用已被中止'));
         return;
       }
       combined.signal.addEventListener('abort', onAbort, { once: true });
@@ -631,7 +635,7 @@ export function createStdioMcpClient(options = {}) {
     if (initPromise && !force) return initPromise;
 
     const run = (async () => {
-      ensureProcess();
+      await ensureProcess(signal);
       const resp = await sendRpc('initialize', {
         protocolVersion: UPSTREAM_PROTOCOL_VERSION,
         capabilities: {},
@@ -943,7 +947,7 @@ export function createExternalMcpKernel(options = {}) {
     const upstreamLabel = `[${kernelType}] ${(client.serverInfo && client.serverInfo.name) || client.endpoint || 'external'}`;
     const effMode = isCallerReadOnly(caller) ? 'readonly' : 'external';
 
-    const recordAudit = ({ ok, errorCode = null, errorMessage = null }) => {
+    const recordAudit = async ({ ok, errorCode = null, errorMessage = null }) => {
       const entry = {
         id: auditId,
         ts: Date.now(),
@@ -966,8 +970,9 @@ export function createExternalMcpKernel(options = {}) {
         errorMessage: errorMessage || null,
       };
       if (auditEnabled && stateDir) {
-        appendAuditEntry(stateDir, entry, maxAuditLines);
+        await appendAuditEntryAsync(stateDir, entry, maxAuditLines);
       }
+      activeCalls.delete(auditId);
       emitEvent({ type: 'call_end', entry });
     };
 
@@ -1033,7 +1038,7 @@ export function createExternalMcpKernel(options = {}) {
         : { content: [{ type: 'text', text: String(upstreamRes ?? '') }] };
 
       lastError = null;
-      recordAudit({
+      await recordAudit({
         ok: !mcpResult.isError,
         errorCode: mcpResult.isError ? 'UPSTREAM_TOOL_ERROR' : null,
         errorMessage: mcpResult.isError ? (mcpResult.content.find((c) => c && c.type === 'text')?.text || 'Upstream tool returned isError=true').slice(0, 300) : null,
@@ -1045,7 +1050,7 @@ export function createExternalMcpKernel(options = {}) {
       if (/UPSTREAM_UNREACHABLE|UPSTREAM_EXITED|UPSTREAM_SPAWN_FAILED/.test(code)) {
         lastError = msg;
       }
-      recordAudit({ ok: false, errorCode: code, errorMessage: msg });
+      await recordAudit({ ok: false, errorCode: code, errorMessage: msg });
       throw err;
     } finally {
       activeCalls.delete(auditId);

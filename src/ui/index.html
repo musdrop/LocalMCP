@@ -138,7 +138,37 @@
             </div>
           </div>
 
-          <main id="viewRoot" class="view-root" aria-live="polite"></main>
+          <div id="connectionBanner" class="banner warn" hidden role="status">
+            <div class="banner-body">
+              <strong id="connectionBannerTitle">后台连接异常</strong>
+              <span id="connectionBannerText">正在重试连接管理后台…</span>
+            </div>
+            <div class="btn-row">
+              <button id="btnConnRetry" class="btn primary sm" type="button">立即重试</button>
+              <a id="btnConnReload" class="btn sm" href="">刷新页面</a>
+            </div>
+          </div>
+
+          <main id="viewRoot" class="view-root" aria-live="polite">
+            <section id="bootState" class="card boot-state" role="status">
+              <div class="boot-state-main">
+                <span class="boot-spinner" aria-hidden="true"></span>
+                <div class="boot-state-copy">
+                  <h2 id="bootStateTitle" class="card-title">正在连接 LocalMCP 管理后台…</h2>
+                  <p id="bootStateDesc" class="card-desc">正在初始化前端脚本并读取服务状态，请稍候。</p>
+                </div>
+              </div>
+              <div id="bootFallback" class="boot-slow-hint">
+                <p class="muted-sm">初始化耗时过长，或前端脚本加载失败。请尝试刷新页面，或确认 LocalMCP 管理后台仍在运行。</p>
+                <div class="btn-row">
+                  <a id="bootReloadLink" class="btn primary sm" href="">刷新页面</a>
+                </div>
+              </div>
+              <noscript>
+                <p class="field-error">当前浏览器已禁用 JavaScript，无法运行管理后台界面。请启用脚本后刷新页面。</p>
+              </noscript>
+            </section>
+          </main>
         </div>
       </div>
     </div>
