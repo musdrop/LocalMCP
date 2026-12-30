@@ -1,7 +1,7 @@
 {
   "name": "localmcp",
   "version": "0.4.0",
-  "description": "Zero-dependency local MCP public gateway & governance hub — expose any local Stdio/HTTP MCP server (plus a built-in workspace kernel and DSH agent bridge) over HTTPS with OAuth 2.1, multi-slot routing, client annotation policy, approvals, snapshots, and audit logs.",
+  "description": "Zero-dependency MCP gateway for local workspaces, Stdio and HTTP servers, and DSH session tools. Supports OAuth 2.0 with DCR and PKCE, multiple routes, approvals, snapshots and audit logs.",
   "license": "MIT",
   "type": "module",
   "author": "Mussy Hu <129712057+musdrop@users.noreply.github.com>",
@@ -39,10 +39,13 @@
   "files": [
     "src",
     "dsh-plugin",
-    "docs",
+    "docs/DECISION.md",
+    "docs/DEPLOYMENT.md",
+    "docs/panel.png",
     "README.md",
     "README.en.md",
     "CHANGELOG.md",
+    "CONTRIBUTING.md",
     "SECURITY.md",
     "LICENSE",
     "NOTICE"
@@ -50,7 +53,8 @@
   "scripts": {
     "panel": "node src/cli.mjs",
     "start": "node src/cli.mjs start",
-    "test": "node --test test/tools.test.mjs test/advanced-tools.test.mjs test/tools-p1.test.mjs test/server.test.mjs test/app.test.mjs test/supervisor.test.mjs test/admin.test.mjs test/host.test.mjs test/cli.test.mjs test/v03-features.test.mjs test/kernel-and-dsh-bridge.test.mjs"
+    "test": "node scripts/test.mjs",
+    "check": "node scripts/check.mjs && npm test"
   },
   "dependencies": {}
 }

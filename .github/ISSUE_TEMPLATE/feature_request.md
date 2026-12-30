@@ -1,15 +1,18 @@
 ---
-name: Feature Request
-description: 提出新功能建议或体验改进
+name: Feature request · 功能建议
+about: 提出网关、管理后台或 DSH 插件的功能与体验改进建议。
 title: "[Feature]: "
 labels: ["enhancement"]
 ---
 
-## 背景与痛点
-描述你希望解决的使用场景或问题。
+## 使用场景 / Use case
 
-## 期望的方案
-描述你期望 LocalMCP 提供的交互、配置或行为。
+<!-- 涉及哪个组件？当前哪个步骤遇到了困难？ -->
 
-## 补充说明
-是否涉及外部依赖、特定平台或安全边界调整（请参考 `docs/DECISION.md` 中的设计原则）。
+## 期望行为 / Expected behavior
+
+<!-- 请给出一个可以验证结果的例子。 -->
+
+## 影响范围 / Impact
+
+<!-- 如涉及新权限、外部依赖、网络访问、数据传输或平台限制，请说明。请勿上传真实凭据或会话内容。 -->

@@ -1,13 +1,15 @@
 # 公网发布与反向代理指南
 
-LocalMCP 将**控制面**（本地 Web 管理后台，默认 `127.0.0.1:18765`）与**数据面**（MCP 服务，默认 `127.0.0.1:8766`）物理分离。无论采用哪种公网发布方式，都**只应转发数据面 MCP 端口**，切勿将管理后台端口暴露到公网。
+**仅转发启用认证的 MCP 服务端口**（默认 `127.0.0.1:8766`）。本地管理后台（默认 `18765`）、DSH 会话工具桥接（默认 `19876`）和 Chrome 调试端口都应留在本机。使用前请核对主内核以及每个启用的插槽，详见[安全策略](../SECURITY.md)。
+
+只想先配置时可运行 `node src/cli.mjs --open`。`start` 默认可能建立公网隧道。调试内置工作区可运行 `node src/cli.mjs start --host 127.0.0.1 --no-tunnel --read-only`。如另有独立反向代理，还需单独核对其转发规则。
 
 ## 发布模式一览
 
 | `--tunnel` 模式 | 适用场景 | 固定域名 | 说明 |
 |---|---|:--:|---|
 | `auto`（默认） | 零配置快速体验 | ❌ | 优先尝试 Cloudflare Quick Tunnel，遇限流/失败且本机有 `ssh` 时自动回退 `localhost.run` |
-| `tailscale`（零成本固定） | 个人免费固定 HTTPS 域名 | ✅ | 调用本机 `tailscale funnel <port>`，无需自有服务器与购买域名即可获得永久 `.ts.net` 地址 |
+| `tailscale` | 使用已登录的 Tailscale 设备 | ✅ | 通过 `tailscale funnel <port>` 提供与设备及 tailnet 名称关联的 `.ts.net` 地址 |
 | `external`（推荐） | 自有服务器 + FRP / Nginx / Caddy / Tailscale Funnel | ✅ | LocalMCP 不托管 `frpc`，支持锁定 OAuth 公网 Origin |
 | `quick` | 仅使用 Cloudflare Quick Tunnel | ❌ | 自动查找或下载 `cloudflared` |
 | `named` | 自有 Cloudflare 域名 | ✅ | 配合 `--tunnel-token` 与 `--public-url` 使用 |
@@ -38,15 +40,17 @@ node src/cli.mjs start \
 
 ### 3. 配置参考
 
-Web 管理后台的「网络与公网发布」页面内置了 **实时配置生成器**，可根据你当前的端口与域名一键导出：
+「网络与公网发布」页面可根据端口与域名生成以下三份配置。Caddy 和 Nginx 示例假定 `frps` 的 HTTP 虚拟主机端口为 `8080`，请按实际环境调整。反向代理应保留整个请求路径，确保 `/mcp`、`/r/<slot>/mcp`、`/.well-known/` 和 `/oauth/` 均可访问。
 
 - `frpc.localmcp.toml` — 合并到你本机的 `frpc.toml`（仅转发 `127.0.0.1:8766`）
 - `Caddyfile.localmcp` — 自动申请 HTTPS 证书并反向代理到 `frps` / 本地端口
-- `nginx.localmcp.conf` — Nginx HTTPS 反向代理配置（含 Streamable HTTP 长连接与关闭缓冲建议）
+- `nginx.localmcp.conf` 使用 HTTP/1.1 连接上游，关闭响应缓冲，设置 600 秒的上游读取超时。请替换证书、密钥路径和域名
 
-配置完成后，可在同一页面点击 **「一键公网穿透与管理面隔离自检」**，自动验证：
-1. 公网 `/health` 是否正确路由到当前 LocalMCP 实例；
-2. 管理后台端口是否保持仅回环隔离、未误暴露到公网。
+配置完成后，在后台进行公网与管理面隔离自检，核对公网 `/health` 和管理面访问结果。自检只覆盖填写的公网入口，仍需单独检查主机防火墙和其他代理规则。
+
+### 4. 连接 DSH 插件
+
+用网关的外部 HTTP 内核配置本机 DSH 地址与 Bearer Token。若主内核已在使用，可新增 ID 为 `dsh` 的插槽。在 Gemini 连接器中填写 `https://mcp.example.com/mcp` 或 `https://mcp.example.com/r/dsh/mcp`，按实际路由选择。名称默认使用 `LocalMCP`。核对客户端和回调地址后，在本地管理后台批准授权，也可在同意页输入 Owner Token。详见[插件说明](../dsh-plugin/README.md)。
 
 ---
 
@@ -63,16 +67,11 @@ node src/cli.mjs start --workspace . --tunnel quick
 
 ### Named Tunnel（自有域名，固定地址）
 
-```bash
-node src/cli.mjs start \
-  --workspace . \
-  --tunnel named \
-  --tunnel-token <你的 Cloudflare Tunnel Token> \
-  --public-url https://mcp.example.com \
-  --save
-```
+通过当前进程环境提供 `LOCALMCP_TUNNEL_TOKEN`，避免在命令历史中保存令牌。检查已有配置，它会优先使用已保存的隧道令牌。公网地址也可通过 `LOCALMCP_PUBLIC_URL` 提供。
 
-也可以通过环境变量 `LOCALMCP_TUNNEL_TOKEN` 和 `LOCALMCP_PUBLIC_URL` 传入。
+```bash
+node src/cli.mjs start --workspace . --tunnel named --public-url https://mcp.example.com
+```
 
 ---
 
@@ -84,9 +83,9 @@ node src/cli.mjs start \
 node src/cli.mjs start --workspace . --tunnel ssh
 ```
 
-## 方式四：Tailscale Funnel（零成本永久固定域名）
+## 使用 Tailscale Funnel
 
-如果你没有公网云服务器，也不想每次重连随机隧道都去网页 AI 后台重新配置连接器 URL，推荐直接使用个人免费的 **Tailscale Funnel**：
+可以使用已有 Tailscale 设备的 HTTPS 地址。Funnel 对公网开放，需保留 LocalMCP 认证。可用性和限制取决于账号和网络策略。
 
 1. 安装并登录 [Tailscale](https://tailscale.com)，在 Tailscale Admin Console 中启用 **MagicDNS** 与 **Funnel**。
 2. 启动 LocalMCP 并选择 `tailscale` 模式（或在管理后台「网络与公网发布」中直接勾选 **Tailscale Funnel**）：
@@ -95,7 +94,7 @@ node src/cli.mjs start --workspace . --tunnel ssh
 node src/cli.mjs start --workspace . --tunnel tailscale --save
 ```
 
-LocalMCP 会自动检测本机 `tailscale` CLI，托管 `tailscale funnel <port>` 并读取你永久不变的 `https://<主机>.<tailnet>.ts.net/mcp` 地址。
+LocalMCP 检测本机 `tailscale` CLI，托管 `tailscale funnel <port>` 并显示 `https://<主机>.<tailnet>.ts.net/mcp`。设备或网络改名后，请重新核对连接器地址。
 
 ## 隧道监督器与重连策略
 
@@ -105,4 +104,4 @@ LocalMCP 会自动检测本机 `tailscale` CLI，托管 `tailscale funnel <port>
 
 ## 信任边界说明
 
-使用第三方免费隧道（Cloudflare Quick Tunnel / `localhost.run`）时，TLS 在隧道服务商侧终止，意味着服务商理论上可以看到经过隧道的明文流量（包含读取的文件内容与认证令牌）。处理敏感仓库时，建议使用 **自有服务器 FRP + HTTPS**、**Cloudflare Named Tunnel**，或 `--tunnel none` 仅在本机使用。
+能终止 TLS 的服务商或反向代理有机会看到请求和响应，包括认证令牌与工具输出。固定域名本身不改变这个边界。请检查每一段链路的加密、访问日志和运维权限。敏感仓库优先使用完全受控的 HTTPS 入口，或关闭所有转发，仅在回环地址使用。

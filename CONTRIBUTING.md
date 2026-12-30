@@ -1,38 +1,45 @@
-# 贡献指南 (Contributing to LocalMCP)
+# 贡献指南
 
-感谢你对 **LocalMCP** 的关注与贡献！在提交 Issue 或 Pull Request 之前，请先了解本项目的核心约束与开发流程。
+## 开发环境
 
-## 核心设计原则
+从源码检出目录运行，需要 Node.js 20 或更高版本和 npm。主体与插件均无第三方 npm 运行依赖，无需安装依赖或构建前端。DSH 插件连接 Chrome 时需要宿主提供全局 `WebSocket`，例如 Node.js 22 或更高版本。
 
-1. **零 npm 依赖**：保持 `package.json` 中 `dependencies` 为空，仅使用 Node.js ≥ 20 原生 API（如 `node:http`、`node:crypto`、`node:fs`、`node:worker_threads`、`node:test`）。
-2. **三平台一致**：Windows / macOS / Linux 均需保持行为一致，路径处理、换行符与进程终止逻辑须兼顾 POSIX 与 Windows。
-3. **默认安全与诚实边界**：任何新功能不得削弱默认 `readonly` + 路径沙箱 + 敏感过滤的安全基线；不要将黑名单包装成强沙箱。
-4. **工具集克制**：优先提升现有工具的可靠性、可恢复性与模型成功率，而非盲目堆叠工具数量（详见 [docs/DECISION.md](docs/DECISION.md)）。
-
-## 本地开发与测试
-
-```bash
-# 1. 确认 Node.js 版本 >= 20
-node -v
-
-# 2. 运行离线自动化测试套件
-npm test
-
-# 3. 本地启动管理后台调试
+```sh
+node --version
 node src/cli.mjs --open
-
-# 4. 可选：运行真实公网隧道端到端冒烟测试（需联网）
-node test/manual-tunnel-smoke.mjs
 ```
 
-## 代码规范
+默认仅打开本地管理后台。如需运行 MCP，在关闭上一个实例后，可使用独立的测试工作区和状态目录。以下命令只启用回环监听，关闭托管隧道，并让内置主工作区保持只读。
 
-- 使用原生 ES Modules（`.mjs` / 前端 `.js`）。
-- Web 管理后台（`src/ui/`）严格遵守 CSP（禁止内联 `<script>`、内联事件属性与内联 `style`），所有动态文本必须通过 DOM `textContent` / `value` 渲染，严禁拼接未转义的 `innerHTML`。
-- 新增或修改核心行为时，请在 `test/` 下补充对应的 `node:test` 自动化用例，并确保 `npm test` 全部通过。
+```sh
+node src/cli.mjs start --workspace . --host 127.0.0.1 --no-tunnel --read-only --state-dir .localmcp/dev
+```
 
-## 提交 Pull Request
+`start` 默认可能建立公网隧道。现有配置里的外部内核、并行插槽和独立反向代理需分别检查。请先阅读[安全策略](SECURITY.md)。
 
-1. Fork 本仓库并基于 `main` 创建功能分支（例如 `feat/oauth-token-hash` 或 `fix/windows-path-check`）。
-2. 保持 commit 粒度清晰、说明具体改动意图。
-3. 在 PR 描述中注明：改动背景、实现方式、测试结果（以及在哪个操作系统上验证）。
+## 自动化检查
+
+```sh
+npm test
+npm test -- --test-name-pattern="import keeps custom"
+npm run check
+```
+
+- `npm test` 仅发现 `test/` 顶层的 `*.test.mjs`。测试使用 `node:test`，请使用隔离临时目录、回环随机端口和合成数据，关闭服务后清理测试资源。
+- `npm run check` 先检查主体、插件、脚本与测试的语法，再以 `npm pack --dry-run` 核对两个包的入口、许可、文档链接、版本和文件清单，最后运行自动化测试。CI 覆盖 Windows、macOS 和 Linux 上的 Node.js 20、22、24。
+- 仅在需要真实公网验证且有授权的环境中单独运行 `node test/manual-tunnel-smoke.mjs`。它会尝试建立公网隧道。不要直接运行整个 `test/` 目录。
+
+## 改动位置与验收
+
+| 范围 | 约定 |
+| --- | --- |
+| 网关与 CLI | 使用原生 ES Modules，兼顾三平台的路径、换行和进程生命周期。保留默认只读、路径沙箱和敏感过滤。变更配置时覆盖预览、持久化、重启和失败分支。 |
+| 本地管理后台 | 前端在 `src/ui/`。新增资源需在 `src/admin.mjs` 的 `UI_ASSET_MAP` 中登记。遵守严格 CSP，用 DOM 事件和独立样式表，通过 `textContent` 或 `value` 显示动态文本。 |
+| DSH 插件 | 在 DSH 的插件管理中选择 `dsh-plugin/` 目录。修改 RPC、语言或入口时同步检查客户端、宿主、清单及双语详情。涉及会话操作时请在空闲后重载，使用独立测试会话。参见[插件指南](dsh-plugin/README.md)和[同步 V2 验收清单](dsh-plugin/docs/SYNC-V2.md)。 |
+| 本机 DSH 集成 | 指定 `DSH_INSTALL_DIR` 后，测试会加载已安装的 DSH 组件，以离线模型和临时会话检查历史导入、取消和重开。桌面版可通过 `DSH_NODE_EXECUTABLE` 指定宿主可执行文件。未配置安装目录时跳过该项。 |
+
+## 提交与打包
+
+1. 基于 `main` 创建分支，按修改目的拆分提交，附上相关测试和用户可见变更说明。
+2. 提交前运行 `npm run check`。在 PR 中说明实际验证的平台、跳过的检查与剩余风险。请勿提交令牌、浏览器配置、会话记录、私有审计笔记或真实工作区样本。
+3. 需要本地安装包时，在仓库根目录分别执行 `npm pack --ignore-scripts` 和 `npm pack ./dsh-plugin --ignore-scripts`。主体包内含完整插件，插件包可独立安装。两者各自从包清单读取版本。打包不会发布到 npm。

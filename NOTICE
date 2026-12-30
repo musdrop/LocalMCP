@@ -14,7 +14,7 @@ Derived portions:
 Changes made for this standalone project:
   - no relay / browser extension / web-session automation is required
   - permission modes (readonly / write / full) replace the task-state coupling
-  - OAuth consent always requires the Owner Token and rejects cross-origin POSTs
+  - OAuth consent uses the Owner Token or approval from the local admin panel
   - wildcard CORS headers were removed from the OAuth/MCP server
   - run_command is only offered in "full" mode
 
@@ -24,9 +24,10 @@ Additional original components written for this project:
   - src/supervisor.mjs  tunnel supervisor (auto-reconnect, backoff retry, manual reconnect)
   - src/admin.mjs       local-only admin API and strict-CSP static asset server
   - src/ui/             multi-view zero-dependency Web Admin Console
-  - src/panel.mjs       legacy single-file embedded management panel
+  - src/kernel.mjs      HTTP and Stdio upstream clients and per-route tool policies
+  - dsh-plugin/         optional Gemini Web integration and loopback DSH session tool bridge
   - src/runtime.mjs, src/client.mjs, src/search-worker.mjs  CLI session, loopback admin client, search worker
-  - runtime features    hot-switch of permission mode, workspace root, and protection layers
+  - runtime features    permission and workspace switching, approvals, snapshots and audit logs
 
 Later additions (design research from comparable projects and mainstream agent
 tool conventions; ideas reimplemented independently, no source code copied):
