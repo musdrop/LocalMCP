@@ -27,6 +27,34 @@ export const MAX_RECEIPT_CONTEXT_HASHES = 300;
 export const MAX_RECEIPT_PARTIALS = 32;
 export const MAX_PARTIAL_CHUNKS = 4;
 export const MAX_RUNTIME_ITEM_CHARS = 24000;
+export const MAX_SYSTEM_SECTION_COUNT = 128;
+const MAX_SYSTEM_SECTION_NAME_CHARS = 160;
+const RESERVED_SYSTEM_SECTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isValidSystemSectionName(name) {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > MAX_SYSTEM_SECTION_NAME_CHARS) return false;
+  if (/[\r\n]/.test(trimmed)) return false;
+  if (RESERVED_SYSTEM_SECTION_KEYS.has(trimmed)) return false;
+  return true;
+}
+
+function normalizeSystemSectionHashes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const entries = Object.entries(raw);
+  if (entries.length > MAX_SYSTEM_SECTION_COUNT) return null;
+  const out = {};
+  for (const [key, val] of entries) {
+    if (!isValidSystemSectionName(key)) return null;
+    const name = key.trim();
+    if (Object.prototype.hasOwnProperty.call(out, name)) return null;
+    const h = typeof val === 'string' ? val.trim() : '';
+    if (!h || h.length > 64) return null;
+    out[name] = h;
+  }
+  return out;
+}
 
 // Escaping can expand one character to five. Keep the rendered text and
 // its receipt together when a smaller chunk is needed to fit the request.
@@ -301,6 +329,9 @@ export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}
   }
 
   let messagesSystem = '';
+  const structuredSections = [];
+  let structuredValid = Boolean(hasStructuredSections && !wholePromptText.trim());
+  let sectionHashes = structuredValid ? {} : null;
   if (hasStructuredSections && sectionMap.size > 0) {
     const ordered = [...sectionMap.values()].sort((a, b) => {
       if (a.order !== b.order) return a.order - b.order;
@@ -310,11 +341,43 @@ export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}
       .map((s) => String(s.text || '').trim())
       .filter(Boolean)
       .join('\n\n');
+    if (structuredValid) {
+      for (const s of ordered) {
+        const trimmedText = String(s.text || '').trim();
+        if (!trimmedText) continue;
+        if (!isValidSystemSectionName(s.name)) {
+          structuredValid = false;
+          break;
+        }
+        const cleanName = s.name.trim();
+        if (Object.prototype.hasOwnProperty.call(sectionHashes, cleanName)) {
+          structuredValid = false;
+          break;
+        }
+        const secHash = hashText(trimmedText);
+        structuredSections.push({
+          name: cleanName,
+          order: s.order,
+          text: trimmedText,
+          hash: secHash,
+        });
+        sectionHashes[cleanName] = secHash;
+        if (structuredSections.length > MAX_SYSTEM_SECTION_COUNT) {
+          structuredValid = false;
+          break;
+        }
+      }
+      if (!structuredValid) {
+        structuredSections.length = 0;
+        sectionHashes = null;
+      }
+    }
   } else {
     messagesSystem = wholePromptText.trim();
   }
 
   const explicitSystem = typeof system === 'string' ? system.trim() : '';
+  const explicitSystemHash = explicitSystem ? hashText(explicitSystem) : '';
   const combined = [explicitSystem, messagesSystem].filter(Boolean).join('\n\n').trim();
   const source = explicitSystem && messagesSystem
     ? 'options+messages'
@@ -326,6 +389,225 @@ export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}
     consumedRawIndices,
     source,
     systemMessageCount: consumedRawIndices.size,
+    hasStructuredSections: structuredValid,
+    sections: structuredValid ? structuredSections : [],
+    sectionHashes: structuredValid ? sectionHashes : null,
+    explicitSystem,
+    explicitSystemHash,
+  };
+}
+
+/**
+ * Format a section-level incremental system context update using concise,
+ * unambiguous replacement/addition/retirement statements.
+ */
+export function formatSystemContextDelta({ added = [], updated = [], retired = [] } = {}) {
+  const blocks = [];
+  for (const name of Array.isArray(retired) ? retired : []) {
+    if (typeof name === 'string' && name.trim()) {
+      blocks.push(`The earlier instructions from ${name.trim()} have been retired and no longer apply.`);
+    }
+  }
+  const activeChanges = [
+    ...(Array.isArray(updated) ? updated : []).map((s) => ({ ...s, kind: 'updated' })),
+    ...(Array.isArray(added) ? added : []).map((s) => ({ ...s, kind: 'added' })),
+  ].sort((a, b) => {
+    if (a.order !== b.order) return a.order - b.order;
+    return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
+  });
+  for (const sec of activeChanges) {
+    const header = sec.kind === 'updated'
+      ? `The following replaces the earlier instructions from ${sec.name}:`
+      : `The following adds instructions for ${sec.name}:`;
+    blocks.push(`${header}\n${sec.text}`);
+  }
+  if (blocks.length === 0) return '';
+  return [
+    'Incremental system context update (all other earlier system instructions remain in effect):',
+    ...blocks,
+  ].join('\n\n');
+}
+
+/**
+ * Decide whether `<dsh-system-context>` should be omitted, sent as a full
+ * prompt, or sent as a section-level incremental delta. Always falls back to
+ * full delivery when baseline metadata is missing, incompatible, or larger
+ * than the full prompt itself.
+ */
+export function planSystemContextDelivery(effectiveSystem, confirmedState, { isFirstBoundMessage = false } = {}) {
+  const normalizedSystem = String((effectiveSystem && effectiveSystem.text) || '');
+  const computedSystemHash = String((effectiveSystem && effectiveSystem.hash) || '');
+  const hasStructured = Boolean(effectiveSystem && effectiveSystem.hasStructuredSections && effectiveSystem.sectionHashes);
+  const currSections = hasStructured && Array.isArray(effectiveSystem.sections) ? effectiveSystem.sections : [];
+  const currSectionHashes = hasStructured ? effectiveSystem.sectionHashes : null;
+  const currExplicitHash = String((effectiveSystem && effectiveSystem.explicitSystemHash) || '');
+
+  const lastSystemHash = String((confirmedState && confirmedState.lastSystemHash) || '');
+  const lastSystemClippedHash = String((confirmedState && confirmedState.lastSystemClippedHash) || '');
+  const lastSystemSectionHashes = (confirmedState && confirmedState.lastSystemSectionHashes) || null;
+  const lastSystemExplicitHash = String((confirmedState && confirmedState.lastSystemExplicitHash) || '');
+  const resendAfterFork = Boolean(confirmedState && confirmedState.resendAfterFork);
+
+  if (isFirstBoundMessage) {
+    if (!normalizedSystem) {
+      return {
+        shouldInclude: false,
+        strategy: 'none',
+        alreadyDeliveredFull: false,
+        alreadyDeliveredClipped: false,
+        payloadText: '',
+        payloadHash: '',
+        targetSectionHashes: null,
+        targetExplicitHash: '',
+        backfillSectionHashes: null,
+        backfillExplicitHash: '',
+      };
+    }
+    return {
+      shouldInclude: true,
+      strategy: 'full',
+      alreadyDeliveredFull: false,
+      alreadyDeliveredClipped: false,
+      payloadText: normalizedSystem,
+      payloadHash: computedSystemHash,
+      targetSectionHashes: currSectionHashes,
+      targetExplicitHash: currExplicitHash,
+      backfillSectionHashes: null,
+      backfillExplicitHash: '',
+    };
+  }
+
+  const bothEmptyStructured = Boolean(
+    !computedSystemHash
+    && !lastSystemHash
+    && currSectionHashes !== null
+    && Object.keys(currSectionHashes).length === 0
+    && lastSystemSectionHashes !== null
+    && Object.keys(lastSystemSectionHashes).length === 0
+    && currExplicitHash === lastSystemExplicitHash,
+  );
+  const alreadyDeliveredFull = Boolean(
+    (computedSystemHash && computedSystemHash === lastSystemHash) || bothEmptyStructured,
+  );
+  if (alreadyDeliveredFull) {
+    const canBackfill = Boolean(!resendAfterFork && !lastSystemSectionHashes && currSectionHashes !== null);
+    return {
+      shouldInclude: false,
+      strategy: 'none',
+      alreadyDeliveredFull: true,
+      alreadyDeliveredClipped: false,
+      payloadText: '',
+      payloadHash: '',
+      targetSectionHashes: currSectionHashes,
+      targetExplicitHash: currExplicitHash,
+      backfillSectionHashes: canBackfill ? currSectionHashes : null,
+      backfillExplicitHash: canBackfill ? currExplicitHash : '',
+    };
+  }
+
+  const alreadyDeliveredClipped = Boolean(computedSystemHash && computedSystemHash === lastSystemClippedHash);
+  if (alreadyDeliveredClipped) {
+    return {
+      shouldInclude: false,
+      strategy: 'none',
+      alreadyDeliveredFull: false,
+      alreadyDeliveredClipped: true,
+      payloadText: '',
+      payloadHash: '',
+      targetSectionHashes: currSectionHashes,
+      targetExplicitHash: currExplicitHash,
+      backfillSectionHashes: null,
+      backfillExplicitHash: '',
+    };
+  }
+
+  // Attempt incremental section delta when both previous and current states
+  // are structured, caller explicit system did not change, and no fork reset occurred.
+  if (
+    !resendAfterFork
+    && currSectionHashes !== null
+    && lastSystemSectionHashes !== null
+    && Object.keys(lastSystemSectionHashes).length > 0
+    && currExplicitHash === lastSystemExplicitHash
+  ) {
+    const added = [];
+    const updated = [];
+    const unchanged = [];
+    for (const sec of currSections) {
+      if (!Object.prototype.hasOwnProperty.call(lastSystemSectionHashes, sec.name)) {
+        added.push(sec);
+      } else if (lastSystemSectionHashes[sec.name] !== sec.hash) {
+        updated.push(sec);
+      } else {
+        unchanged.push(sec);
+      }
+    }
+    const retired = Object.keys(lastSystemSectionHashes)
+      .filter((name) => !Object.prototype.hasOwnProperty.call(currSectionHashes, name))
+      .sort();
+
+    const hasSectionChanges = added.length > 0 || updated.length > 0 || retired.length > 0;
+    const allRetiredOnly = unchanged.length === 0 && added.length === 0 && updated.length === 0 && retired.length > 0;
+    if (hasSectionChanges && (unchanged.length > 0 || allRetiredOnly)) {
+      const deltaText = formatSystemContextDelta({ added, updated, retired });
+      if (deltaText && (!normalizedSystem || deltaText.length < normalizedSystem.length)) {
+        const payloadHash = hashText(`delta:${computedSystemHash}:${deltaText}`);
+        if (payloadHash === lastSystemClippedHash) {
+          return {
+            shouldInclude: false,
+            strategy: 'none',
+            alreadyDeliveredFull: false,
+            alreadyDeliveredClipped: true,
+            payloadText: '',
+            payloadHash: '',
+            targetSectionHashes: currSectionHashes,
+            targetExplicitHash: currExplicitHash,
+            backfillSectionHashes: null,
+            backfillExplicitHash: '',
+          };
+        }
+        return {
+          shouldInclude: true,
+          strategy: 'delta',
+          alreadyDeliveredFull: false,
+          alreadyDeliveredClipped: false,
+          payloadText: deltaText,
+          payloadHash,
+          targetSectionHashes: currSectionHashes,
+          targetExplicitHash: currExplicitHash,
+          backfillSectionHashes: null,
+          backfillExplicitHash: '',
+        };
+      }
+    }
+  }
+
+  if (!normalizedSystem) {
+    return {
+      shouldInclude: false,
+      strategy: 'none',
+      alreadyDeliveredFull: false,
+      alreadyDeliveredClipped: false,
+      payloadText: '',
+      payloadHash: '',
+      targetSectionHashes: null,
+      targetExplicitHash: '',
+      backfillSectionHashes: null,
+      backfillExplicitHash: '',
+    };
+  }
+
+  return {
+    shouldInclude: true,
+    strategy: 'full',
+    alreadyDeliveredFull: false,
+    alreadyDeliveredClipped: false,
+    payloadText: normalizedSystem,
+    payloadHash: computedSystemHash,
+    targetSectionHashes: currSectionHashes,
+    targetExplicitHash: currExplicitHash,
+    backfillSectionHashes: null,
+    backfillExplicitHash: '',
   };
 }
 
@@ -514,9 +796,17 @@ export function readConfirmedContextState(binding) {
     }
   }
 
-  const lastSystemHash = (receipt && typeof receipt.systemHash === 'string' && receipt.systemHash)
-    ? receipt.systemHash
-    : (binding && typeof binding.lastSystemHash === 'string' ? binding.lastSystemHash : '');
+  const hasConfirmedEmptySystem = Boolean(
+    receipt
+    && receipt.systemFullConfirmed === true
+    && typeof receipt.systemHash === 'string'
+    && receipt.systemHash === '',
+  );
+  const lastSystemHash = hasConfirmedEmptySystem
+    ? ''
+    : ((receipt && typeof receipt.systemHash === 'string' && receipt.systemHash)
+        ? receipt.systemHash
+        : (binding && typeof binding.lastSystemHash === 'string' ? binding.lastSystemHash : ''));
   const lastSystemClippedHash = (receipt && typeof receipt.systemClippedHash === 'string')
     ? receipt.systemClippedHash
     : '';
@@ -529,6 +819,20 @@ export function readConfirmedContextState(binding) {
   const lastSystemPartial = (receipt && receipt.systemPartial)
     ? normalizePartialEntry({ ...receipt.systemPartial, id: '' })
     : null;
+  const rawExplicitHash = (receipt && typeof receipt.systemExplicitHash === 'string')
+    ? receipt.systemExplicitHash.trim()
+    : '';
+  const rawSectionHashes = (receipt && receipt.systemSectionHashes !== undefined)
+    ? normalizeSystemSectionHashes(receipt.systemSectionHashes)
+    : null;
+  const sectionHashesConsistent = Boolean(
+    rawSectionHashes
+    && (lastSystemHash
+      ? (Object.keys(rawSectionHashes).length > 0 || Boolean(rawExplicitHash))
+      : (Object.keys(rawSectionHashes).length === 0 && !rawExplicitHash)),
+  );
+  const lastSystemSectionHashes = sectionHashesConsistent ? rawSectionHashes : null;
+  const lastSystemExplicitHash = sectionHashesConsistent ? rawExplicitHash : '';
 
   return {
     receipt,
@@ -550,6 +854,8 @@ export function readConfirmedContextState(binding) {
     lastSystemPendingHash,
     lastSystemSentChars,
     lastSystemPartial,
+    lastSystemSectionHashes,
+    lastSystemExplicitHash,
     lastAnchorMessageId: (receipt && typeof receipt.lastAnchorMessageId === 'string')
       ? receipt.lastAnchorMessageId
       : '',
@@ -1487,11 +1793,35 @@ export function mergeContextReceipts(prevReceipt, nextReceipt, completedTurn = n
     next.systemIncluded !== undefined
     || next.systemShed !== undefined
     || next.systemClipped !== undefined
-    || next.systemDeliveryStatus !== undefined,
+    || next.systemDeliveryStatus !== undefined
+    || next.systemSectionHashes !== undefined,
   );
-  const nextSystemHash = (next.systemIncluded && !next.systemClipped)
+  const nextConfirmedEmptySystem = Boolean(
+    next.systemFullConfirmed === true
+    && typeof next.systemHash === 'string'
+    && next.systemHash === '',
+  );
+  const nextSystemHash = ((next.systemIncluded && !next.systemClipped) || nextConfirmedEmptySystem)
     ? String(next.systemHash || '')
     : String(next.systemHash !== undefined && next.systemHash !== '' ? next.systemHash : (prev.systemHash || ''));
+  const prevSystemHash = String(prev.systemHash || '');
+  let systemSectionHashes = null;
+  let systemExplicitHash = '';
+  if (next.systemSectionHashes !== undefined) {
+    systemSectionHashes = next.systemSectionHashes === null
+      ? null
+      : normalizeSystemSectionHashes(next.systemSectionHashes);
+    if (systemSectionHashes !== null) {
+      systemExplicitHash = typeof next.systemExplicitHash === 'string'
+        ? next.systemExplicitHash.trim()
+        : (nextSystemHash === prevSystemHash && typeof prev.systemExplicitHash === 'string' ? prev.systemExplicitHash.trim() : '');
+    }
+  } else if (nextSystemHash === prevSystemHash && prev.systemSectionHashes !== undefined) {
+    systemSectionHashes = normalizeSystemSectionHashes(prev.systemSectionHashes);
+    if (systemSectionHashes !== null) {
+      systemExplicitHash = typeof prev.systemExplicitHash === 'string' ? prev.systemExplicitHash.trim() : '';
+    }
+  }
   const systemClippedHash = hasNextSystemState
     ? (next.systemIncluded && !next.systemClipped
         ? ''
@@ -1556,6 +1886,8 @@ export function mergeContextReceipts(prevReceipt, nextReceipt, completedTurn = n
     systemSentChars,
     systemDeliveryStatus,
     ...(systemPartial ? { systemPartial } : {}),
+    ...(systemSectionHashes !== null ? { systemSectionHashes } : {}),
+    ...(systemSectionHashes !== null && systemExplicitHash ? { systemExplicitHash } : {}),
     systemIncluded: Boolean(next.systemIncluded),
     systemShed: Boolean(next.systemShed),
     systemClipped: Boolean(next.systemClipped),
@@ -1609,6 +1941,8 @@ export function buildContextReceipt({
   systemSentChars = 0,
   systemDeliveryStatus = undefined,
   systemPartial = undefined,
+  systemSectionHashes = undefined,
+  systemExplicitHash = undefined,
   systemIncluded = false,
   systemShed = false,
   systemClipped = false,
@@ -1673,6 +2007,8 @@ export function buildContextReceipt({
     systemSentChars,
     systemDeliveryStatus,
     systemPartial,
+    systemSectionHashes,
+    systemExplicitHash,
     systemIncluded,
     systemShed,
     systemClipped,

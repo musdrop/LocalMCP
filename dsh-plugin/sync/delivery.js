@@ -49,7 +49,8 @@ function receiptDelta(receipt) {
   }
   if (receipt.systemIncluded) {
     for (const key of ['systemIncluded', 'systemHash', 'systemFullConfirmed', 'systemClipped', 'systemClippedHash',
-      'systemPendingHash', 'systemPartial', 'systemSentChars', 'systemDeliveryStatus']) {
+      'systemPendingHash', 'systemPartial', 'systemSentChars', 'systemDeliveryStatus',
+      'systemSectionHashes', 'systemExplicitHash']) {
       if (receipt[key] !== undefined) delta[key] = receipt[key];
     }
   }

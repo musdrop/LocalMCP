@@ -48,17 +48,20 @@ import {
   MAX_SYNC_CHECKPOINT_CHARS,
   MAX_SYNC_TURNS,
   MAX_SYSTEM_CHARS,
+  MAX_SYSTEM_SECTION_COUNT,
   buildContextReceipt,
   buildCrossModelSyncSectionFromGroups,
   computePartialDeliverySlice,
   extractEffectiveSystemPrompt,
   fitRenderedSlice,
+  formatSystemContextDelta,
   getItemPartialState,
   groupMessagesIntoLogicalTurns,
   isInjectionItemClipped,
   isInjectionItemConfirmed,
   isInjectionItemHandled,
   mergeContextReceipts,
+  planSystemContextDelivery,
   readConfirmedContextState,
   selectUnsyncedGroups,
 } from './context.js';
@@ -75,6 +78,7 @@ export {
   MAX_SYNC_CHECKPOINT_CHARS,
   MAX_SYNC_TURNS,
   MAX_SYSTEM_CHARS,
+  MAX_SYSTEM_SECTION_COUNT,
   PASSIVE_SOURCE_KINDS,
   classifyMessageOrigin,
   clipHeadTail,
@@ -91,6 +95,7 @@ export {
   findLastGenuineUserIndex,
   formatFileAttachmentTag,
   formatImageAttachmentTag,
+  formatSystemContextDelta,
   getItemPartialState,
   groupMessagesIntoLogicalTurns,
   hashText,
@@ -104,6 +109,7 @@ export {
   isWebSyncUserMessageId,
   mergeContextReceipts,
   normalizeForHash,
+  planSystemContextDelivery,
   readConfirmedContextState,
   renderTextWithAttachments,
   selectUnsyncedGroups,
@@ -600,16 +606,17 @@ export function buildGeminiOutboundPrompt({
     throw new Error('No user message found in request.');
   }
 
-  const normalizedSystem = effectiveSystem.text;
   const computedSystemHash = effectiveSystem.hash;
   const lastSystemHash = confirmedState.lastSystemHash;
   const lastSystemClippedHash = confirmedState.lastSystemClippedHash;
-  const alreadyDeliveredSystemFull = Boolean(computedSystemHash && computedSystemHash === lastSystemHash);
-  const alreadyDeliveredSystemClipped = Boolean(computedSystemHash && computedSystemHash === lastSystemClippedHash);
-  const shouldIncludeSystem = Boolean(
-    normalizedSystem
-    && (isFirstBoundMessage || (!alreadyDeliveredSystemFull && !alreadyDeliveredSystemClipped)),
-  );
+  const lastSystemSectionHashes = confirmedState.lastSystemSectionHashes;
+  const lastSystemExplicitHash = confirmedState.lastSystemExplicitHash;
+  const systemPlan = planSystemContextDelivery(effectiveSystem, confirmedState, { isFirstBoundMessage });
+  const alreadyDeliveredSystemFull = systemPlan.alreadyDeliveredFull;
+  const alreadyDeliveredSystemClipped = systemPlan.alreadyDeliveredClipped;
+  const shouldIncludeSystem = systemPlan.shouldInclude;
+  const systemPayloadText = systemPlan.payloadText;
+  const systemPayloadHash = systemPlan.payloadHash;
 
   let mentionName = '';
   let bindingSection = '';
@@ -645,7 +652,7 @@ export function buildGeminiOutboundPrompt({
     ? confirmedState.lastSystemPartial
     : null;
   function renderSystem(cap) {
-    const slice = computePartialDeliverySlice(normalizedSystem, cap, prevSystemPartial, { hash: computedSystemHash });
+    const slice = computePartialDeliverySlice(systemPayloadText, cap, prevSystemPartial, { hash: systemPayloadHash });
     const attrs = [`mode="${systemMode}"`];
     if (slice.isContinuation) attrs.push('continuation="true"');
     if (slice.clipped) attrs.push('clipped="true"');
@@ -785,6 +792,12 @@ export function buildGeminiOutboundPrompt({
   let systemPendingHash = '';
   let systemSentChars = 0;
   let systemPartial = undefined;
+  let confirmedSystemSectionHashes = isFirstBoundMessage
+    ? null
+    : (systemPlan.backfillSectionHashes !== null ? systemPlan.backfillSectionHashes : lastSystemSectionHashes);
+  let confirmedSystemExplicitHash = isFirstBoundMessage
+    ? ''
+    : (systemPlan.backfillSectionHashes !== null ? systemPlan.backfillExplicitHash : lastSystemExplicitHash);
   let systemDeliveryStatus = alreadyDeliveredSystemFull
     ? 'full'
     : (alreadyDeliveredSystemClipped ? 'clipped' : 'none');
@@ -793,6 +806,8 @@ export function buildGeminiOutboundPrompt({
     if (systemActuallyIncluded && systemSliceMeta?.isComplete) {
       // Full system prompt delivered (either in one turn or after completing its missing middle chunk).
       confirmedSystemHash = computedSystemHash;
+      confirmedSystemSectionHashes = systemPlan.targetSectionHashes;
+      confirmedSystemExplicitHash = systemPlan.targetExplicitHash;
       systemClippedHash = '';
       systemFullConfirmed = true;
       systemPendingHash = '';
@@ -802,31 +817,37 @@ export function buildGeminiOutboundPrompt({
     } else if (systemActuallyIncluded && systemSliceMeta && systemSliceMeta.nextPartial) {
       // Partial system prompt delivered: keep range cursor for real middle-segment catch-up.
       confirmedSystemHash = isFirstBoundMessage ? '' : lastSystemHash;
+      confirmedSystemSectionHashes = isFirstBoundMessage ? null : lastSystemSectionHashes;
+      confirmedSystemExplicitHash = isFirstBoundMessage ? '' : lastSystemExplicitHash;
       systemClippedHash = isFirstBoundMessage ? '' : lastSystemClippedHash;
       systemFullConfirmed = false;
-      systemPendingHash = computedSystemHash;
+      systemPendingHash = systemPayloadHash;
       systemSentChars = systemSliceMeta.isContinuation ? systemSliceMeta.text.length
-        : normalizedSystem.length - (systemSliceMeta.nextPartial.end - systemSliceMeta.nextPartial.next);
+        : systemPayloadText.length - (systemSliceMeta.nextPartial.end - systemSliceMeta.nextPartial.next);
       systemPartial = systemSliceMeta.nextPartial;
       systemDeliveryStatus = systemShrunkForBudget ? 'shrunk' : 'clipped';
     } else if (systemActuallyIncluded && systemSliceMeta?.exhausted) {
       // Reached bounded chunk cap: stop auto-continuing without falsely claiming full delivery.
       confirmedSystemHash = isFirstBoundMessage ? '' : lastSystemHash;
-      systemClippedHash = computedSystemHash;
+      confirmedSystemSectionHashes = isFirstBoundMessage ? null : lastSystemSectionHashes;
+      confirmedSystemExplicitHash = isFirstBoundMessage ? '' : lastSystemExplicitHash;
+      systemClippedHash = computedSystemHash || systemPayloadHash;
       systemFullConfirmed = false;
-      systemPendingHash = computedSystemHash;
+      systemPendingHash = computedSystemHash || systemPayloadHash;
       systemSentChars = systemSliceMeta.text.length;
       systemPartial = null;
       systemDeliveryStatus = 'clipped';
     } else if (systemShed) {
       confirmedSystemHash = isFirstBoundMessage ? '' : lastSystemHash;
+      confirmedSystemSectionHashes = isFirstBoundMessage ? null : lastSystemSectionHashes;
+      confirmedSystemExplicitHash = isFirstBoundMessage ? '' : lastSystemExplicitHash;
       systemClippedHash = isFirstBoundMessage ? '' : lastSystemClippedHash;
       systemFullConfirmed = false;
-      systemPendingHash = computedSystemHash;
-      systemSentChars = (confirmedState.lastSystemPendingHash === computedSystemHash)
+      systemPendingHash = systemPayloadHash;
+      systemSentChars = (confirmedState.lastSystemPendingHash === systemPayloadHash)
         ? confirmedState.lastSystemSentChars
         : 0;
-      systemPartial = prevSystemPartial && prevSystemPartial.hash === computedSystemHash ? prevSystemPartial : null;
+      systemPartial = prevSystemPartial && prevSystemPartial.hash === systemPayloadHash ? prevSystemPartial : null;
       systemDeliveryStatus = 'shed';
     }
   }
@@ -844,6 +865,8 @@ export function buildGeminiOutboundPrompt({
     systemSentChars,
     systemDeliveryStatus,
     systemPartial,
+    systemSectionHashes: confirmedSystemSectionHashes,
+    systemExplicitHash: confirmedSystemExplicitHash,
     systemIncluded: systemActuallyIncluded,
     systemShed,
     systemClipped,

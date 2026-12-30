@@ -438,3 +438,123 @@ test('prompt-match handles zero-width chars, @-prefixed mention, and legacy atta
   assert.equal(matchesSubmittedPrompt('Compare [图片] [附件: 2.png]', promptDigest('Compare'), '', true, { expected: 1 }), false);
   assert.equal(matchesSubmittedPrompt('Compare [图片]', promptDigest('Compare'), '', true, { plain: 'Compare [图片]', count: 0 }), false);
 });
+
+test('oversized (>24k) incremental section delta streams middle segment, survives shed, and resets cleanly if sections mutate mid-continuation', () => {
+  const staticCore = `STATIC_CORE_6K_${'C'.repeat(6000)}_CORE_END`;
+  const makeStructured = (coreText, docText) => msg('s-1', 'system', [
+    { type: 'text', text: coreText },
+    { type: 'text', text: docText },
+  ], {
+    kind: 'system-prompt',
+    reset: true,
+    sections: [
+      { name: 'static-core', order: 0, state: 'active', contentIndex: 0 },
+      { name: 'dynamic-doc', order: 10, state: 'active', contentIndex: 1 },
+    ],
+  });
+  const chatUrl = ['https:', '', 'gemini.google.com', 'app', 'sys-delta-30k'].join('/');
+
+  // Turn 1: establish full structured baseline
+  const t1 = buildGeminiOutboundPrompt({
+    messages: [makeStructured(staticCore, 'DOC_V1_SHORT'), msg('u-1', 'user', '第一轮', { kind: 'user' })],
+    binding: null,
+    sessionAlias: 'proj',
+  });
+  assert.equal(t1.contextReceipt.systemFullConfirmed, true);
+  assert.ok(t1.contextReceipt.systemSectionHashes['static-core']);
+  const baseReceipt = mergeContextReceipts(t1.contextReceipt, {}, { assistantMessageId: 'a-1' });
+
+  // Turn 2: dynamic-doc grows to 30k (static-core unchanged) -> clipped incremental delta, baseline NOT prematurely advanced
+  const doc30k = `${'DOC_HEAD_'.padEnd(16000, 'D')}${'DOC_MID_MARKER_'.padEnd(4000, 'M')}${'_DOC_TAIL'.padStart(10000, 'T')}`;
+  const t2 = buildGeminiOutboundPrompt({
+    messages: [
+      makeStructured(staticCore, doc30k),
+      msg('u-1', 'user', '第一轮', { kind: 'user' }),
+      msg('a-1', 'assistant', '答1', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-2', 'user', '第二轮', { kind: 'user' }),
+    ],
+    binding: { chatUrl, contextReceipt: baseReceipt, lastSystemHash: t1.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(t2.promptText, /<dsh-system-context mode="update" clipped="true">/);
+  assert.match(t2.promptText, /DOC_HEAD_/);
+  assert.match(t2.promptText, /_DOC_TAIL/);
+  assert.doesNotMatch(t2.promptText, /DOC_MID_MARKER_/);
+  assert.doesNotMatch(t2.promptText, /STATIC_CORE_6K_/);
+  assert.equal(t2.contextReceipt.systemFullConfirmed, false);
+  assert.equal(t2.systemHash, t1.systemHash);
+  assert.deepEqual(t2.contextReceipt.systemSectionHashes, t1.contextReceipt.systemSectionHashes);
+  assert.ok(t2.contextReceipt.systemPartial);
+
+  // Turn 3: huge user sheds continuation -> preserves partial cursor and Turn 1 section hashes
+  const afterT2 = mergeContextReceipts(t2.contextReceipt, {}, { assistantMessageId: 'a-2' });
+  const t3Shed = buildGeminiOutboundPrompt({
+    messages: [
+      makeStructured(staticCore, doc30k),
+      msg('u-1', 'user', '第一轮', { kind: 'user' }),
+      msg('a-1', 'assistant', '答1', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-2', 'user', '第二轮', { kind: 'user' }),
+      msg('a-2', 'assistant', '答2', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-3-huge', 'user', 'U'.repeat(MAX_PROMPT_CHARS - 20), { kind: 'user' }),
+    ],
+    binding: { chatUrl, contextReceipt: afterT2, lastSystemHash: t2.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.equal(t3Shed.contextReceipt.systemShed, true);
+  assert.deepEqual(t3Shed.contextReceipt.systemPartial, afterT2.systemPartial);
+  assert.deepEqual(t3Shed.contextReceipt.systemSectionHashes, t1.contextReceipt.systemSectionHashes);
+
+  // Turn 4: normal user completes the missing middle segment and promotes section hashes
+  const afterT3 = mergeContextReceipts(t3Shed.contextReceipt, {}, { assistantMessageId: 'a-3' });
+  const t4 = buildGeminiOutboundPrompt({
+    messages: [
+      makeStructured(staticCore, doc30k),
+      msg('u-1', 'user', '第一轮', { kind: 'user' }),
+      msg('a-1', 'assistant', '答1', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-2', 'user', '第二轮', { kind: 'user' }),
+      msg('a-2', 'assistant', '答2', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-4', 'user', '第四轮', { kind: 'user' }),
+    ],
+    binding: { chatUrl, contextReceipt: afterT3, lastSystemHash: t3Shed.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(t4.promptText, /<dsh-system-context mode="update" continuation="true">/);
+  assert.match(t4.promptText, /DOC_MID_MARKER_/);
+  assert.doesNotMatch(t4.promptText, /STATIC_CORE_6K_/);
+  assert.equal(t4.contextReceipt.systemFullConfirmed, true);
+  assert.equal(t4.contextReceipt.systemPartial, undefined);
+  assert.notEqual(t4.contextReceipt.systemSectionHashes['dynamic-doc'], t1.contextReceipt.systemSectionHashes['dynamic-doc']);
+
+  // Turn 5: complete -> zero resend
+  const t5 = buildGeminiOutboundPrompt({
+    messages: [
+      makeStructured(staticCore, doc30k),
+      msg('u-1', 'user', '第一轮', { kind: 'user' }),
+      msg('a-1', 'assistant', '答1', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-2', 'user', '第二轮', { kind: 'user' }),
+      msg('a-2', 'assistant', '答2', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-4', 'user', '第四轮', { kind: 'user' }),
+      msg('a-4', 'assistant', '答4', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }),
+      msg('u-5', 'user', '第五轮', { kind: 'user' }),
+    ],
+    binding: { chatUrl, contextReceipt: mergeContextReceipts(t4.contextReceipt, {}, { assistantMessageId: 'a-4' }), lastSystemHash: t4.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.equal(t5.promptText, '第五轮');
+
+  // Mid-continuation mutation: if static-core ALSO changes while dynamic-doc delta is still partial,
+  // the stale cursor is discarded and both changed sections are delivered without dropping either.
+  const mutated = buildGeminiOutboundPrompt({
+    messages: [
+      makeStructured('STATIC_CORE_CHANGED_MID_FLIGHT', 'DOC_V3_SHORT'),
+      msg('u-mut', 'user', '中途改写', { kind: 'user' }),
+    ],
+    binding: { chatUrl, contextReceipt: afterT2, lastSystemHash: t2.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(mutated.promptText, /<dsh-system-context mode="update">/);
+  assert.match(mutated.promptText, /STATIC_CORE_CHANGED_MID_FLIGHT/);
+  assert.match(mutated.promptText, /DOC_V3_SHORT/);
+  assert.equal(mutated.contextReceipt.systemFullConfirmed, true);
+  assert.equal(mutated.contextReceipt.systemPartial, undefined);
+});

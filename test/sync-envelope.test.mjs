@@ -1082,3 +1082,308 @@ test('oversized group with tool result and tool-call-only assistant clips only d
   assert.ok(!out.contextReceipt.clippedSyncMessageIds.includes('t-ov'));
   assert.deepEqual(out.contextReceipt.omittedSyncMessageIds, []);
 });
+
+test('structured system-prompt sections sync incrementally on model switch, additions, and retirements', () => {
+  const toolsGuide = `TOOLS_GUIDE_UNIQUE_BODY ${'G'.repeat(1800)}`;
+  const workspaceRules = `WORKSPACE_RULES_UNIQUE_BODY ${'W'.repeat(1800)}`;
+  const baseRule = 'BASE_RULE_UNIQUE_TEXT: follow repository conventions.';
+
+  const sysInitial = msg('s-1', 'system', [
+    { type: 'text', text: baseRule },
+    { type: 'text', text: 'You are a coding agent powered by the web:Helium model.' },
+    { type: 'text', text: toolsGuide },
+    { type: 'text', text: workspaceRules },
+  ], {
+    kind: 'system-prompt',
+    reset: true,
+    sections: [
+      { name: 'base', order: 0, state: 'active', contentIndex: 0 },
+      { name: 'deployment:persona-prefix', order: 1, state: 'active', contentIndex: 1 },
+      { name: 'tools-guide', order: 10, state: 'active', contentIndex: 2 },
+      { name: 'workspace-rules', order: 20, state: 'active', contentIndex: 3 },
+    ],
+  });
+
+  // Turn 1: initial bound turn sends full system prompt and stores section hashes only (no raw text)
+  const messages = [sysInitial, msg('u-1', 'user', '第一轮', { kind: 'user' })];
+  const out1 = buildGeminiOutboundPrompt({ messages, binding: null, sessionAlias: 'proj' });
+  assert.match(out1.promptText, /<dsh-system-context mode="initial">/);
+  assert.match(out1.promptText, /TOOLS_GUIDE_UNIQUE_BODY/);
+  assert.match(out1.promptText, /WORKSPACE_RULES_UNIQUE_BODY/);
+  assert.equal(out1.contextReceipt.systemFullConfirmed, true);
+  assert.deepEqual(Object.keys(out1.contextReceipt.systemSectionHashes).sort(), [
+    'base',
+    'deployment:persona-prefix',
+    'tools-guide',
+    'workspace-rules',
+  ]);
+  assert.doesNotMatch(JSON.stringify(out1.contextReceipt), /TOOLS_GUIDE_UNIQUE_BODY|WORKSPACE_RULES_UNIQUE_BODY|web:Helium/);
+
+  const chatUrl = ['https:', '', 'gemini.google.com', 'app', 'sys-delta-1'].join('/');
+  let receipt = mergeContextReceipts(out1.contextReceipt, {}, { assistantMessageId: 'a-1' });
+  messages.push(msg('a-1', 'assistant', '答1', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' }));
+
+  // Turn 2: unchanged sections -> zero system context resent
+  messages.push(msg('u-2', 'user', '第二轮', { kind: 'user' }));
+  const out2 = buildGeminiOutboundPrompt({
+    messages,
+    binding: { chatUrl, contextReceipt: receipt, lastSystemHash: out1.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.doesNotMatch(out2.promptText, /<dsh-system-context\b/);
+  assert.equal(out2.contextReceipt.systemIncluded, false);
+  receipt = mergeContextReceipts(out2.contextReceipt, {}, { assistantMessageId: 'a-2' });
+  messages.push(msg('a-2', 'assistant', '答2', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' }));
+
+  // Turn 3: model switch updates only deployment:persona-prefix -> sends tiny incremental delta!
+  messages.push(msg('s-2', 'system', [
+    { type: 'text', text: 'The following replaces the earlier instructions from deployment:persona-prefix.' },
+    { type: 'text', text: 'You are a coding agent powered by the web:Neon model.' },
+  ], {
+    kind: 'system-prompt',
+    sections: [
+      { name: 'deployment:persona-prefix', order: 1, state: 'active', contentIndex: 1 },
+    ],
+  }));
+  messages.push(msg('u-3', 'user', '测试', { kind: 'user' }));
+  const out3 = buildGeminiOutboundPrompt({
+    messages,
+    binding: { chatUrl, contextReceipt: receipt, lastSystemHash: out2.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(out3.promptText, /<dsh-system-context mode="update">/);
+  assert.match(out3.promptText, /deployment:persona-prefix/);
+  assert.match(out3.promptText, /You are a coding agent powered by the web:Neon model\./);
+  assert.doesNotMatch(out3.promptText, /TOOLS_GUIDE_UNIQUE_BODY|WORKSPACE_RULES_UNIQUE_BODY|BASE_RULE_UNIQUE_TEXT/);
+  assert.ok(out3.promptText.length < 400, `expected compact delta, got ${out3.promptText.length} chars`);
+  assert.equal(stripDshPromptWrappers(`@LocalMCP ${out3.promptText}`), '测试');
+  assert.notEqual(out3.systemHash, out1.systemHash);
+  assert.equal(out3.contextReceipt.systemSectionHashes['tools-guide'], out1.contextReceipt.systemSectionHashes['tools-guide']);
+  assert.notEqual(out3.contextReceipt.systemSectionHashes['deployment:persona-prefix'], out1.contextReceipt.systemSectionHashes['deployment:persona-prefix']);
+  receipt = mergeContextReceipts(out3.contextReceipt, {}, { assistantMessageId: 'a-3' });
+  messages.push(msg('a-3', 'assistant', '答3', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }));
+
+  // Turn 4: unchanged after delta -> zero system context resent
+  messages.push(msg('u-4', 'user', '第四轮', { kind: 'user' }));
+  const out4 = buildGeminiOutboundPrompt({
+    messages,
+    binding: { chatUrl, contextReceipt: receipt, lastSystemHash: out3.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.equal(out4.promptText, '第四轮');
+  receipt = mergeContextReceipts(out4.contextReceipt, {}, { assistantMessageId: 'a-4' });
+  messages.push(msg('a-4', 'assistant', '答4', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }));
+
+  // Turn 5: retire one section + add a new section -> emits only retirement + addition
+  messages.push(msg('s-3', 'system', [
+    { type: 'text', text: 'SKILLS_NEW_SECTION: use <skill> carefully.' },
+  ], {
+    kind: 'system-prompt',
+    sections: [
+      { name: 'base', state: 'retired' },
+      { name: 'skills-extra', order: 15, state: 'active', contentIndex: 0 },
+    ],
+  }));
+  messages.push(msg('u-5', 'user', '第五轮', { kind: 'user' }));
+  const out5 = buildGeminiOutboundPrompt({
+    messages,
+    binding: { chatUrl, contextReceipt: receipt, lastSystemHash: out4.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(out5.promptText, /retired.*base|base.*retired/i);
+  assert.match(out5.promptText, /skills-extra/);
+  assert.match(out5.promptText, /SKILLS_NEW_SECTION: use &lt;skill&gt; carefully\./);
+  assert.doesNotMatch(out5.promptText, /TOOLS_GUIDE_UNIQUE_BODY|WORKSPACE_RULES_UNIQUE_BODY|web:Neon/);
+  assert.equal(Object.prototype.hasOwnProperty.call(out5.contextReceipt.systemSectionHashes, 'base'), false);
+  assert.ok(out5.contextReceipt.systemSectionHashes['skills-extra']);
+  receipt = mergeContextReceipts(out5.contextReceipt, {}, { assistantMessageId: 'a-5' });
+  messages.push(msg('a-5', 'assistant', '答5', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }));
+
+  // Turn 6: explicitly retire ALL remaining sections -> emits retirement notices, confirms empty {}
+  messages.push(msg('s-4', 'system', [], {
+    kind: 'system-prompt',
+    sections: [
+      { name: 'deployment:persona-prefix', state: 'retired' },
+      { name: 'tools-guide', state: 'retired' },
+      { name: 'workspace-rules', state: 'retired' },
+      { name: 'skills-extra', state: 'retired' },
+    ],
+  }));
+  messages.push(msg('u-6', 'user', '第六轮', { kind: 'user' }));
+  const out6 = buildGeminiOutboundPrompt({
+    messages,
+    binding: { chatUrl, contextReceipt: receipt, lastSystemHash: out5.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(out6.promptText, /<dsh-system-context mode="update">/);
+  assert.match(out6.promptText, /tools-guide/);
+  assert.match(out6.promptText, /workspace-rules/);
+  assert.equal(out6.systemHash, '');
+  assert.equal(out6.contextReceipt.systemFullConfirmed, true);
+  assert.deepEqual(out6.contextReceipt.systemSectionHashes, {});
+  receipt = mergeContextReceipts(out6.contextReceipt, {}, { assistantMessageId: 'a-6' });
+  messages.push(msg('a-6', 'assistant', '答6', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' }));
+
+  // Turn 7: same retired state -> zero resend (must not loop even if binding.lastSystemHash still held old value)
+  messages.push(msg('u-7', 'user', '第七轮', { kind: 'user' }));
+  const out7 = buildGeminiOutboundPrompt({
+    messages,
+    binding: { chatUrl, contextReceipt: receipt, lastSystemHash: out5.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.equal(out7.promptText, '第七轮');
+
+  // Turn 8: caller omits system messages completely -> silent, does NOT falsely declare active sections retired
+  const outNoSys = buildGeminiOutboundPrompt({
+    messages: [msg('u-nosys', 'user', '无系统消息', { kind: 'user' })],
+    binding: { chatUrl, contextReceipt: out1.contextReceipt, lastSystemHash: out1.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.equal(outNoSys.promptText, '无系统消息');
+});
+
+test('system-prompt incremental sync handles legacy backfill, fork reset, order change, unstructured switch, invalid names, and late merges safely', () => {
+  const longA = `SECTION_A_BODY ${'A'.repeat(1200)}`;
+  const longB = `SECTION_B_BODY ${'B'.repeat(1200)}`;
+  const makeSys = (textA, textB, orderA = 0, orderB = 10) => msg('s-1', 'system', [
+    { type: 'text', text: textA },
+    { type: 'text', text: textB },
+  ], {
+    kind: 'system-prompt',
+    reset: true,
+    sections: [
+      { name: 'sec-a', order: orderA, state: 'active', contentIndex: 0 },
+      { name: 'sec-b', order: orderB, state: 'active', contentIndex: 1 },
+    ],
+  });
+
+  const baseMessages = [makeSys(longA, longB), msg('u-1', 'user', '第一轮', { kind: 'user' })];
+  const initialEff = extractEffectiveSystemPrompt({ messages: baseMessages });
+  const chatUrl = ['https:', '', 'gemini.google.com', 'app', 'sys-edge-1'].join('/');
+
+  // 1. Legacy binding without systemSectionHashes silently backfills on unchanged turn, then diffs on next turn
+  const backfilled = buildGeminiOutboundPrompt({
+    messages: baseMessages,
+    binding: { chatUrl, lastSystemHash: initialEff.hash },
+    sessionAlias: 'proj',
+  });
+  assert.equal(backfilled.promptText, '第一轮');
+  assert.deepEqual(backfilled.contextReceipt.systemSectionHashes, initialEff.sectionHashes);
+
+  const afterBackfill = buildGeminiOutboundPrompt({
+    messages: [
+      makeSys(longA, longB),
+      msg('u-1', 'user', '第一轮', { kind: 'user' }),
+      msg('a-1', 'assistant', '答1', { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' }),
+      msg('s-2', 'system', [{ type: 'text', text: 'SECTION_A_UPDATED' }], {
+        kind: 'system-prompt',
+        sections: [{ name: 'sec-a', order: 0, state: 'active', contentIndex: 0 }],
+      }),
+      msg('u-2', 'user', '第二轮', { kind: 'user' }),
+    ],
+    binding: {
+      chatUrl,
+      contextReceipt: mergeContextReceipts(backfilled.contextReceipt, {}, { assistantMessageId: 'a-1' }),
+      lastSystemHash: initialEff.hash,
+    },
+    sessionAlias: 'proj',
+  });
+  assert.match(afterBackfill.promptText, /SECTION_A_UPDATED/);
+  assert.doesNotMatch(afterBackfill.promptText, /SECTION_B_BODY/);
+
+  // 2. resendAfterFork forces full delivery even when section hashes exist
+  const afterFork = buildGeminiOutboundPrompt({
+    messages: [
+      makeSys('SECTION_A_FORKED', longB),
+      msg('u-fork', 'user', '分叉后', { kind: 'user' }),
+    ],
+    binding: {
+      chatUrl,
+      resendAfterFork: true,
+      contextReceipt: backfilled.contextReceipt,
+      lastSystemHash: initialEff.hash,
+    },
+    sessionAlias: 'proj',
+  });
+  assert.match(afterFork.promptText, /SECTION_A_FORKED/);
+  assert.match(afterFork.promptText, /SECTION_B_BODY/);
+
+  // 3. Order-only change (same hashes, different concatenation order) falls back to full delivery
+  const reordered = buildGeminiOutboundPrompt({
+    messages: [
+      makeSys(longA, longB, 20, 5),
+      msg('u-ord', 'user', '改顺序', { kind: 'user' }),
+    ],
+    binding: { chatUrl, contextReceipt: backfilled.contextReceipt, lastSystemHash: initialEff.hash },
+    sessionAlias: 'proj',
+  });
+  assert.match(reordered.promptText, /SECTION_B_BODY[\s\S]*SECTION_A_BODY/);
+
+  // 4. options.system unchanged allows delta; options.system changed falls back to full
+  const withExplicit = buildGeminiOutboundPrompt({
+    system: 'CALLER_OVERRIDE_V1',
+    messages: baseMessages,
+    binding: null,
+    sessionAlias: 'proj',
+  });
+  assert.ok(withExplicit.contextReceipt.systemExplicitHash);
+  const explicitSame = buildGeminiOutboundPrompt({
+    system: 'CALLER_OVERRIDE_V1',
+    messages: [makeSys('SECTION_A_EXPLICIT_DELTA', longB), msg('u-ex1', 'user', '同覆盖', { kind: 'user' })],
+    binding: { chatUrl, contextReceipt: withExplicit.contextReceipt, lastSystemHash: withExplicit.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(explicitSame.promptText, /SECTION_A_EXPLICIT_DELTA/);
+  assert.doesNotMatch(explicitSame.promptText, /SECTION_B_BODY|CALLER_OVERRIDE_V1/);
+
+  const explicitChanged = buildGeminiOutboundPrompt({
+    system: 'CALLER_OVERRIDE_V2',
+    messages: [makeSys('SECTION_A_EXPLICIT_DELTA', longB), msg('u-ex2', 'user', '改覆盖', { kind: 'user' })],
+    binding: { chatUrl, contextReceipt: explicitSame.contextReceipt, lastSystemHash: explicitSame.systemHash },
+    sessionAlias: 'proj',
+  });
+  assert.match(explicitChanged.promptText, /CALLER_OVERRIDE_V2/);
+  assert.match(explicitChanged.promptText, /SECTION_B_BODY/);
+
+  // 5. Switching from structured to unstructured whole prompt clears systemSectionHashes
+  const unstructured = buildGeminiOutboundPrompt({
+    messages: [
+      msg('s-whole', 'system', 'WHOLE_UNSTRUCTURED_PROMPT', { kind: 'system-prompt', reset: true }),
+      msg('u-un', 'user', '整段切换', { kind: 'user' }),
+    ],
+    binding: { chatUrl, contextReceipt: backfilled.contextReceipt, lastSystemHash: initialEff.hash },
+    sessionAlias: 'proj',
+  });
+  assert.match(unstructured.promptText, /WHOLE_UNSTRUCTURED_PROMPT/);
+  assert.equal(unstructured.contextReceipt.systemSectionHashes, undefined);
+
+  // 6. Reserved / invalid section names fail closed to unstructured full delivery
+  const badNameEff = extractEffectiveSystemPrompt({
+    messages: [
+      msg('s-bad', 'system', [{ type: 'text', text: 'Safe text' }], {
+        kind: 'system-prompt',
+        reset: true,
+        sections: [{ name: '__proto__', order: 0, state: 'active', contentIndex: 0 }],
+      }),
+    ],
+  });
+  assert.equal(badNameEff.hasStructuredSections, false);
+  assert.equal(badNameEff.sectionHashes, null);
+  assert.equal(badNameEff.text, 'Safe text');
+
+  // 7. Late-delivery merge must never attach older section hashes onto a newer systemHash,
+  //    and confirmed empty system must not resurrect an older non-empty systemHash.
+  const lateMerged = mergeContextReceipts(
+    { systemIncluded: true, systemHash: 'older', systemFullConfirmed: true, systemSectionHashes: { 'sec-a': 'h-old' } },
+    { systemIncluded: true, systemHash: 'newer', systemFullConfirmed: true },
+  );
+  assert.equal(lateMerged.systemHash, 'newer');
+  assert.equal(lateMerged.systemSectionHashes, undefined);
+
+  const retiredMerged = mergeContextReceipts(
+    { systemIncluded: true, systemHash: 'older', systemFullConfirmed: true, systemSectionHashes: { 'sec-a': 'h-old' } },
+    { systemIncluded: false, systemHash: '', systemFullConfirmed: true, systemSectionHashes: {} },
+  );
+  assert.equal(retiredMerged.systemHash, '');
+  assert.deepEqual(retiredMerged.systemSectionHashes, {});
+});
