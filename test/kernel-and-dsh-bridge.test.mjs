@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { importHost } from './helpers/import-agent.mjs';
 
 import {
   classifyConfigChanges,
@@ -48,6 +50,7 @@ import {
   buildReadConversationTurnsScript,
   buildReadModelMenuOptionsScript,
   buildReadResponseScript,
+  buildReadyAndBaselineScript,
   buildWebModelId,
   classifyLlmRequest,
   commitCompletedDshTurn,
@@ -59,6 +62,7 @@ import {
   extractGeminiAccountIndex,
   extractGeminiChatId,
   extractMidTurnInjections,
+  findBindingOwnerByChatId,
   formatImageDeliveryManifest,
   formatQueuedInjectionsPrompt,
   isDeepFrozenLoopRequest,
@@ -81,7 +85,7 @@ import { createAuxiliaryModelRouter } from '../dsh-plugin/llm/router.js';
 import { hashText, normalizeForHash } from '../dsh-plugin/sync/envelope.js';
 
 function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), prefix));
 }
 
 async function rpcPost(url, bearerToken, body, extraHeaders = {}) {
@@ -1319,7 +1323,7 @@ test('CLI localmcp import supports --dry-run, adds slots, and skips/overwrites c
     },
   }), 'utf8');
 
-  const cliPath = path.resolve('src/cli.mjs');
+  const cliPath = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
 
   // 1. --dry-run does not write config
   const dry = spawnSync(process.execPath, [cliPath, 'import', mcpJsonPath, '--state-dir', stateDir, '--dry-run', '--json'], { encoding: 'utf8' });
@@ -1541,6 +1545,10 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   let pollStep = 0;
   let stopClicked = false;
   let mockMode = 'normal';
+  let mockComposerBuf = '';
+  let mockSentCount = 0;
+  let mockLastUserText = '';
+  let mockLastUserId = '';
 
   class MockWebSocket extends EventTarget {
     constructor(wsUrl) {
@@ -1553,37 +1561,87 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
       let result = {};
       if (msg.method === 'Input.insertText') {
         insertedTexts.push(msg.params.text);
+        mockComposerBuf += String(msg.params.text || '');
         pollStep = 0;
       } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
         insertedTexts.push(msg.params.text);
+        mockComposerBuf += String(msg.params.text);
         pollStep = 0;
       } else if (msg.method === 'Runtime.evaluate') {
         const expr = String(msg.params && msg.params.expression || '');
+        const pageHref = openTabs[0] ? openTabs[0].url : 'https://gemini.google.com/app';
+        const chatIdMatch = String(pageHref || '').match(/\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{4,})(?:\/|$)/);
+        const pageChatId = chatIdMatch ? `app:${chatIdMatch[1]}` : null;
+        const expectedMatch = expr.match(/const expectedChatId = ("(?:[^"\\]|\\.)*");/);
+        const reqExpectedChatId = expectedMatch ? JSON.parse(expectedMatch[1]) : '';
+        const chatIdOk = !reqExpectedChatId || pageChatId === reqExpectedChatId;
         if (expr.includes('ready: inputFound')) {
           result = {
             result: {
               value: {
                 ready: true,
                 busy: false,
+                hasDraft: false,
                 responseCount: 0,
-                href: openTabs[0] ? openTabs[0].url : 'https://gemini.google.com/app',
+                userQueryCount: mockSentCount,
+                lastUserText: mockLastUserText,
+                lastUserId: mockLastUserId,
+                lastContainerId: mockLastUserId,
+                href: pageHref,
                 title: 'Gemini',
               },
             },
           };
-        } else if (expr.includes('scrollIntoView')) {
-          result = { result: { value: { ok: true } } };
-        } else if (expr.includes('sendSels')) {
-          result = { result: { value: { clicked: true } } };
+        } else if (expr.includes('at-mentions-menu-redesign-panel')) {
+          result = { result: { value: { selected: true, text: 'LocalMCP' } } };
+        } else if (expr.includes('textMatches') && expr.includes('uploadingSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, inputFound: true, hasDraft: true, hasTextDraft: true, hasAttachments: false, attachmentCount: 0, uploading: false, textLength: 100, textMatches: true, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
         } else if (expr.includes('stopSels')) {
-          stopClicked = true;
-          result = { result: { value: { clicked: true } } };
+          stopClicked = chatIdOk && mockSentCount === 3;
+          result = { result: { value: { clicked: stopClicked } } };
+        } else if (expr.includes('extractGeminiChatIdInPage') && expr.includes('expectedChatId') && !expr.includes('inputSels') && !expr.includes('sendSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
+        } else if (expr.includes('scrollIntoView')) {
+          if (chatIdOk) mockComposerBuf = '';
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
+        } else if (expr.includes('sendSels')) {
+          if (chatIdOk) {
+            mockSentCount += 1;
+            mockLastUserText = mockComposerBuf;
+            mockLastUserId = `mock-u-${mockSentCount}`;
+            mockComposerBuf = '';
+          }
+          result = {
+            result: {
+              value: chatIdOk
+                ? { clicked: true, selector: 'button.send-button', chatId: pageChatId, href: pageHref, inputFocused: true }
+                : { clicked: false, blocked: true, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
         } else if (expr.includes('bodySels')) {
           pollStep += 1;
           if (mockMode === 'abort') {
             result = {
               result: {
-                value: { count: 1, hasNew: true, text: 'Partial...', busy: true, href: 'https://gemini.google.com/app/chat-live-1', title: 'Gemini Chat' },
+                value: { count: 1, hasNew: true, lastUserText: mockLastUserText, lastUserId: mockLastUserId, userQueryCount: mockSentCount, text: 'Partial...', busy: true, href: 'https://gemini.google.com/app/chat-live-1', title: 'Gemini Chat' },
               },
             };
           } else {
@@ -1592,7 +1650,7 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
             if (openTabs[0]) openTabs[0].url = 'https://gemini.google.com/app/chat-live-1';
             result = {
               result: {
-                value: { count: 1, hasNew: true, text, busy, href: 'https://gemini.google.com/app/chat-live-1', title: 'Gemini Chat' },
+                value: { count: 1, hasNew: true, lastUserText: mockLastUserText, lastUserId: mockLastUserId, userQueryCount: mockSentCount, text, busy, href: 'https://gemini.google.com/app/chat-live-1', title: 'Gemini Chat' },
               },
             };
           }
@@ -1674,7 +1732,6 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   // Turn 3: AbortSignal clicks Stop and returns aborted finish chunk
   mockMode = 'abort';
   const ac = new AbortController();
-  setTimeout(() => ac.abort(new Error('user stop')), 35);
   const chunks3 = [];
   for await (const ch of adapter.stream({
     provider: GEMINI_CDP_PROVIDER_ID,
@@ -1684,6 +1741,8 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
     messages: [{ role: 'user', content: [{ type: 'text', text: '长任务' }] }],
   })) {
     chunks3.push(ch);
+    // Cancel an acknowledged generation, not the variable-duration mention setup.
+    if (ch.type === 'text-delta') ac.abort(new Error('user stop'));
   }
   assert.equal(stopClicked, true);
   assert.equal(chunks3[chunks3.length - 1].reason.kind, 'aborted');
@@ -1802,6 +1861,11 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
     throw new Error(`Unexpected fetch: ${reqUrl}`);
   };
 
+  let replayComposerBuf = '';
+  let replaySentCount = 0;
+  let replayLastUserText = '';
+  let replayLastUserId = '';
+
   class ReplayMockWebSocket extends EventTarget {
     constructor(wsUrl) {
       super();
@@ -1813,23 +1877,55 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
       let result = {};
       if (msg.method === 'Input.insertText') {
         insertedTexts.push(msg.params.text);
+        replayComposerBuf += String(msg.params.text || '');
       } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
         insertedTexts.push(msg.params.text);
+        replayComposerBuf += String(msg.params.text);
       } else if (msg.method === 'Runtime.evaluate') {
         const expr = String(msg.params && msg.params.expression || '');
+        const pageHref = 'https://gemini.google.com/app';
+        const pageChatId = null;
+        const expectedMatch = expr.match(/const expectedChatId = ("(?:[^"\\]|\\.)*");/);
+        const reqExpectedChatId = expectedMatch ? JSON.parse(expectedMatch[1]) : '';
+        const chatIdOk = !reqExpectedChatId || pageChatId === reqExpectedChatId;
         if (expr.includes('ready: inputFound')) {
-          result = { result: { value: { ready: true, busy: false, responseCount: 0, href: 'https://gemini.google.com/app', title: 'Gemini' } } };
+          result = { result: { value: { ready: true, busy: false, hasDraft: false, responseCount: 0, userQueryCount: replaySentCount, lastUserText: replayLastUserText, lastUserId: replayLastUserId, lastContainerId: replayLastUserId, href: pageHref, title: 'Gemini' } } };
+        } else if (expr.includes('at-mentions-menu-redesign-panel')) {
+          result = { result: { value: { selected: true, text: 'LocalMCP' } } };
+        } else if (expr.includes('textMatches') && expr.includes('uploadingSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, inputFound: true, hasDraft: true, hasTextDraft: true, hasAttachments: false, attachmentCount: 0, uploading: false, textLength: 100, textMatches: true, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
+        } else if (expr.includes('extractGeminiChatIdInPage') && expr.includes('expectedChatId') && !expr.includes('inputSels') && !expr.includes('sendSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
         } else if (expr.includes('scrollIntoView')) {
-          result = { result: { value: { ok: true } } };
+          if (chatIdOk) replayComposerBuf = '';
+          result = { result: { value: chatIdOk ? { ok: true, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0, href: pageHref, chatId: pageChatId } : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('sendSels')) {
-          result = { result: { value: { clicked: true } } };
+          if (chatIdOk) {
+            replaySentCount += 1;
+            replayLastUserText = replayComposerBuf;
+            replayLastUserId = `replay-u-${replaySentCount}`;
+            replayComposerBuf = '';
+          }
+          result = { result: { value: chatIdOk ? { clicked: true, selector: 'button.send-button', chatId: pageChatId, href: pageHref, inputFocused: true } : { clicked: false, blocked: true, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('bodySels')) {
           pollCount += 1;
           if (!toolReplayDone) {
             // Gemini Web is busy running an MCP tool call; no final text yet
-            result = { result: { value: { count: 1, hasNew: true, text: '', busy: true, href: 'https://gemini.google.com/app/chat-replay-1', title: 'Gemini Replay' } } };
+            result = { result: { value: { count: 1, hasNew: true, lastUserText: replayLastUserText, lastUserId: replayLastUserId, userQueryCount: replaySentCount, text: '', busy: true, href: 'https://gemini.google.com/app/chat-replay-1', title: 'Gemini Replay' } } };
           } else {
-            result = { result: { value: { count: 1, hasNew: true, text: '我已读取 README.md，内容是 Hello World。', busy: false, href: 'https://gemini.google.com/app/chat-replay-1', title: 'Gemini Replay' } } };
+            result = { result: { value: { count: 1, hasNew: true, lastUserText: replayLastUserText, lastUserId: replayLastUserId, userQueryCount: replaySentCount, text: '我已读取 README.md，内容是 Hello World。', busy: false, href: 'https://gemini.google.com/app/chat-replay-1', title: 'Gemini Replay' } } };
           }
         }
       }
@@ -2203,6 +2299,11 @@ test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome D
     throw new Error(`Unexpected fetch: ${reqUrl}`);
   };
 
+  let acceptComposerBuf = '';
+  let acceptSentCount = 0;
+  let acceptLastUserText = '';
+  let acceptLastUserId = 'existing-u-3';
+
   class AcceptMockWebSocket extends EventTarget {
     constructor(wsUrl) {
       super();
@@ -2214,30 +2315,64 @@ test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome D
       let result = {};
       if (msg.method === 'Input.insertText') {
         insertedChunks.push(msg.params.text);
+        acceptComposerBuf += String(msg.params.text || '');
+      } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
+        acceptComposerBuf += String(msg.params.text);
       } else if (msg.method === 'Runtime.evaluate') {
         const expr = String(msg.params && msg.params.expression || '');
+        const pageHref = 'https://gemini.google.com/app/existing999';
+        const pageChatId = 'app:existing999';
+        const expectedMatch = expr.match(/const expectedChatId = ("(?:[^"\\]|\\.)*");/);
+        const reqExpectedChatId = expectedMatch ? JSON.parse(expectedMatch[1]) : '';
+        const chatIdOk = !reqExpectedChatId || pageChatId === reqExpectedChatId;
         if (expr.includes('ready: inputFound')) {
           readyChecks += 1;
           // Simulate history hydrating asynchronously: check 1 -> 0 responses, check 2 -> 3, check 3 -> 3 (settled!)
           const responseCount = readyChecks === 1 ? 0 : 3;
+          const hydratedUserCount = responseCount + acceptSentCount;
           result = {
             result: {
-              value: { ready: true, readyState: 'complete', busy: false, responseCount, href: 'https://gemini.google.com/app/existing999', title: 'Existing Chat' },
+              value: { ready: true, readyState: 'complete', busy: false, hasDraft: false, responseCount, userQueryCount: hydratedUserCount, lastUserText: acceptLastUserText, lastUserId: responseCount > 0 ? acceptLastUserId : '', lastContainerId: responseCount > 0 ? acceptLastUserId : '', href: pageHref, title: 'Existing Chat' },
+            },
+          };
+        } else if (expr.includes('at-mentions-menu-redesign-panel')) {
+          result = { result: { value: { selected: true, text: 'LocalMCP' } } };
+        } else if (expr.includes('textMatches') && expr.includes('uploadingSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, inputFound: true, hasDraft: true, hasTextDraft: true, hasAttachments: false, attachmentCount: 0, uploading: false, textLength: 4500, textMatches: true, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
+        } else if (expr.includes('extractGeminiChatIdInPage') && expr.includes('expectedChatId') && !expr.includes('inputSels') && !expr.includes('sendSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
             },
           };
         } else if (expr.includes('scrollIntoView')) {
-          result = { result: { value: { ok: true } } };
+          if (chatIdOk) acceptComposerBuf = '';
+          result = { result: { value: chatIdOk ? { ok: true, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0, href: pageHref, chatId: pageChatId } : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('sendSels')) {
-          result = { result: { value: { clicked: true } } };
+          if (chatIdOk) {
+            acceptSentCount += 1;
+            acceptLastUserText = acceptComposerBuf;
+            acceptLastUserId = `existing-u-${3 + acceptSentCount}`;
+            acceptComposerBuf = '';
+          }
+          result = { result: { value: chatIdOk ? { clicked: true, selector: 'button.send-button', chatId: pageChatId, href: pageHref, inputFocused: true } : { clicked: false, blocked: true, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('bodySels')) {
           const m = expr.match(/count > (\d+)/);
           if (m) capturedBaselineInScript = Number(m[1]);
           responsePoll += 1;
           if (responsePoll <= 3) {
             // Flicker: busy briefly false with empty text right after tool call!
-            result = { result: { value: { count: 4, hasNew: true, text: '', busy: false, href: 'https://gemini.google.com/app/existing999', title: 'Existing Chat' } } };
+            result = { result: { value: { count: 4, hasNew: true, lastUserText: acceptLastUserText, lastUserId: acceptLastUserId, userQueryCount: 3 + acceptSentCount, text: '', busy: false, href: pageHref, title: 'Existing Chat' } } };
           } else {
-            result = { result: { value: { count: 4, hasNew: true, text: '最终回答完整到达！', busy: false, href: 'https://gemini.google.com/app/existing999', title: 'Existing Chat' } } };
+            result = { result: { value: { count: 4, hasNew: true, lastUserText: acceptLastUserText, lastUserId: acceptLastUserId, userQueryCount: 3 + acceptSentCount, text: '最终回答完整到达！', busy: false, href: pageHref, title: 'Existing Chat' } } };
           }
         }
       }
@@ -2284,7 +2419,7 @@ test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome D
     s1.push(ch);
   }
   assert.equal(s1[s1.length - 1].reason.kind, 'tool-calls');
-  // Long prompt (<=32000 chars) is inserted atomically in a single Input.insertText call to avoid Quill cursor drift
+  // Moderate prompt (<=8000 chars) is inserted atomically in a single Input.insertText call to avoid Quill cursor drift
   const promptChunks = insertedChunks.filter((c) => c !== '\n' && c !== ' ');
   assert.equal(promptChunks.length, 1);
   assert.equal(promptChunks.join(''), longUserMsg);
@@ -2455,6 +2590,11 @@ test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live
     throw new Error(`Unexpected fetch: ${reqUrl}`);
   };
 
+  let polishComposerBuf = '';
+  let polishSentCount = 0;
+  let polishLastUserText = '';
+  let polishLastUserId = '';
+
   class PolishMockWS extends EventTarget {
     constructor(wsUrl) { super(); this.wsUrl = wsUrl; queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
     send(raw) {
@@ -2462,12 +2602,19 @@ test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live
       let result = {};
       if (msg.method === 'Input.insertText') {
         insertedTexts.push(msg.params.text);
+        polishComposerBuf += String(msg.params.text || '');
       } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
         typedKeyChars += msg.params.text;
+        polishComposerBuf += String(msg.params.text);
       } else if (msg.method === 'Runtime.evaluate') {
         const expr = String(msg.params?.expression || '');
+        const pageHref = 'https://gemini.google.com/app';
+        const pageChatId = null;
+        const expectedMatch = expr.match(/const expectedChatId = ("(?:[^"\\]|\\.)*");/);
+        const reqExpectedChatId = expectedMatch ? JSON.parse(expectedMatch[1]) : '';
+        const chatIdOk = !reqExpectedChatId || pageChatId === reqExpectedChatId;
         if (expr.includes('ready: inputFound')) {
-          result = { result: { value: { ready: true, readyState: 'complete', busy: false, responseCount: 0, href: 'https://gemini.google.com/app', title: 'Gemini' } } };
+          result = { result: { value: { ready: true, readyState: 'complete', busy: false, hasDraft: false, responseCount: 0, userQueryCount: polishSentCount, lastUserText: polishLastUserText, lastUserId: polishLastUserId, lastContainerId: polishLastUserId, href: pageHref, title: 'Gemini' } } };
         } else if (expr.includes('ignoreRe') && expr.includes('menuitemradio')) {
           result = {
             result: {
@@ -2479,25 +2626,48 @@ test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live
               },
             },
           };
-        } else if (expr.includes('bard-mode-menu-button')) {
+        } else if (expr.includes('bard-mode-menu-button') && !expr.includes('sendSels')) {
           modelSwitcherOpened = true;
-          result = { result: { value: { found: true, alreadySelected: false, openedMenu: true, currentText: 'Helium' } } };
+          result = { result: { value: { found: true, alreadySelected: modelOptionClicked, openedMenu: !modelOptionClicked, currentText: modelOptionClicked ? 'Neon高' : 'Helium' } } };
         } else if (expr.includes('menuitemradio')) {
           modelOptionClicked = true;
           result = { result: { value: { selected: true, text: 'Neon' } } };
-        } else if (expr.includes('targetLower')) {
+        } else if (expr.includes('at-mentions-menu-redesign-panel')) {
           mentionPopupClicked = true;
           result = { result: { value: { selected: true, text: 'LocalMCP' } } };
+        } else if (expr.includes('textMatches') && expr.includes('uploadingSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, inputFound: true, hasDraft: true, hasTextDraft: true, hasAttachments: false, attachmentCount: 0, uploading: false, textLength: 100, textMatches: true, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
+        } else if (expr.includes('extractGeminiChatIdInPage') && expr.includes('expectedChatId') && !expr.includes('inputSels') && !expr.includes('sendSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
         } else if (expr.includes('scrollIntoView')) {
-          result = { result: { value: { ok: true } } };
+          if (chatIdOk) polishComposerBuf = '';
+          result = { result: { value: chatIdOk ? { ok: true, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0, href: pageHref, chatId: pageChatId } : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('sendSels')) {
-          result = { result: { value: { clicked: true } } };
+          if (chatIdOk) {
+            polishSentCount += 1;
+            polishLastUserText = polishComposerBuf;
+            polishLastUserId = `polish-u-${polishSentCount}`;
+            polishComposerBuf = '';
+          }
+          result = { result: { value: chatIdOk ? { clicked: true, selector: 'button.send-button', chatId: pageChatId, href: pageHref, inputFocused: true } : { clicked: false, blocked: true, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('bodySels')) {
           result = {
             result: {
               value: finalReady
-                ? { count: 1, hasNew: true, text: '已切到 Neon 并完成执行。', busy: false, href: 'https://gemini.google.com/app/polish-chat-1', title: 'Gemini Neon' }
-                : { count: 1, hasNew: true, text: '', busy: true, href: 'https://gemini.google.com/app/polish-chat-1', title: 'Gemini Neon' },
+                ? { count: 1, hasNew: true, lastUserText: polishLastUserText, lastUserId: polishLastUserId, userQueryCount: polishSentCount, text: '已切到 Neon 并完成执行。', busy: false, href: 'https://gemini.google.com/app/polish-chat-1', title: 'Gemini Neon' }
+                : { count: 1, hasNew: true, lastUserText: polishLastUserText, lastUserId: polishLastUserId, userQueryCount: polishSentCount, text: '', busy: true, href: 'https://gemini.google.com/app/polish-chat-1', title: 'Gemini Neon' },
             },
           };
         }
@@ -2562,7 +2732,7 @@ test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live
   assert.equal(modelOptionClicked, true);
   assert.equal(mentionPopupClicked, true);
   assert.equal(typedKeyChars, '@LocalMCP');
-  assert.equal(insertedTexts[0], ' ');
+  assert.match(insertedTexts[0], /^<dsh-session-binding /, 'Quill already inserted the separator after the chip');
   assert.equal(s1[s1.length - 1].reason.kind, 'tool-calls');
   assert.equal(toolFinished, false, 'tool-call must be echoed to DSH immediately while tool is still running!');
 
@@ -2717,6 +2887,11 @@ test('Gemini Web CDP UX polish: native reasoning stream, rich Markdown DOM fidel
     throw new Error(`Unexpected fetch: ${reqUrl}`);
   };
 
+  let uxComposerBuf = '';
+  let uxSentCount = 0;
+  let uxLastUserText = '';
+  let uxLastUserId = '';
+
   class UxMockWS extends EventTarget {
     constructor(wsUrl) { super(); this.wsUrl = wsUrl; queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
     send(raw) {
@@ -2724,28 +2899,63 @@ test('Gemini Web CDP UX polish: native reasoning stream, rich Markdown DOM fidel
       let result = {};
       if (msg.method === 'Page.bringToFront') {
         broughtToFront = true;
+      } else if (msg.method === 'Input.insertText') {
+        uxComposerBuf += String(msg.params.text || '');
+      } else if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
+        uxComposerBuf += String(msg.params.text);
       } else if (msg.method === 'Runtime.evaluate') {
         const expr = String(msg.params?.expression || '');
+        const pageHref = openTabs[0].url;
+        const chatIdMatch = String(pageHref || '').match(/\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{4,})(?:\/|$)/);
+        const pageChatId = chatIdMatch ? `app:${chatIdMatch[1]}` : null;
+        const expectedMatch = expr.match(/const expectedChatId = ("(?:[^"\\]|\\.)*");/);
+        const reqExpectedChatId = expectedMatch ? JSON.parse(expectedMatch[1]) : '';
+        const chatIdOk = !reqExpectedChatId || pageChatId === reqExpectedChatId;
         if (expr.includes('ready: inputFound')) {
-          result = { result: { value: { ready: true, readyState: 'complete', busy: false, responseCount: 0, needsLogin: false, href: openTabs[0].url, title: 'Gemini' } } };
+          result = { result: { value: { ready: true, readyState: 'complete', busy: false, hasDraft: false, responseCount: 0, userQueryCount: uxSentCount, lastUserText: uxLastUserText, lastUserId: uxLastUserId, lastContainerId: uxLastUserId, needsLogin: false, href: pageHref, title: 'Gemini' } } };
         } else if (expr.includes('ignoreRe') && expr.includes('menuitemradio')) {
           result = { result: { value: { options: [{ label: 'Helium', description: 'Fast', selected: true }, { label: 'Neon', description: 'Deep', selected: false }] } } };
         } else if (expr.includes('bard-mode-menu-button')) {
           result = { result: { value: { found: true, openedMenu: true, currentText: 'Helium' } } };
+        } else if (expr.includes('at-mentions-menu-redesign-panel')) {
+          result = { result: { value: { selected: true, text: 'LocalMCP' } } };
+        } else if (expr.includes('textMatches') && expr.includes('uploadingSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, inputFound: true, hasDraft: true, hasTextDraft: true, hasAttachments: false, attachmentCount: 0, uploading: false, textLength: 100, textMatches: true, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
+        } else if (expr.includes('extractGeminiChatIdInPage') && expr.includes('expectedChatId') && !expr.includes('inputSels') && !expr.includes('sendSels')) {
+          result = {
+            result: {
+              value: chatIdOk
+                ? { ok: true, expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          };
         } else if (expr.includes('scrollIntoView')) {
-          result = { result: { value: { ok: true } } };
+          if (chatIdOk) uxComposerBuf = '';
+          result = { result: { value: chatIdOk ? { ok: true, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0, href: pageHref, chatId: pageChatId } : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('sendSels')) {
-          result = { result: { value: { clicked: true } } };
+          if (chatIdOk) {
+            uxSentCount += 1;
+            uxLastUserText = uxComposerBuf;
+            uxLastUserId = `ux-u-${uxSentCount}`;
+            uxComposerBuf = '';
+          }
+          result = { result: { value: chatIdOk ? { clicked: true, selector: 'button.send-button', chatId: pageChatId, href: pageHref, inputFocused: true } : { clicked: false, blocked: true, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } };
         } else if (expr.includes('bodySels')) {
           if (failWithPageError) {
-            result = { result: { value: { count: 0, hasNew: false, text: '', thoughts: '', busy: false, pageError: 'Something went wrong. Please try again.', href: openTabs[0].url, title: 'Gemini' } } };
+            result = { result: { value: { count: 0, hasNew: false, lastUserText: uxLastUserText, lastUserId: uxLastUserId, userQueryCount: uxSentCount, text: '', thoughts: '', busy: false, pageError: 'Something went wrong. Please try again.', href: openTabs[0].url, title: 'Gemini' } } };
           } else {
             pollStep += 1;
             openTabs[0].url = 'https://gemini.google.com/app/ux-chat-99';
             if (pollStep === 1) {
-              result = { result: { value: { count: 1, hasNew: true, text: '', thoughts: '正在分析你的代码…', busy: true, pageError: '', href: openTabs[0].url, title: 'UX Chat' } } };
+              result = { result: { value: { count: 1, hasNew: true, lastUserText: uxLastUserText, lastUserId: uxLastUserId, userQueryCount: uxSentCount, text: '', thoughts: '正在分析你的代码…', busy: true, pageError: '', href: openTabs[0].url, title: 'UX Chat' } } };
             } else {
-              result = { result: { value: { count: 1, hasNew: true, text: '分析完成，一切正常。', thoughts: '正在分析你的代码…完成。', busy: false, pageError: '', href: openTabs[0].url, title: 'UX Chat' } } };
+              result = { result: { value: { count: 1, hasNew: true, lastUserText: uxLastUserText, lastUserId: uxLastUserId, userQueryCount: uxSentCount, text: '分析完成，一切正常。', thoughts: '正在分析你的代码…完成。', busy: false, pageError: '', href: openTabs[0].url, title: 'UX Chat' } } };
             }
           }
         }
@@ -2950,7 +3160,7 @@ test('Gemini Web CDP real-DOM calibration: gem-mode-menu 2-line models, upsell/t
     messages: [{ role: 'user', content: '你好' }],
     sessionId: 'sess-real-9876',
     sessionAlias: 'geminilocalmcp',
-    sessionMeta: { cwd: 'D:\\Program\\Geminilocalmcp' },
+    sessionMeta: { cwd: 'D:\\Projects\\Demo' },
   });
   assert.match(outbound.promptText, /<dsh-session-binding\b[^>]*session="geminilocalmcp"/);
   assert.match(outbound.promptText, /session_id="sess-real-9876"/);
@@ -3221,6 +3431,118 @@ test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahe
   });
   assert.equal(snapRecycledHead.text, '', 'recycled historical response matching baselineTextHeads must be rejected');
 
+  // 9c. Markdown-formatted recycled text vs plain innerText baseline, short replies (<16 chars),
+  // recycled thoughts, and DOM-order guard (model-response preceding latest user-query) MUST all be rejected
+  const mdCodeEl = {
+    nodeType: 1,
+    tagName: 'CODE',
+    childNodes: [{ nodeType: 3, nodeValue: '@LocalMCP' }],
+    textContent: '@LocalMCP',
+    innerText: '@LocalMCP',
+    getAttribute: () => null,
+    matches: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const mdThoughtEl = {
+    nodeType: 1,
+    tagName: 'MODEL-THOUGHTS',
+    childNodes: [{ nodeType: 3, nodeValue: '检查历史思考指纹拦截' }],
+    textContent: '检查历史思考指纹拦截',
+    innerText: '检查历史思考指纹拦截',
+    getAttribute: () => null,
+    matches: () => false,
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const mdRecycledEl = {
+    ...makeSimpleEl('new-id-101', '这一轮只有 @LocalMCP 提及和正文，没有重复附带。'),
+    childNodes: [
+      { nodeType: 3, nodeValue: '这一轮只有 ' },
+      mdCodeEl,
+      { nodeType: 3, nodeValue: ' 提及和正文，没有重复附带。' },
+    ],
+    querySelector: (sel) => (sel.includes('model-thoughts') ? mdThoughtEl : null),
+  };
+  const snapMdRecycled = vm.runInNewContext(
+    buildReadResponseScript(1, ['old-1'], ['这一轮只有 @LocalMCP 提及和正文，没有重复附带。'], ['检查历史思考指纹拦截']),
+    {
+      document: {
+        title: 'Gemini',
+        querySelector: () => null,
+        querySelectorAll: (sel) => (sel === 'model-response' ? [makeSimpleEl('old-1', 'old1'), mdRecycledEl] : []),
+      },
+      window: { location: { href: 'https://gemini.google.com/app/test' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+    },
+  );
+  assert.equal(snapMdRecycled.text, '', 'markdown recycled text must match plain innerText baseline fingerprint');
+  assert.equal(snapMdRecycled.thoughts, '', 'recycled historical thoughts must be rejected');
+
+  const shortRecycledEl = makeSimpleEl('new-id-102', '收到，测试正常。');
+  const snapShortRecycled = vm.runInNewContext(
+    buildReadResponseScript(1, ['old-1'], ['收到，测试正常。']),
+    {
+      document: {
+        title: 'Gemini',
+        querySelector: () => null,
+        querySelectorAll: (sel) => (sel === 'model-response' ? [makeSimpleEl('old-1', 'old1'), shortRecycledEl] : []),
+      },
+      window: { location: { href: 'https://gemini.google.com/app/test' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+    },
+  );
+  assert.equal(snapShortRecycled.text, '', 'short (<16 chars) recycled historical response must be rejected');
+
+  // DOM-order guard: when latest user-query is AFTER latest model-response (bit 4 not set), hasNew must be false
+  const precedingRespEl = makeSimpleEl('new-id-103', '上一轮尚未归档的回复内容');
+  const latestUserEl = {
+    nodeType: 1,
+    tagName: 'USER-QUERY',
+    compareDocumentPosition: () => 2, // DOCUMENT_POSITION_PRECEDING
+  };
+  const snapBeforeUser = vm.runInNewContext(
+    buildReadResponseScript(1, ['old-1'], [], [], 1),
+    {
+      document: {
+        title: 'Gemini',
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel === 'model-response') return [precedingRespEl];
+          if (sel === 'user-query') return [latestUserEl, latestUserEl];
+          return [];
+        },
+      },
+      window: { location: { href: 'https://gemini.google.com/app/test' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+    },
+  );
+  assert.equal(snapBeforeUser.hasNew, false, 'model-response appearing before latest user-query must not be treated as new');
+  assert.equal(snapBeforeUser.text, '');
+
+  // buildReadyAndBaselineScript collects normalized responseTextHeads (including short replies), thoughtTextHeads, and userQueryCount
+  const readyBaselineSnap = vm.runInNewContext(buildReadyAndBaselineScript(), {
+    document: {
+      title: 'Gemini',
+      readyState: 'complete',
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('ql-editor')) {
+          return [{
+            nodeType: 1,
+            getBoundingClientRect: () => ({ width: 300, height: 40 }),
+          }];
+        }
+        if (sel === 'model-response') return [shortRecycledEl, mdRecycledEl];
+        if (sel === 'user-query') return [latestUserEl, { ...latestUserEl }];
+        return [];
+      },
+    },
+    window: { location: { href: 'https://gemini.google.com/app/test' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+  });
+  assert.equal(readyBaselineSnap.userQueryCount, 2);
+  assert.ok(readyBaselineSnap.responseTextHeads.includes('收到，测试正常。'));
+  assert.ok(readyBaselineSnap.thoughtTextHeads.includes('检查历史思考指纹拦截'));
+
   // 10. Mid-turn context injection queue: classifies passive vs substantive injections, preserves continuation even with subagent/steering notices, and handles injection-only turns
   assert.equal(isPassiveSnapshotInjection('time-context\nTime sampled while preparing turn 21, step 15'), true);
   assert.equal(isPassiveSnapshotInjection('子代理 worker-1 已完成代码审查，发现 2 处问题'), false);
@@ -3378,7 +3700,7 @@ test('Gemini Web CDP: body text still extracted inside ancestor with "thought"/"
   });
   const snap = vm.runInNewContext(buildReadResponseScript(0), {
     document: makeEl('document', { children: [resp] }),
-    window: { location: { href: 'https://gemini.google.com/app/c3efa0c0fdaa0475' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
+    window: { location: { href: 'https://gemini.google.com/app/test-chat' }, getComputedStyle: () => ({ visibility: 'visible', display: 'block' }) },
   });
   assert.equal(snap.thoughts, '内部思考内容');
   assert.equal(snap.text, '这是工具调用后的完整正文。');
@@ -3412,10 +3734,11 @@ test('Gemini Web CDP: body text still extracted inside ancestor with "thought"/"
   assert.ok(spawned.args.includes('--remote-debugging-port=9333'));
   assert.ok(spawned.args.includes('--remote-debugging-address=127.0.0.1'));
   assert.ok(spawned.args.includes(`--user-data-dir=${path.resolve(profileDir)}`));
+  assert.ok(spawned.args.includes('--disk-cache-size=67108864'));
   assert.equal(spawned.opts.detached, true);
 });
 
-test('createWebTurnWriter: blocks open-turn concurrent writes (seq=561 repro), deduplicates deferred pulls, flushes atomically post-idle & rejects busy manual sync', async () => {
+test('createWebTurnWriter: rejects open-turn writes (seq=561), requires fresh idle pull, serializes atomic writes', async () => {
   const sid = 'session-race-repro-561';
   const bindingStore = createGeminiBindingStore({ stateFile: null });
   bindingStore.set(sid, {
@@ -3433,64 +3756,19 @@ test('createWebTurnWriter: blocks open-turn concurrent writes (seq=561 repro), d
   });
 
   // Simulate live DSH session with turn 17 currently open at seq=561 / step 1 started
-  let seq = 561;
-  let openTurnStartSeq = 561;
-  let lastTurn = 17;
-  let lastStepBoundary = { kind: 'start', turn: 17, step: 1 };
-  let appendBatchCalls = 0;
   let flushCalls = 0;
-  const appendedEvents = [];
   const committedMessages = [
     { role: 'user', content: [{ type: 'text', text: '第1轮问题' }] },
     { role: 'assistant', content: [{ type: 'text', text: '第1轮回答' }] },
   ];
-
-  const fakeSession = {
-    id: sid,
-    deriveMessages: () => committedMessages.slice(),
-    append(inputs) {
-      appendBatchCalls += 1;
-      for (const ev of inputs) {
-        const [kind, payload] = ev;
-        if (kind === 'turn/start' && openTurnStartSeq != null) {
-          throw new Error(`MODEL_SWITCH_COMPACTION_FAILED: nested turn/start while openTurnStartSeq=${openTurnStartSeq}`);
-        }
-        seq += 1;
-        if (kind === 'turn/start') {
-          openTurnStartSeq = seq;
-          lastTurn = payload.turn;
-        } else if (kind === 'step/start') {
-          lastStepBoundary = { kind: 'start', turn: payload.turn, step: payload.step };
-        } else if (kind === 'step/end') {
-          lastStepBoundary = { kind: 'end', turn: payload.turn, step: payload.step };
-        } else if (kind === 'turn/end') {
-          openTurnStartSeq = null;
-        } else if (kind === 'user/message' && payload) {
-          committedMessages.push(payload.message || payload);
-        } else if (kind === 'assistant/message' && payload && payload.message) {
-          committedMessages.push(payload.message);
-        }
-        appendedEvents.push(ev);
-      }
-    },
-  };
-
-  const fakeAgent = { id: sid, status: 'running', session: fakeSession };
+  const { agent: fakeAgent, ctx: fakeCtx, boundary, writes, events: appendedEvents } = importHost(sid, {
+    messages: committedMessages, lastTurn: 17, flush: async () => { flushCalls++; },
+  });
+  boundary.openTurnStartSeq = 561;
+  boundary.lastStepBoundary = { kind: 'start', turn: 17, step: 1 };
+  fakeAgent.status = 'running';
   const activeAgentSteps = new Map([[sid, 1]]);
   let activeCdpTurn = true;
-
-  const fakeCtx = {
-    sessions: {
-      get: (id) => (id === sid ? fakeSession : undefined),
-      flush: async () => { flushCalls += 1; },
-    },
-    agents: {
-      get: (id) => (id === sid ? fakeAgent : undefined),
-      turnBoundaryOf: () => ({ openTurnStartSeq, lastTurn, lastStepBoundary }),
-    },
-    get(key) { return this[key]; },
-    logger: { warn() {}, info() {} },
-  };
 
   const writer = createWebTurnWriter(fakeCtx, {
     geminiBindingStore: bindingStore,
@@ -3498,18 +3776,18 @@ test('createWebTurnWriter: blocks open-turn concurrent writes (seq=561 repro), d
     hasActiveTurn: () => activeCdpTurn,
   });
 
-  // 1. Open turn at seq=561: pull_before_push defers & deduplicates without touching session.append
+  // 1. No stale batches may survive the open turn, even with a legacy defer flag.
   assert.equal(writer.isSessionTurnOpen(sid), true);
-  const webTurn = { userText: '网页端追问', assistantText: '网页端回复' };
+  const webTurn = { webTurnIdx: 1, userText: '网页端追问', assistantText: '网页端回复' };
   const pull1 = await writer.appendWebTurnsToDshSession(sid, [webTurn], { deferIfOpen: true });
   assert.equal(pull1.appendedCount, 0);
-  assert.equal(pull1.deferredCount, 1);
-  assert.equal(appendBatchCalls, 0);
+  assert.equal(pull1.skippedBusy, true);
+  assert.equal(writes.length, 0);
 
   const pullDup = await writer.appendWebTurnsToDshSession(sid, [webTurn], { deferIfOpen: true });
   assert.equal(pullDup.appendedCount, 0);
-  assert.equal(pullDup.deferredCount, 0);
-  assert.equal(appendBatchCalls, 0);
+  assert.equal(pullDup.skippedBusy, true);
+  assert.equal(writes.length, 0);
 
   // 2. Manual sync (deferIfOpen: false) during active turn returns skippedBusy and does NOT enqueue
   const manualBusy = await writer.appendWebTurnsToDshSession(
@@ -3518,36 +3796,41 @@ test('createWebTurnWriter: blocks open-turn concurrent writes (seq=561 repro), d
     { deferIfOpen: false },
   );
   assert.equal(manualBusy.appendedCount, 0);
-  assert.equal(manualBusy.deferredCount, 0);
   assert.equal(manualBusy.skippedBusy, true);
-  assert.equal(appendBatchCalls, 0);
+  assert.equal(writes.length, 0);
 
   // 3. Verify every individual busy guard, including falsy openTurnStartSeq === 0
-  openTurnStartSeq = 0;
-  lastStepBoundary = { kind: 'end', turn: 17, step: 1 };
+  boundary.openTurnStartSeq = 0;
+  boundary.lastStepBoundary = { kind: 'end', turn: 17, step: 1 };
   activeAgentSteps.delete(sid);
   activeCdpTurn = false;
   fakeAgent.status = 'idle';
   assert.equal(writer.isSessionTurnOpen(sid), true);
 
-  // 4. Close turn 17 completely; two racing flushDeferredWebTurns calls commit exactly ONE atomic batch
-  openTurnStartSeq = null;
+  // 4. Close turn 17; re-read the page. Racing writers append one fresh batch.
+  boundary.openTurnStartSeq = null;
   assert.equal(writer.isSessionTurnOpen(sid), false);
+  assert.equal(writes.length, 0);
+  const fresh = { ...webTurn, assistantText: '网页端最终回复' };
   const [flushA, flushB] = await Promise.all([
-    writer.flushDeferredWebTurns(sid),
-    writer.flushDeferredWebTurns(sid),
+    writer.appendWebTurnsToDshSession(sid, [fresh]),
+    writer.appendWebTurnsToDshSession(sid, [fresh]),
   ]);
   assert.equal(flushA.appendedCount + flushB.appendedCount, 1);
-  assert.equal(appendBatchCalls, 1);
+  assert.equal(writes.length, 1);
   assert.equal(flushCalls, 1);
   assert.deepEqual(
     appendedEvents.map((e) => e[0]),
-    ['turn/start', 'user/message', 'step/start', 'assistant/message', 'step/end', 'turn/end'],
+    ['turn/start', 'step/start', 'user/message', 'assistant/message', 'step/end', 'turn/end'],
   );
   assert.equal(appendedEvents[0][1].turn, 18);
   assert.equal(appendedEvents[3][1].message.source.model, 'gemini-web-sync');
 
-  // Ledger DSH watermark & lastSyncedCount advance atomically after deferred flush
+  assert.equal(appendedEvents[3][1].message.content[0].text, fresh.assistantText);
+  assert.equal(bindingStore.get(sid).syncLedger.watermark.dshTurnCount, 1);
+  commitPulledWebTurns(bindingStore, sid, bindingStore.get(sid), { newWebTurns: flushA.turns }, {
+    shouldPull: true, pulledCount: flushA.confirmedCount, nextDshTurnCount: flushA.nextDshTurnCount,
+  });
   const updatedBinding = bindingStore.get(sid);
   assert.equal(updatedBinding.syncLedger.watermark.dshTurnCount, 2);
   assert.equal(updatedBinding.lastSyncedCount, 4);
@@ -3640,7 +3923,7 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
   assert.throws(() => updateCodec.parse({ cdpUrl: 123 }), /string/);
 
   // 2. Verify Client client.js declares the exact same 18 [method, hasRequest] tuples
-  const clientSrc = fs.readFileSync(path.resolve('dsh-plugin/client.js'), 'utf8');
+  const clientSrc = fs.readFileSync(new URL('../dsh-plugin/client.js', import.meta.url), 'utf8');
   const match = clientSrc.match(/const BRIDGE_RPC_METHODS = (\[[\s\S]*?\]);/);
   assert.ok(match, 'client.js must declare BRIDGE_RPC_METHODS');
   const clientMethods = JSON.parse(JSON.stringify(vm.runInNewContext(`(${match[1]})`, {})));
@@ -4019,7 +4302,8 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
     provide(key, val) { providedServices.set(key, val); return () => {}; },
   };
 
-  applyBridgePlugin(hostCtx, { port: 0, ephemeralToken: true, geminiBindingsFile: bindingsPath });
+  applyBridgePlugin(hostCtx, { port: 0, ephemeralToken: true, geminiBindingsFile: bindingsPath,
+    chromeProfileDir: path.join(dir, 'initial-profile') });
   t.after(() => { for (const d of disposers) { try { d(); } catch (_) {} } });
   await new Promise((r) => setTimeout(r, 80));
 
@@ -4032,8 +4316,18 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
     () => svc.updateSettings({ port: 80 }),
     /1024–65535/,
   );
+  for (const key of ['replyTimeoutMinutes', 'postToolTimeoutMinutes']) {
+    for (const value of [null, 0, 2.5, 1441, '15']) {
+      await assert.rejects(() => svc.updateSettings({ [key]: value }), /1–1440/);
+    }
+  }
+  const defaults = (await svc.updateSettings({})).cdp.runtimeSettings;
+  assert.equal(defaults.replyTimeoutMinutes, 15);
+  assert.equal(defaults.postToolTimeoutMinutes, 10);
   const saved = await svc.updateSettings({
     cdpUrl: 'http://127.0.0.1:9444',
+    replyTimeoutMinutes: 1,
+    postToolTimeoutMinutes: 1440,
     mcpMentionName: 'MyMCP',
     chromeBin: 'C:\\Chrome\\chrome.exe',
     chromeProfileDir: path.join(dir, 'custom-profile'),
@@ -4042,9 +4336,17 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
   assert.equal(saved.cdpAction.kind, 'updateSettings');
   assert.equal(saved.cdpAction.saved, true);
   assert.equal(saved.cdpAction.restartPending, true);
+  assert.equal(saved.cdpAction.profileMigration.to, path.join(dir, 'custom-profile'));
+  assert.equal(saved.cdp.profileMigration.from, path.join(dir, 'initial-profile'));
+  assert.equal(saved.cdp.profileDir, path.resolve(saved.cdp.runtimeSettings.chromeProfileDir));
+  assert.ok(['pending', 'moving', 'moved'].includes(saved.cdp.profileMigration.status));
   assert.equal(saved.cdp.canEditPort, true);
   assert.equal(saved.cdp.runtimeSettings.cdpUrl, 'http://127.0.0.1:9444');
   assert.equal(saved.cdp.runtimeSettings.mcpMentionName, 'MyMCP');
+  assert.equal(saved.cdp.runtimeSettings.replyTimeoutMinutes, 1);
+  assert.equal(saved.cdp.runtimeSettings.postToolTimeoutMinutes, 1440);
+  const stale = await svc.syncCdpSession({ mode: 'stop_waiting', sessionId: 'none', waitId: 'old' });
+  assert.equal(stale.cdpAction.status, 'stale_confirmation');
   assert.equal(editedConfigs.length, 1);
   assert.equal(editedConfigs[0].next.port, 19999);
 
@@ -4254,8 +4556,9 @@ test('DSH Plugin CDP transport security, multi-account tab match, DOM scripts (N
   assert.equal(avail.length, 1);
   assert.equal(avail[0].provider, 'fast-api');
   const cands = await router.resolveCandidates(fakeLlm, { mode: 'model', provider: 'missing-prov', model: 'deleted-model' });
-  assert.equal(cands[0].provider, 'missing-prov');
-  assert.ok(cands.some((c) => c.provider === 'fast-api' && c.model === 'gpt-mini'));
+  assert.deepEqual(cands, [{ provider: 'fast-api', model: 'gpt-mini' }]);
+  const uncertain = await router.resolveCandidates(fakeLlm, { mode: 'model', provider: 'broken-api', model: 'temporarily-offline' });
+  assert.deepEqual(uncertain.map(c => c.provider), ['broken-api', 'fast-api']);
 
   const routerWithLlm = createAuxiliaryModelRouter({
     ctx: { get: (k) => (k === 'llm' ? fakeLlm : null) },
@@ -4358,33 +4661,14 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
   assert.equal(afterDsh.entries[afterDsh.entries.length - 1].webTurnIdx, 11);
   assert.equal(afterDsh.entries[afterDsh.entries.length - 1].containerId, 'resp-11');
 
-  // 2. Deferred write defers ledger commit until flushDeferredWebTurns & skips synthetic <system-reminder> user turns
-  const committedEvents = [];
+  // 2. No ledger commit until an idle write is confirmed. Ignore synthetic reminders.
   const liveMessages = [
     { role: 'user', content: [{ type: 'text', text: '<system-reminder>internal context</system-reminder>' }] },
     { role: 'user', content: [{ type: 'text', text: 'Real Q1' }] },
     { role: 'assistant', content: [{ type: 'text', text: 'Real A1' }] },
   ];
-  let turnOpen = true;
-  const fakeSession = {
-    id: 'sess-defer-1',
-    deriveMessages: () => liveMessages,
-    append(evts) {
-      committedEvents.push(...evts);
-      for (const [kind, payload] of evts) {
-        if (kind === 'user/message') liveMessages.push(payload);
-        if (kind === 'assistant/message') liveMessages.push(payload.message);
-      }
-    },
-  };
-  const writerCtx = {
-    agents: {
-      get: () => ({ id: 'sess-defer-1', status: turnOpen ? 'running' : 'idle', session: fakeSession }),
-      turnBoundaryOf: () => ({ openTurnStartSeq: turnOpen ? 561 : null, lastTurn: 1, lastStepBoundary: { kind: turnOpen ? 'start' : 'end' } }),
-    },
-    sessions: { get: () => fakeSession, flush: async () => {} },
-    get(k) { return this[k]; },
-  };
+  const { ctx: writerCtx, events: committedEvents, boundary } = importHost('sess-defer-1', { messages: liveMessages, lastTurn: 1 });
+  boundary.openTurnStartSeq = 561;
   store.set('sess-defer-1', {
     chatUrl: 'https://gemini.google.com/app/defer1',
     lastSyncedCount: 2,
@@ -4413,17 +4697,22 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
     rec: pullRec,
     binding: store.get('sess-defer-1'),
   });
-  assert.equal(deferredRes.deferredCount, 1);
+  assert.equal(deferredRes.skippedBusy, true);
   assert.equal(deferredRes.appendedCount, 0);
   assert.equal(committedEvents.length, 0);
   // Ledger must NOT be committed yet while deferred!
   assert.equal(store.get('sess-defer-1').syncLedger.watermark.webTurnCount, 1);
 
-  // Turn closes and idle flush runs atomically, committing BOTH events and ledger
-  turnOpen = false;
-  const flushRes = await writer.flushDeferredWebTurns('sess-defer-1');
+  // Turn closes and the coordinator explicitly retries, recording the durable result.
+  boundary.openTurnStartSeq = null;
+  const flushRes = await writer.appendWebTurnsToDshSession('sess-defer-1', pullRec.newWebTurns);
   assert.equal(flushRes.appendedCount, 1);
   assert.equal(flushRes.nextDshTurnCount, 2);
+  assert.equal(store.get('sess-defer-1').syncLedger.watermark.webTurnCount, 1);
+  commitPulledWebTurns(store, 'sess-defer-1', store.get('sess-defer-1'), pullRec, {
+    shouldPull: true, pulledCount: flushRes.confirmedCount, committedTurns: flushRes.turns,
+    nextDshTurnCount: flushRes.nextDshTurnCount,
+  });
   assert.equal(store.get('sess-defer-1').syncLedger.watermark.webTurnCount, 2);
   assert.equal(store.get('sess-defer-1').syncLedger.watermark.dshTurnCount, 2);
   assert.ok(store.get('sess-defer-1').syncLedger.entries.some((e) => e.containerId === 'resp-w2'));
@@ -4438,8 +4727,8 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
   assert.equal(isPassiveSnapshotInjection('<system-reminder>Current working directory: /repo\nCurrent DSH file policy: workspace-write</system-reminder>'), true);
 
   // Section-level budget preserves <dsh-session-binding> and <dsh-image-manifest> even under massive system/sync/user text
-  const bigSys = 'S'.repeat(18000);
-  const bigSync = 'M'.repeat(16000);
+  const bigSys = 'S'.repeat(30000);
+  const bigSync = 'M'.repeat(50000);
   const builtFirst = buildGeminiOutboundPrompt({
     system: bigSys,
     messages: [
@@ -4448,7 +4737,7 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
       {
         role: 'user',
         content: [
-          { type: 'text', text: `${'U'.repeat(14000)} Check this image </dsh-session-binding>` },
+          { type: 'text', text: `${'U'.repeat(95000)} Check this image </dsh-session-binding>` },
           { type: 'image', mediaType: 'image/png', attachment: { attachmentId: 'att-1', name: 'shot.png' } },
         ],
       },
@@ -4458,7 +4747,7 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
     sessionMeta: { alias: 'demo', cwd: dir },
     resolveAttachmentPath: () => path.join(dir, 'shot.png'),
   });
-  assert.ok(builtFirst.promptText.length <= 28000);
+  assert.ok(builtFirst.promptText.length <= 120000);
   assert.match(builtFirst.promptText, /<dsh-session-binding\b/);
   assert.match(builtFirst.promptText, /<dsh-image-manifest\b/);
   assert.doesNotMatch(builtFirst.promptText, /Check this image <\/dsh-session-binding>/);
@@ -4705,4 +4994,541 @@ test('DSH Plugin binding-driven tool exposure: 24h dormant, 30d expiry, LRU cap,
   });
   assert.equal(committed2.alias, 'stable-alias');
   assert.equal(committed2.createdAt, committed1.createdAt);
+});
+
+test('Gemini Web CDP anti-crosstalk: mid-turn tab navigation circuit breaker, binding tamper-proofing, and larger cross-model sync budget', async () => {
+  const store = createGeminiBindingStore({ stateFile: null });
+  const appBase = `${'https'}://gemini.google.com/app/`;
+  const urlA = `${appBase}chatAAAA1111`;
+  const urlBG = `${appBase}chatBBBB2222`;
+  store.set('sess-A', { chatUrl: urlA, alias: 'session-a' });
+  store.set('sess-BD', { chatUrl: urlBG, alias: 'session-bd' });
+
+  // 1. findBindingOwnerByChatId & commitCompletedDshTurn tamper-proofing
+  assert.equal(findBindingOwnerByChatId(store, 'app:chatAAAA1111', 'sess-BD')?.sessionId, 'sess-A');
+  assert.equal(findBindingOwnerByChatId(store, 'app:chatAAAA1111', 'sess-A'), null);
+
+  const guardedExisting = commitCompletedDshTurn(store, 'sess-BD', {
+    chatUrl: urlA,
+    title: 'Hijacked A',
+    latestUserText: 'msg',
+    finalText: 'reply',
+  });
+  assert.equal(guardedExisting.chatUrl, urlBG, 'bound session must never overwrite its chatUrl with a different chatId');
+
+  const guardedUnbound = commitCompletedDshTurn(store, 'sess-NEW', {
+    chatUrl: urlA,
+    title: 'Stolen A',
+    latestUserText: 'msg',
+    finalText: 'reply',
+  });
+  assert.equal(guardedUnbound.chatUrl, '', 'unbound session must never steal a chatId already owned by another session');
+  store.delete('sess-NEW');
+
+  // 2. Mid-turn tab navigation circuit breaker (user switches BG tab to A while BD is waiting)
+  let readPollCount = 0;
+  let stopClicked = false;
+  const emittedTextChunks = [];
+  let bgComposerBuf = '';
+  let bgSentCount = 0;
+  let bgLastUserText = '';
+  let bgLastUserId = 'bg-u-1';
+
+  class MockTabNavWs {
+    constructor(wsUrl) {
+      this.wsUrl = wsUrl;
+      this.listeners = new Map();
+      setTimeout(() => this.emit('open', {}), 5);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      const reply = (result) => setTimeout(() => this.emit('message', { data: JSON.stringify({ id: msg.id, result }) }), 2);
+      if (msg.method === 'Input.insertText') {
+        bgComposerBuf += String(msg.params?.text || '');
+        return reply({});
+      }
+      if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
+        bgComposerBuf += String(msg.params.text);
+        return reply({});
+      }
+      if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        const pageHref = urlBG;
+        const chatIdMatch = String(pageHref || '').match(/\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{4,})(?:\/|$)/);
+        const pageChatId = chatIdMatch ? `app:${chatIdMatch[1]}` : null;
+        const expectedMatch = expr.match(/const expectedChatId = ("(?:[^"\\]|\\.)*");/);
+        const reqExpectedChatId = expectedMatch ? JSON.parse(expectedMatch[1]) : '';
+        const chatIdOk = !reqExpectedChatId || pageChatId === reqExpectedChatId;
+        if (expr.includes('stopSels') && expr.includes('btn.click()')) {
+          stopClicked = true;
+          return reply({ result: { value: { clicked: true } } });
+        }
+        if (expr.includes('needsLogin')) {
+          return reply({
+            result: {
+              value: {
+                ready: true,
+                readyState: 'complete',
+                busy: false,
+                hasDraft: false,
+                responseCount: 1,
+                userQueryCount: 1 + bgSentCount,
+                responseIds: ['bg-resp-1'],
+                responseTextHeads: ['BG previous reply'],
+                lastUserText: bgLastUserText,
+                lastUserId: bgLastUserId,
+                lastContainerId: bgLastUserId,
+                needsLogin: false,
+                href: urlBG,
+                title: 'BG Chat',
+              },
+            },
+          });
+        }
+        if (expr.includes('at-mentions-menu-redesign-panel')) {
+          return reply({ result: { value: { selected: true, text: 'LocalMCP' } } });
+        }
+        if (expr.includes('textMatches') && expr.includes('uploadingSels')) {
+          return reply({
+            result: {
+              value: chatIdOk
+                ? { ok: true, inputFound: true, hasDraft: true, hasTextDraft: true, hasAttachments: false, attachmentCount: 0, uploading: false, textLength: 100, textMatches: true, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          });
+        }
+        if (expr.includes('extractGeminiChatIdInPage') && expr.includes('expectedChatId') && !expr.includes('inputSels') && !expr.includes('sendSels')) {
+          return reply({
+            result: {
+              value: chatIdOk
+                ? { ok: true, expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          });
+        }
+        if (expr.includes('scrollIntoView')) {
+          if (chatIdOk) bgComposerBuf = '';
+          return reply({ result: { value: chatIdOk ? { ok: true, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0, href: pageHref, chatId: pageChatId } : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } });
+        }
+        if (expr.includes('sendSels')) {
+          if (chatIdOk) {
+            bgSentCount += 1;
+            bgLastUserText = bgComposerBuf;
+            bgLastUserId = `bg-u-${1 + bgSentCount}`;
+            bgComposerBuf = '';
+          }
+          return reply({ result: { value: chatIdOk ? { clicked: true, selector: 'button.send-button', chatId: pageChatId, href: pageHref, inputFocused: true } : { clicked: false, blocked: true, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } });
+        }
+        if (expr.includes('baselineIdSet')) {
+          readPollCount += 1;
+          if (readPollCount === 1) {
+            return reply({
+              result: {
+                value: {
+                  count: 1,
+                  hasNew: false,
+                  lastUserText: bgLastUserText,
+                  lastUserId: bgLastUserId,
+                  userQueryCount: 1 + bgSentCount,
+                  text: '',
+                  thoughts: '',
+                  busy: true,
+                  pageError: '',
+                  href: urlBG,
+                  title: 'BG Chat',
+                },
+              },
+            });
+          }
+          // User switches the BG tab to chat A mid-turn!
+          return reply({
+            result: {
+              value: {
+                count: 5,
+                hasNew: true,
+                lastUserText: bgLastUserText,
+                lastUserId: bgLastUserId,
+                userQueryCount: 1 + bgSentCount,
+                text: 'SESSION_A_SECRET_REPLY_MUST_NOT_LEAK_INTO_BD',
+                thoughts: '',
+                busy: false,
+                pageError: '',
+                href: urlA,
+                title: 'A Chat',
+              },
+            },
+          });
+        }
+        return reply({ result: { value: true } });
+      }
+      return reply({});
+    }
+    close() {}
+  }
+
+  const cdpBase = `${'http'}://127.0.0.1:9222`;
+  const wsBase = `${'ws'}://127.0.0.1:9222/devtools/page/TAB-BG`;
+  const mockFetch = async (reqUrl) => {
+    if (reqUrl.endsWith('/json/list')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{
+          id: 'TAB-BG',
+          type: 'page',
+          title: 'BG Chat',
+          url: urlBG,
+          webSocketDebuggerUrl: wsBase,
+        }],
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const adapter = createGeminiCdpLlmAdapter({
+    cdpUrl: cdpBase,
+    bindingStore: store,
+    fetchImpl: mockFetch,
+    WebSocketImpl: MockTabNavWs,
+    pollIntervalMs: 10,
+    stableMs: 30,
+    readyTimeoutMs: 500,
+    maxWaitMs: 2000,
+  });
+
+  const chunks = [];
+  for await (const ch of adapter.stream({
+    sessionId: 'sess-BD',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '帮我查一下 BG' }] }],
+  })) {
+    chunks.push(ch);
+    if (ch.type === 'text-delta') emittedTextChunks.push(ch.text);
+  }
+  const finish = chunks.at(-1);
+  assert.equal(finish.type, 'finish');
+  assert.equal(finish.reason.kind, 'error');
+  assert.equal(finish.reason.failure.code, 'CDP_TAB_NAVIGATED');
+  assert.equal(emittedTextChunks.join(''), '', 'must not leak chat A text into BD');
+  assert.equal(stopClicked, false, 'must not click Stop button on chat A after tab navigation');
+  assert.equal(store.get('sess-BD')?.chatUrl, urlBG, 'BD binding must remain BG after mid-turn tab switch');
+
+  // 3. Expanded cross-model sync budget keeps >800 char assistant turns intact (up to 4000 chars each)
+  const longOtherReply = `${'A'.repeat(2500)}__END_MARKER__`;
+  const syncBuilt = buildGeminiOutboundPrompt({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'DeepSeek Q' }] },
+      { role: 'assistant', source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' }, content: [{ type: 'text', text: longOtherReply }] },
+      { role: 'user', content: [{ type: 'text', text: '切回 Gemini 继续' }] },
+    ],
+    binding: { chatUrl: urlBG, lastSyncedCount: 0 },
+    sessionAlias: 'session-bd',
+  });
+  assert.ok(syncBuilt.promptText.includes('__END_MARKER__'), '2500-char cross-model turn must not be truncated at 800 chars');
+});
+
+test('Gemini CDP mid-turn WebSocket drop reconnects transparently, disposeActiveTurn exits cleanly, and model inspection skips active tabs', async () => {
+  const store = createGeminiBindingStore({ stateFile: null });
+  const geminiOrigin = `${'https'}://gemini.google.com`;
+  const urlA = `${geminiOrigin}/app/aaaabbbb11112222`;
+  const urlB = `${geminiOrigin}/app/ccccdddd33334444`;
+  store.set('sess-A', { chatUrl: urlA, tabId: 'TAB-A', alias: 'sess-a' });
+  store.set('sess-B', { chatUrl: urlB, tabId: 'TAB-B', alias: 'sess-b' });
+
+  const cdpBase = `${'http'}://127.0.0.1:9222`;
+  const wsA = `${'ws'}://127.0.0.1:9222/devtools/page/TAB-A`;
+  const wsB = `${'ws'}://127.0.0.1:9222/devtools/page/TAB-B`;
+
+  let newTabCalls = 0;
+  let wsAConnects = 0;
+  let readPollsA = 0;
+  const inspectedUrls = [];
+  let reconnComposerBufA = '';
+  let reconnSentCountA = 0;
+  let reconnLastUserTextA = '';
+  let reconnLastUserIdA = 'a-u-1';
+
+  class MockReconnectWs {
+    constructor(wsUrl) {
+      this.wsUrl = wsUrl;
+      this.listeners = new Map();
+      this.closed = false;
+      if (wsUrl === wsA) wsAConnects += 1;
+      setTimeout(() => this.emit('open', {}), 4);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    emit(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      const reply = (result) => setTimeout(() => {
+        if (!this.closed) this.emit('message', { data: JSON.stringify({ id: msg.id, result }) });
+      }, 2);
+      if (msg.method === 'Input.insertText') {
+        reconnComposerBufA += String(msg.params?.text || '');
+        return reply({});
+      }
+      if (msg.method === 'Input.dispatchKeyEvent' && msg.params?.type === 'keyDown' && msg.params?.text) {
+        reconnComposerBufA += String(msg.params.text);
+        return reply({});
+      }
+      if (msg.method === 'Runtime.evaluate') {
+        const expr = String(msg.params?.expression || '');
+        const pageHref = this.wsUrl === wsA ? urlA : urlB;
+        const chatIdMatch = String(pageHref || '').match(/\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{4,})(?:\/|$)/);
+        const pageChatId = chatIdMatch ? `app:${chatIdMatch[1]}` : null;
+        const expectedMatch = expr.match(/const expectedChatId = ("(?:[^"\\]|\\.)*");/);
+        const reqExpectedChatId = expectedMatch ? JSON.parse(expectedMatch[1]) : '';
+        const chatIdOk = !reqExpectedChatId || pageChatId === reqExpectedChatId;
+        // Model menu inspection script
+        if (expr.includes('openedMenu')) {
+          inspectedUrls.push(this.wsUrl);
+          return reply({ result: { value: { found: true, openedMenu: false } } });
+        }
+        if (expr.includes('parseModelItemText')) {
+          return reply({ result: { value: { options: [{ label: 'Pro', description: 'Pro model', selected: true }] } } });
+        }
+        if (expr.includes('needsLogin')) {
+          return reply({
+            result: {
+              value: {
+                ready: true,
+                readyState: 'complete',
+                busy: false,
+                hasDraft: false,
+                responseCount: 1,
+                userQueryCount: 1 + reconnSentCountA,
+                responseIds: ['a-resp-1'],
+                responseTextHeads: ['Previous A reply'],
+                thoughtTextHeads: [],
+                lastUserText: reconnLastUserTextA,
+                lastUserId: reconnLastUserIdA,
+                lastContainerId: reconnLastUserIdA,
+                needsLogin: false,
+                href: pageHref,
+                title: this.wsUrl === wsA ? 'Chat A' : 'Chat B',
+              },
+            },
+          });
+        }
+        if (expr.includes('at-mentions-menu-redesign-panel')) {
+          return reply({ result: { value: { selected: true, text: 'LocalMCP' } } });
+        }
+        if (expr.includes('textMatches') && expr.includes('uploadingSels')) {
+          return reply({
+            result: {
+              value: chatIdOk
+                ? { ok: true, inputFound: true, hasDraft: true, hasTextDraft: true, hasAttachments: false, attachmentCount: 0, uploading: false, textLength: 100, textMatches: true, href: pageHref, chatId: pageChatId }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          });
+        }
+        if (expr.includes('extractGeminiChatIdInPage') && expr.includes('expectedChatId') && !expr.includes('inputSels') && !expr.includes('sendSels')) {
+          return reply({
+            result: {
+              value: chatIdOk
+                ? { ok: true, expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref }
+                : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref },
+            },
+          });
+        }
+        if (expr.includes('scrollIntoView')) {
+          if (chatIdOk) reconnComposerBufA = '';
+          return reply({ result: { value: chatIdOk ? { ok: true, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0, href: pageHref, chatId: pageChatId } : { ok: false, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } });
+        }
+        if (expr.includes('sendSels')) {
+          if (chatIdOk) {
+            reconnSentCountA += 1;
+            reconnLastUserTextA = reconnComposerBufA;
+            reconnLastUserIdA = `a-u-${1 + reconnSentCountA}`;
+            reconnComposerBufA = '';
+          }
+          return reply({ result: { value: chatIdOk ? { clicked: true, selector: 'button.send-button', chatId: pageChatId, href: pageHref, inputFocused: true } : { clicked: false, blocked: true, code: 'CHAT_ID_MISMATCH', expectedChatId: reqExpectedChatId, chatId: pageChatId, href: pageHref } } });
+        }
+        if (expr.includes('baselineIdSet')) {
+          readPollsA += 1;
+          if (readPollsA === 1) {
+            // Return busy on poll #1, then drop the WebSocket right after so poll #2 sees closed === true
+            setTimeout(() => {
+              this.closed = true;
+              this.emit('close', {});
+            }, 6);
+            return reply({
+              result: {
+                value: {
+                  count: 2,
+                  hasNew: true,
+                  containerId: 'a-resp-2',
+                  lastUserText: reconnLastUserTextA,
+                  lastUserId: reconnLastUserIdA,
+                  userQueryCount: 1 + reconnSentCountA,
+                  text: '第一段',
+                  thoughts: '',
+                  busy: true,
+                  pageError: '',
+                  href: urlA,
+                  title: 'Chat A',
+                },
+              },
+            });
+          }
+          return reply({
+            result: {
+              value: {
+                count: 2,
+                hasNew: true,
+                containerId: 'a-resp-2',
+                lastUserText: reconnLastUserTextA,
+                lastUserId: reconnLastUserIdA,
+                userQueryCount: 1 + reconnSentCountA,
+                text: '第一段，断线重连后的完整回复。',
+                thoughts: '',
+                busy: false,
+                pageError: '',
+                href: urlA,
+                title: 'Chat A',
+              },
+            },
+          });
+        }
+        return reply({ result: { value: true } });
+      }
+      return reply({});
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const mockFetch = async (reqUrl) => {
+    if (reqUrl.includes('/json/new')) {
+      newTabCalls += 1;
+      return { ok: false, status: 500, json: async () => ({}) };
+    }
+    if (reqUrl.endsWith('/json/list')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { id: 'TAB-A', type: 'page', title: 'Chat A', url: urlA, webSocketDebuggerUrl: wsA },
+          { id: 'TAB-B', type: 'page', title: 'Chat B', url: urlB, webSocketDebuggerUrl: wsB },
+        ],
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const adapter = createGeminiCdpLlmAdapter({
+    cdpUrl: cdpBase,
+    bindingStore: store,
+    fetchImpl: mockFetch,
+    WebSocketImpl: MockReconnectWs,
+    pollIntervalMs: 15,
+    stableMs: 35,
+    mentionTimeoutMs: 40,
+    modelMenuTimeoutMs: 40,
+    readyTimeoutMs: 500,
+    maxWaitMs: 3000,
+  });
+
+  // 1. Mid-turn WebSocket drop on TAB-A reconnects cleanly and finishes reply; concurrent refreshWebModels skips active TAB-A and inspects idle TAB-B
+  let inspectedDuringTurn = false;
+  const textParts = [];
+  let finishChunk = null;
+  for await (const ch of adapter.stream({
+    sessionId: 'sess-A',
+    messages: [{ role: 'user', content: [{ type: 'text', text: '测试断线重连' }] }],
+  })) {
+    if (ch.type === 'text-delta') {
+      textParts.push(ch.text);
+      if (!inspectedDuringTurn) {
+        inspectedDuringTurn = true;
+        inspectedUrls.length = 0;
+        await adapter.refreshWebModels();
+      }
+    }
+    if (ch.type === 'finish') finishChunk = ch;
+  }
+  assert.equal(finishChunk?.reason?.kind, 'stop', 'stream must recover from mid-turn WS close and finish cleanly');
+  assert.equal(textParts.join(''), '第一段，断线重连后的完整回复。');
+  assert.ok(wsAConnects >= 2, 'must have reconnected WebSocket to TAB-A');
+  assert.equal(newTabCalls, 0, 'reconnect must never open a duplicate tab');
+  assert.deepEqual(inspectedUrls, [wsB], 'model inspection during active TAB-A turn must skip TAB-A and use idle TAB-B');
+
+  // 2. External disposeActiveTurn while polling exits cleanly as aborted (not CDP connection is closed error)
+  let disposePolls = 0;
+  class MockDisposeRaceWs extends MockReconnectWs {
+    send(raw) {
+      const msg = JSON.parse(raw);
+      const reply = (result) => setTimeout(() => {
+        if (!this.closed) this.emit('message', { data: JSON.stringify({ id: msg.id, result }) });
+      }, 2);
+      if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('baselineIdSet')) {
+        disposePolls += 1;
+        return reply({
+          result: {
+            value: {
+              count: 1,
+              hasNew: false,
+              lastUserText: reconnLastUserTextA,
+              lastUserId: reconnLastUserIdA,
+              userQueryCount: 1 + reconnSentCountA,
+              text: '',
+              thoughts: '',
+              busy: true,
+              pageError: '',
+              href: urlA,
+              title: 'Chat A',
+            },
+          },
+        });
+      }
+      return super.send(raw);
+    }
+  }
+  const adapterDispose = createGeminiCdpLlmAdapter({
+    cdpUrl: cdpBase,
+    bindingStore: store,
+    fetchImpl: mockFetch,
+    WebSocketImpl: MockDisposeRaceWs,
+    pollIntervalMs: 30,
+    stableMs: 60,
+    mentionTimeoutMs: 40,
+    modelMenuTimeoutMs: 40,
+    readyTimeoutMs: 500,
+    maxWaitMs: 3000,
+  });
+  let disposeFinish = null;
+  const disposePromise = (async () => {
+    for await (const ch of adapterDispose.stream({
+      sessionId: 'sess-A',
+      messages: [{ role: 'user', content: [{ type: 'text', text: '测试外部 dispose' }] }],
+    })) {
+      if (ch.type === 'finish') disposeFinish = ch;
+    }
+  })();
+  const waitStart = Date.now();
+  while (disposePolls < 1 && Date.now() - waitStart < 1000) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  await adapterDispose.disposeActiveTurn('sess-A');
+  await disposePromise;
+  assert.ok(disposePolls >= 1, 'stream must have entered polling loop before disposeActiveTurn');
+  assert.equal(disposeFinish?.reason?.kind, 'aborted', 'disposeActiveTurn must exit cleanly as aborted instead of throwing CDP connection is closed');
 });

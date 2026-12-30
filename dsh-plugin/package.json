@@ -36,17 +36,22 @@
   },
   "files": [
     "index.js",
+    "chat-identity.js",
     "mcp-server.js",
     "gemini-cdp-llm.js",
     "rpc-contract.js",
     "client.js",
     "bridge",
+    "host",
     "cdp",
     "sync",
     "llm",
     "cordis.patch.yml",
     "locale/*.json",
-    "docs",
+    "docs/DETAIL.md",
+    "docs/DETAIL.zh.md",
+    "docs/SYNC-V2.md",
+    "LICENSE",
     "icon.svg",
     "README.md"
   ]

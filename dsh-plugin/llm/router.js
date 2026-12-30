@@ -268,7 +268,9 @@ export function createAuxiliaryModelRouter({
         pushCandidate(auxRouting.provider, auxRouting.model);
         return candidates;
       }
-      if (!catalogHadAnySuccess || !catalogLoadedForPinned) {
+      // An unavailable directory is inconclusive. A successful listing that
+      // omits the pinned provider is evidence that it has been removed.
+      if (!catalogHadAnySuccess || pinnedModels === null) {
         pushCandidate(auxRouting.provider, auxRouting.model);
       }
       // Fall through to append auto fallbacks so auxiliary tasks keep working if the pinned provider/model was removed.

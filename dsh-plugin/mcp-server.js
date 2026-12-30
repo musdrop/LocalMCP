@@ -3,8 +3,9 @@
 
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 
-export const BRIDGE_VERSION = '0.3.0';
+export const BRIDGE_VERSION = createRequire(import.meta.url)('./package.json').version;
 const PROTOCOL_VERSION = '2025-06-18';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_BODY_BYTES = 4 * 1024 * 1024;

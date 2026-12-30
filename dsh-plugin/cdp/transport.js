@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { extractGeminiChatId } from '../chat-identity.js';
+export { extractGeminiChatId };
 
 export const DEFAULT_CDP_URL = 'http://127.0.0.1:9222';
 export const DEFAULT_DEDICATED_CDP_PORT = 9333;
@@ -17,6 +19,16 @@ export const CDP_WS_CONNECT_TIMEOUT_MS = 30000; // generous for Chrome 136+ "All
 export const CDP_CMD_TIMEOUT_MS = 10000;
 
 const inFlightLaunches = new Map();
+let movingProfile = false;
+let profileGeneration = 0;
+
+// The manual launch button and all implicit launches share this guard.
+export async function withIdleChromeLauncher(move) {
+  if (movingProfile || inFlightLaunches.size) return false;
+  movingProfile = true;
+  try { return await move(); }
+  finally { movingProfile = false; profileGeneration++; }
+}
 
 export function isLoopbackHost(host) {
   const h = String(host || '').toLowerCase();
@@ -179,6 +191,7 @@ export async function launchDedicatedChrome({
   readyTimeoutMs = 10000,
   signal,
 } = {}) {
+  if (movingProfile) throw new Error('正在迁移独立浏览器配置，请稍后再启动。');
   const normalized = normalizeCdpUrl(cdpUrl);
   const existingLock = inFlightLaunches.get(normalized);
   if (existingLock) {
@@ -218,6 +231,7 @@ export async function launchDedicatedChrome({
       `--remote-debugging-port=${port}`,
       '--remote-debugging-address=127.0.0.1',
       `--user-data-dir=${resolvedProfileDir}`,
+      '--disk-cache-size=67108864',
       '--no-first-run',
       '--no-default-browser-check',
       startUrl,
@@ -337,20 +351,6 @@ export function extractGeminiAccountIndex(urlStr) {
   }
 }
 
-export function extractGeminiChatId(urlStr) {
-  if (!isGeminiUrl(urlStr)) return null;
-  try {
-    const u = new URL(urlStr);
-    const appMatch = u.pathname.match(/^\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{4,})(?:\/|$)/);
-    if (appMatch) return `app:${appMatch[1]}`;
-    const gemMatch = u.pathname.match(/^\/(?:u\/\d+\/)?gem\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]{4,})(?:\/|$)/);
-    if (gemMatch) return `gem:${gemMatch[1]}/${gemMatch[2]}`;
-    return null;
-  } catch (_) {
-    return null;
-  }
-}
-
 export function isGeminiBlankAppUrl(urlStr) {
   if (!isGeminiUrl(urlStr)) return false;
   try {
@@ -373,8 +373,9 @@ export function selectMatchingGeminiTab(tabs, binding) {
     if (matches.length === 0) return null;
     const boundAccountIdx = extractGeminiAccountIndex(binding.chatUrl);
     if (boundAccountIdx) {
-      const exactAccount = matches.find((t) => extractGeminiAccountIndex(t.url) === boundAccountIdx);
-      if (exactAccount) return exactAccount;
+      // If the binding explicitly pins a Google account route (/u/N), never
+      // fall back to a tab on another account even when chatId matches.
+      return matches.find((t) => extractGeminiAccountIndex(t.url) === boundAccountIdx) || null;
     }
     return matches[0];
   }
@@ -466,7 +467,7 @@ export function createCdpClient(wsUrl, {
         isOpen() {
           return !closed;
         },
-        send(method, params = {}, sessionId = undefined, { signal: cmdSignal } = {}) {
+        send(method, params = {}, sessionId = undefined, { signal: cmdSignal, timeoutMs: cmdTimeoutOverrideMs } = {}) {
           if (closed) {
             return Promise.reject(new Error('CDP connection is closed'));
           }
@@ -486,11 +487,14 @@ export function createCdpClient(wsUrl, {
             const cleanup = () => {
               if (cmdSignal) cmdSignal.removeEventListener('abort', onCmdAbort);
             };
+            const cmdTimeoutMs = Number.isFinite(cmdTimeoutOverrideMs) && cmdTimeoutOverrideMs > 0
+              ? cmdTimeoutOverrideMs
+              : CDP_CMD_TIMEOUT_MS;
             const timer = setTimeout(() => {
               pending.delete(id);
               cleanup();
               rejCmd(new Error(`CDP command "${method}" timed out`));
-            }, CDP_CMD_TIMEOUT_MS);
+            }, cmdTimeoutMs);
             if (typeof timer.unref === 'function') timer.unref();
             if (cmdSignal) {
               cmdSignal.addEventListener('abort', onCmdAbort, { once: true });
@@ -592,6 +596,7 @@ export async function resolveCdpTransport({
   autoLaunchChrome = process.env.LOCALMCP_CDP_AUTO_LAUNCH !== '0',
   signal,
 } = {}) {
+  const generation = profileGeneration;
   const hasExplicitUrl = Boolean(cdpUrl || process.env.LOCALMCP_CDP_URL);
   const normalized = normalizeCdpUrl(cdpUrl);
   if (normalized.startsWith('ws://') || normalized.startsWith('wss://')) {
@@ -631,6 +636,7 @@ export async function resolveCdpTransport({
     process.env.LOCALMCP_CDP_USE_DEFAULT_CHROME !== '1',
   );
   if (allowDedicatedAuto && findChromeExecutable(chromeBin)) {
+    if (generation !== profileGeneration) throw new Error('独立浏览器配置已变化，请重试。');
     const dedicatedUrl = hasExplicitUrl ? normalized : DEFAULT_DEDICATED_CDP_URL;
     const launched = await launchDedicatedChrome({
       cdpUrl: dedicatedUrl,

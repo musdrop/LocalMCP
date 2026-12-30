@@ -87,7 +87,8 @@ function saveBridgeState(file, data) {
       fs.writeFileSync(file, body, { encoding: 'utf8', mode: 0o600 });
       try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (__) { /* ignore */ }
     }
-  } catch (_) { /* best-effort */ }
+    return true;
+  } catch (_) { return false; }
 }
 
 function maskToken(tok) {
@@ -178,7 +179,7 @@ function projectDshToolToMcp(toolDef) {
 
   const desc = typeof toolDef.description === 'string' ? toolDef.description : '';
   const finalDesc = toolDef.name === 'read_image'
-    ? `${desc ? `${desc}\n\n` : ''}[DSH Gemini Web Visual Delivery Protocol] Gemini Web receives metadata, not inline pixels. Call read_image for each image, then end this turn without guessing. Queued images upload via CDP after the current turn, in order, with a <dsh-image-manifest source="read_image"> path mapping.`
+    ? `${desc ? `${desc}\n\n` : ''}[DSH Gemini Web Visual Delivery Protocol] Gemini Web receives metadata, not inline pixels. End the turn to wait only when the result reports status="queued" (uploaded via CDP after the turn with <dsh-image-manifest source="read_image">). If status="not-queued", it will not auto-upload; continue without waiting.`
     : desc;
 
   return {
@@ -187,6 +188,25 @@ function projectDshToolToMcp(toolDef) {
     inputSchema: injectedSchema,
     annotations: inferAnnotations(toolDef),
   };
+}
+
+function buildImageDeliveryNotice({ queued, position = 0, callId, displayPath }) {
+  const escapedCallId = escapeAttr(callId);
+  const escapedPath = escapeAttr(displayPath || '');
+  if (queued) {
+    return [
+      `<dsh-image-delivery-notice status="queued" queue_position="${position}" delivery_timing="after-current-turn" call_id="${escapedCallId}">`,
+      `path="${escapedPath}"`,
+      `已加入本轮 CDP 上传队列（第 ${position} 张）。请结束本轮且勿猜测内容；本轮结束后将按序上传原图并附带 <dsh-image-manifest source="read_image">。`,
+      '</dsh-image-delivery-notice>',
+    ].join('\n');
+  }
+  return [
+    `<dsh-image-delivery-notice status="not-queued" delivery_timing="none" call_id="${escapedCallId}">`,
+    `path="${escapedPath}"`,
+    '本图片未加入自动上传队列，不会自动上传。无需为此结束回复等待；如需像素内容，请如实说明未收到图像后继续当前任务。',
+    '</dsh-image-delivery-notice>',
+  ].join('\n');
 }
 
 async function convertDshBlocksToMcpContent(blocks, attachmentsSvc, signal) {
@@ -446,8 +466,8 @@ export function createBridgeRuntime(ctx, config = {}) {
     return taken;
   }
 
-  function allocateAlias(info, preferredAlias, excludeSessionId = null) {
-    const taken = collectTakenAliases(excludeSessionId);
+  function allocateAlias(info, preferredAlias, excludeSessionId = null, precomputedTaken = null) {
+    const taken = precomputedTaken || collectTakenAliases(excludeSessionId);
     const shortFallback = `s-${info.sessionId.slice(0, 6).toLowerCase().replace(/[^a-z0-9]/g, '') || 'dsh'}`;
     const rawPref = String(preferredAlias || '').trim();
     let base = rawPref && ALIAS_RE.test(rawPref)
@@ -540,11 +560,33 @@ export function createBridgeRuntime(ctx, config = {}) {
     let changed = false;
     const records = [];
     let bindings = [];
+    let listFailed = false;
     try {
       bindings = bindingStore.list() || [];
     } catch (_) {
       bindings = [];
+      listFailed = true;
     }
+
+    const boundWithUrlIds = new Set();
+    const deletedIds = new Set();
+    let takenAliases = null;
+    const ensureTakenAliases = () => {
+      if (takenAliases) return takenAliases;
+      takenAliases = new Set();
+      for (const [esid, entry] of exposedMap.entries()) {
+        if (entry && entry.alias) takenAliases.add(String(entry.alias).toLowerCase());
+      }
+      for (const entry of bindings) {
+        if (!entry || !entry.sessionId) continue;
+        const esid = String(entry.sessionId);
+        if (deletedIds.has(esid)) continue;
+        if (typeof entry.alias === 'string' && entry.alias.trim()) {
+          takenAliases.add(entry.alias.trim().toLowerCase());
+        }
+      }
+      return takenAliases;
+    };
 
     for (const b of bindings) {
       if (!b || !b.sessionId) continue;
@@ -568,14 +610,22 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
       if (bindingExpireAfterMs > 0 && (now - lastActive) > bindingExpireAfterMs) {
         try {
-          if (bindingStore.delete(sid)) changed = true;
+          if (bindingStore.delete(sid)) {
+            changed = true;
+            deletedIds.add(sid);
+          }
         } catch (_) { /* ignore persistence failure */ }
         continue;
       }
-      if (!agent || !info) continue;
+      // A send fence without an acknowledged chat is not a binding. The
+      // provisional entry owns tool access only while its first turn is alive.
+      if (b.chatUrl) boundWithUrlIds.add(sid);
+      if (!agent || !info || !b.chatUrl) continue;
       let alias = typeof b.alias === 'string' && b.alias.trim() ? b.alias.trim() : '';
       if (!alias) {
-        alias = allocateAlias(info, '', sid);
+        const taken = ensureTakenAliases();
+        alias = allocateAlias(info, '', sid, taken);
+        taken.add(alias.toLowerCase());
         persistedPatch = { ...(persistedPatch || {}), alias };
       }
       let stored = b;
@@ -608,11 +658,13 @@ export function createBridgeRuntime(ctx, config = {}) {
         changed = true;
         continue;
       }
-      let hasBinding = false;
-      try {
-        const b = bindingStore.get(sid);
-        hasBinding = Boolean(b && b.chatUrl);
-      } catch (_) { /* ignore */ }
+      let hasBinding = boundWithUrlIds.has(sid);
+      if (!hasBinding && listFailed) {
+        try {
+          const b = bindingStore.get(sid);
+          hasBinding = Boolean(b && b.chatUrl);
+        } catch (_) { /* ignore */ }
+      }
       if (hasBinding) {
         exposedMap.delete(sid);
         changed = true;
@@ -983,9 +1035,10 @@ export function createBridgeRuntime(ctx, config = {}) {
         );
         // Notify live native replay IMMEDIATELY at t=0ms so DSH renders a live "running" tool card
         // while the MCP tool executes, and updates to "completed" the instant replayPromise resolves.
+        let replayId;
         if (onToolStartedListener) {
           try {
-            onToolStartedListener({
+            replayId = onToolStartedListener({
               sessionId: record.sessionId,
               sessionAlias: record.alias,
               toolName,
@@ -1012,15 +1065,16 @@ export function createBridgeRuntime(ctx, config = {}) {
         // Gemini Web's MCP client drops inline MCP image blocks, so queue the resolved local file
         // on the active CDP turn and notify the model of its exact queue order & delivery timing.
         if (toolName === 'read_image' && !execResult.isError && onImageReadListener) {
+          const rawArgPath = typeof cleanArgs.file_path === 'string' ? cleanArgs.file_path.trim() : '';
+          let resolvedPath = '';
+          let qRes = null;
           try {
             const imgBlock = Array.isArray(execResult.content)
               ? execResult.content.find((b) => b && b.type === 'image' && b.attachment)
               : null;
-            let resolvedPath = '';
             if (imgBlock && attachmentsSvc && typeof attachmentsSvc.imageHostPath === 'function') {
               try { resolvedPath = String(attachmentsSvc.imageHostPath(imgBlock.attachment) || '').trim(); } catch (_) { /* ignore */ }
             }
-            const rawArgPath = typeof cleanArgs.file_path === 'string' ? cleanArgs.file_path.trim() : '';
             if (!resolvedPath && rawArgPath) {
               resolvedPath = path.isAbsolute(rawArgPath)
                 ? rawArgPath
@@ -1028,9 +1082,10 @@ export function createBridgeRuntime(ctx, config = {}) {
             }
             if (resolvedPath) {
               const att = (imgBlock && imgBlock.attachment) || {};
-              const qRes = onImageReadListener({
+              qRes = onImageReadListener({
                 sessionId: record.sessionId,
                 callId,
+                replayId,
                 path: resolvedPath,
                 displayPath: rawArgPath || resolvedPath,
                 name: String(att.name || basenameAny(rawArgPath || resolvedPath) || 'image').trim(),
@@ -1040,19 +1095,19 @@ export function createBridgeRuntime(ctx, config = {}) {
                 bytes: Number.isFinite(att.bytes) ? att.bytes : 0,
                 source: 'read_image',
               });
-              if (qRes && qRes.queued) {
-                mcpContent.push({
-                  type: 'text',
-                  text: [
-                    `<dsh-image-delivery-notice status="queued" queue_position="${qRes.position}" delivery_timing="after-current-turn" call_id="${escapeAttr(callId)}">`,
-                    `path="${escapeAttr(rawArgPath || resolvedPath)}"`,
-                    `说明: MCP 返回值在 Gemini Web 中无法直接呈现像素，本图片已按序加入本轮 CDP 原生上传队列（第 ${qRes.position} 张）。请先结束本轮回复（无需猜测图片内容），本轮结束后桥接器将自动按序上传全部已排队图片并附带 <dsh-image-manifest source="read_image"> 路径映射清单供你继续分析。`,
-                    '</dsh-image-delivery-notice>',
-                  ].join('\n'),
-                });
-              }
             }
-          } catch (_) { /* non-fatal image queue hook */ }
+          } catch (_) {
+            qRes = null;
+          }
+          mcpContent.push({
+            type: 'text',
+            text: buildImageDeliveryNotice({
+              queued: Boolean(qRes && qRes.queued),
+              position: qRes && Number.isFinite(qRes.position) ? qRes.position : 0,
+              callId,
+              displayPath: rawArgPath || resolvedPath,
+            }),
+          });
         }
 
         if (list.length > 1 && !rawTarget) {
@@ -1198,13 +1253,18 @@ export function createBridgeRuntime(ctx, config = {}) {
     }
 
     if (binding && binding.chatUrl) {
-      const patch = { lastActiveAt: now };
+      const patch = {};
+      if (toEpochMs(binding.lastActiveAt) < now) {
+        patch.lastActiveAt = now;
+      }
       let bindingAlias = typeof binding.alias === 'string' && binding.alias.trim() ? binding.alias.trim() : '';
       if (!bindingAlias) {
         bindingAlias = allocateAlias(info, String(alias || '').trim(), sid);
         patch.alias = bindingAlias;
       }
-      try { bindingStore.set(sid, patch); } catch (_) { /* ignore persistence failure */ }
+      if (Object.keys(patch).length > 0) {
+        try { bindingStore.set(sid, patch); } catch (_) { /* ignore persistence failure */ }
+      }
       if (exposedMap.delete(sid)) bumpEpoch();
       const pool = refreshBoundPool();
       const rec = pool.callable.find((r) => r.sessionId === sid);
@@ -1213,7 +1273,7 @@ export function createBridgeRuntime(ctx, config = {}) {
         ...info,
         alias: bindingAlias,
         addedAt: toEpochMs(binding.createdAt) || now,
-        lastActiveAt: now,
+        lastActiveAt: patch.lastActiveAt || toEpochMs(binding.lastActiveAt) || now,
         state: 'active',
         isDefault: false,
         binding: { ...binding, ...patch },
@@ -1261,10 +1321,26 @@ export function createBridgeRuntime(ctx, config = {}) {
 
   function getExposureState(sessionId) {
     const sid = String(sessionId || '').trim();
+    if (!sid) return { state: 'none', alias: '', lastActiveAt: null };
     const pool = refreshBoundPool();
     const rec = pool.callable.find((r) => r.sessionId === sid);
     if (!rec) return { state: 'none', alias: '', lastActiveAt: null };
     return { state: rec.state, alias: rec.alias, lastActiveAt: rec.lastActiveAt };
+  }
+
+  function getExposureStates(snapshot) {
+    const records = snapshot
+      ? [...snapshot.exposedSessions, ...snapshot.dormantSessions]
+      : refreshBoundPool().callable;
+    const map = new Map();
+    for (const rec of records) {
+      map.set(rec.sessionId, {
+        state: rec.state,
+        alias: rec.alias,
+        lastActiveAt: rec.lastActiveAt,
+      });
+    }
+    return map;
   }
 
   function exposeSession(sessionId, { makeDefault = false, alias = '' } = {}) {
@@ -1343,7 +1419,7 @@ export function createBridgeRuntime(ctx, config = {}) {
   function renameSessionAlias(sessionId, rawAlias) {
     const sid = String(sessionId || '').trim();
     if (bindingStore) {
-      throw new Error('工具别名随网页对话绑定自动生成，不支持手动改名；如需更换请点击「新网页对话」重新绑定。');
+      throw new Error('工具别名随网页对话绑定自动生成，不支持手动改名。如需重新绑定，请点击「新开网页对话」。');
     }
     const cleaned = String(rawAlias || '').trim();
     if (!sid || !exposedMap.has(sid)) throw new Error('该会话未接入共享池');
@@ -1380,11 +1456,15 @@ export function createBridgeRuntime(ctx, config = {}) {
   }
 
   function rotateToken() {
-    token = crypto.randomBytes(24).toString('hex');
-    mcpServer.setToken(token);
+    const nextToken = crypto.randomBytes(24).toString('hex');
     if (stateFileRec.file) {
-      saveBridgeState(stateFileRec.file, { token, port: mcpServer.port || port });
+      // Do not claim rotation succeeded if the credential could not be made
+      // durable; otherwise a restart silently invalidates every connector.
+      const saved = saveBridgeState(stateFileRec.file, { token: nextToken, port: mcpServer.port || port });
+      if (!saved) throw new Error('无法持久化新的桥接令牌，已取消轮换，请检查状态目录写权限。');
     }
+    token = nextToken;
+    mcpServer.setToken(token);
     return { token, tokenPreview: maskToken(token), url: mcpServer.url || `http://127.0.0.1:${port}/mcp` };
   }
 
@@ -1429,6 +1509,7 @@ export function createBridgeRuntime(ctx, config = {}) {
     releaseProvisionalSession,
     refreshPool,
     getExposureState,
+    getExposureStates,
     setBindingStore,
     exposeSession,
     removeSession,

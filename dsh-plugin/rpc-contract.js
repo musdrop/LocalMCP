@@ -52,6 +52,9 @@ const REQUEST_VALIDATORS = {
   bindSession(v) {
     checkOptionalString(v, 'sessionId', 'bindSession');
   },
+  refreshCdpModels(v) {
+    checkOptionalString(v, 'sessionId', 'refreshCdpModels');
+  },
   focusCdpTab(v) {
     checkOptionalString(v, 'sessionId', 'focusCdpTab');
   },
@@ -67,13 +70,18 @@ const REQUEST_VALIDATORS = {
   syncCdpSession(v) {
     checkOptionalString(v, 'sessionId', 'syncCdpSession');
     checkOptionalString(v, 'mode', 'syncCdpSession');
+    checkOptionalString(v, 'syncToken', 'syncCdpSession');
+    checkOptionalString(v, 'waitId', 'syncCdpSession');
   },
   updateSettings(v) {
     checkOptionalString(v, 'cdpUrl', 'updateSettings');
     checkOptionalString(v, 'mcpMentionName', 'updateSettings');
     checkOptionalString(v, 'chromeBin', 'updateSettings');
     checkOptionalString(v, 'chromeProfileDir', 'updateSettings');
+    checkOptionalString(v, 'profileMigrationTarget', 'updateSettings');
     checkOptionalNumber(v, 'port', 'updateSettings');
+    checkOptionalNumber(v, 'replyTimeoutMinutes', 'updateSettings');
+    checkOptionalNumber(v, 'postToolTimeoutMinutes', 'updateSettings');
   },
 };
 
@@ -120,7 +128,7 @@ export const BRIDGE_RPC_METHODS = [
   ['rotateToken', false],
   ['clearRecentCalls', false],
   ['launchCdpBrowser', false],
-  ['refreshCdpModels', false],
+  ['refreshCdpModels', true],
   ['focusCdpTab', true],
   ['unbindCdpSession', true],
   ['setAuxRouting', true],

@@ -3,6 +3,7 @@ node_modules/
 *.log
 *.tgz
 coverage/
+/dsh-plugin/docs/AUDIT-*.md
 
 # Environment & secrets
 .env

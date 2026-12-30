@@ -1,225 +1,345 @@
-// Symmetric prompt envelope codec, structured injection formatter, and outbound image extractor.
-// Every injected block uses explicit XML-style tags so LLMs can unambiguously distinguish
-// DSH bridge metadata/injections from human user messages, and stripDshPromptWrappers()
-// symmetrically removes both current XML envelopes and legacy bracket wrappers.
+// Symmetric prompt envelope codec, structured injection formatter, outbound image extractor,
+// and V2 receipt-aware prompt builder.
+//
+// Implementation is modularized across:
+//   - ./messages.js : DSH 0.4 message extraction, source classification, logical turn collection
+//   - ./context.js  : Effective system prompt folding, atomic cross-model sync grouping & receipts
+//   - ./envelope.js : XML envelope formatters, symmetric wrapper stripping, buildGeminiOutboundPrompt
 
-import crypto from 'node:crypto';
 import path from 'node:path';
 
-export const GEMINI_CDP_PROVIDER_ID = 'gemini-web-cdp';
-export const DEFAULT_MCP_MENTION_NAME = 'LocalMCP';
+import {
+  ACTIVE_INJECTION_SOURCE_KINDS,
+  DEFAULT_MCP_MENTION_NAME,
+  GEMINI_CDP_PROVIDER_ID,
+  HUMAN_USER_SOURCE_KINDS,
+  PASSIVE_SOURCE_KINDS,
+  classifyMessageOrigin,
+  clipHeadTail,
+  collectDshConversationTurns,
+  collectSyncableMessages,
+  escapeAttr,
+  escapeXmlTagContent,
+  extractMessageFiles,
+  extractMessageImages,
+  extractMessageText,
+  extractMidTurnInjections,
+  extractPlainTextFromMessage,
+  findLastGenuineUserIndex,
+  formatFileAttachmentTag,
+  formatImageAttachmentTag,
+  hashText,
+  isPassiveSnapshotInjection,
+  isSyntheticSystemUserMessage,
+  isToolContinuationMessages,
+  isWebSyncAssistantMessageId,
+  isWebSyncUserMessageId,
+  normalizeForHash,
+  renderTextWithAttachments,
+  stripDshPromptWrappers,
+} from './messages.js';
 
-export const MAX_PROMPT_CHARS = 28000;
-export const MAX_SYSTEM_CHARS = 10000;
-export const MAX_SYNC_TURNS = 12;
-export const MAX_SYNC_CHARS = 6000;
+import {
+  MAX_PARTIAL_CHUNKS,
+  MAX_PROMPT_CHARS,
+  MAX_RECEIPT_PARTIALS,
+  MAX_RUNTIME_ITEM_CHARS,
+  MAX_SYNC_CHARS,
+  MAX_SYNC_CHECKPOINT_CHARS,
+  MAX_SYNC_TURNS,
+  MAX_SYSTEM_CHARS,
+  buildContextReceipt,
+  buildCrossModelSyncSectionFromGroups,
+  computePartialDeliverySlice,
+  extractEffectiveSystemPrompt,
+  fitRenderedSlice,
+  getItemPartialState,
+  groupMessagesIntoLogicalTurns,
+  isInjectionItemClipped,
+  isInjectionItemConfirmed,
+  isInjectionItemHandled,
+  mergeContextReceipts,
+  readConfirmedContextState,
+  selectUnsyncedGroups,
+} from './context.js';
 
-export function normalizeForHash(text) {
-  return String(text || '').replace(/\s+/g, ' ').trim();
+export {
+  ACTIVE_INJECTION_SOURCE_KINDS,
+  DEFAULT_MCP_MENTION_NAME,
+  GEMINI_CDP_PROVIDER_ID,
+  HUMAN_USER_SOURCE_KINDS,
+  MAX_PARTIAL_CHUNKS,
+  MAX_PROMPT_CHARS,
+  MAX_RECEIPT_PARTIALS,
+  MAX_SYNC_CHARS,
+  MAX_SYNC_CHECKPOINT_CHARS,
+  MAX_SYNC_TURNS,
+  MAX_SYSTEM_CHARS,
+  PASSIVE_SOURCE_KINDS,
+  classifyMessageOrigin,
+  clipHeadTail,
+  collectDshConversationTurns,
+  collectSyncableMessages,
+  computePartialDeliverySlice,
+  escapeXmlTagContent,
+  extractEffectiveSystemPrompt,
+  extractMessageFiles,
+  extractMessageImages,
+  extractMessageText,
+  extractMidTurnInjections,
+  extractPlainTextFromMessage,
+  findLastGenuineUserIndex,
+  formatFileAttachmentTag,
+  formatImageAttachmentTag,
+  getItemPartialState,
+  groupMessagesIntoLogicalTurns,
+  hashText,
+  isInjectionItemClipped,
+  isInjectionItemConfirmed,
+  isInjectionItemHandled,
+  isPassiveSnapshotInjection,
+  isSyntheticSystemUserMessage,
+  isToolContinuationMessages,
+  isWebSyncAssistantMessageId,
+  isWebSyncUserMessageId,
+  mergeContextReceipts,
+  normalizeForHash,
+  readConfirmedContextState,
+  renderTextWithAttachments,
+  selectUnsyncedGroups,
+  stripDshPromptWrappers,
+};
+
+export function buildFollowupEnvelope(receipt, items) {
+  const prev = receipt && typeof receipt === 'object' ? receipt : {};
+  const list = Array.isArray(items) ? items : [];
+  const confirmedState = readConfirmedContextState({ contextReceipt: prev });
+  const formatted = formatQueuedInjectionsResult(list, { confirmedState });
+  const humanIds = list.filter((item) => item && item.isHumanUser).map((item) => item.id).filter(Boolean);
+  const fullTargetIds = formatted.fullIds.filter((id) => humanIds.includes(id));
+  const contextReceipt = mergeContextReceipts(prev, {
+    ...prev,
+    deliveryKind: humanIds.length ? 'user' : prev.deliveryKind,
+    includedMessageIds: [...(Array.isArray(prev.includedMessageIds) ? prev.includedMessageIds : []), ...formatted.fullIds],
+    targetMessageIds: [...(Array.isArray(prev.targetMessageIds) ? prev.targetMessageIds : []), ...fullTargetIds],
+    injectionIncludedMessageIds: [...(Array.isArray(prev.injectionIncludedMessageIds) ? prev.injectionIncludedMessageIds : []), ...formatted.fullIds],
+    clippedInjectionMessageIds: [...(Array.isArray(prev.clippedInjectionMessageIds) ? prev.clippedInjectionMessageIds : []), ...formatted.exhaustedIds],
+    partialInjections: formatted.partialEntries,
+    completedPartialIds: formatted.completedIds,
+    completedPartialHashes: formatted.completedHashes,
+    deliveredContextHashes: [...(Array.isArray(prev.deliveredContextHashes) ? prev.deliveredContextHashes : []), ...formatted.fullHashes],
+    clippedContextHashes: [...(Array.isArray(prev.clippedContextHashes) ? prev.clippedContextHashes : []), ...formatted.exhaustedHashes],
+    injectionClipped: Boolean(formatted.hasClipped),
+    injectionShed: false,
+  });
+  return { promptText: formatted.text, contextReceipt };
 }
 
-export function hashText(text) {
-  const s = String(text || '').trim();
-  if (!s) return '';
-  return crypto.createHash('sha256').update(s).digest('hex').slice(0, 16);
+function isHumanSteeringItem(it) {
+  return Boolean(it && (it.kind === 'steering' || it.kind === 'user-question-reply' || it.isHumanUser === true));
 }
 
-function escapeAttr(val) {
-  return String(val || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function itemContentHash(it) {
+  if (!it) return '';
+  if (typeof it.hash === 'string' && it.hash) return it.hash;
+  if (typeof it.contentHash === 'string' && it.contentHash) return it.contentHash;
+  return hashText(normalizeForHash(it.plainText || it.text || ''));
 }
 
-export function escapeXmlTagContent(text) {
-  return String(text || '').replace(/<\/(dsh-[a-z0-9_-]*)/gi, '&lt;/$1');
+/**
+ * Render mid-turn runtime context injections (subagent messages, developer/system notices,
+ * passive snapshots, steering) and return exact full / partial / exhausted IDs and hashes.
+ *
+ * When a non-human item exceeds `maxItemChars`, emits head+tail on turn 1 and records a
+ * compact `{ id?, hash, total, next, end, steps }` range cursor (zero raw text) so the
+ * next turn genuinely delivers the missing middle segment (bounded at `MAX_PARTIAL_CHUNKS`).
+ * Real user steering (`kind === 'steering'` or `'user-question-reply'`) is never clipped.
+ */
+export function formatQueuedInjectionsResult(items = [], options = {}) {
+  const { maxItemChars = MAX_RUNTIME_ITEM_CHARS, budget = MAX_PROMPT_CHARS } = options;
+  const render = cap => renderInjections(items, { ...options, maxItemChars: cap });
+  const result = render(maxItemChars);
+  if (result.text.length <= budget || options.allowItemClip === false || !items.some(it => it && !isHumanSteeringItem(it))) return result;
+  // If even the smallest excerpt cannot fit, let the caller defer the group
+  // or reject the request. In particular, never trim real user steering.
+  return fitRenderedSlice(121, Math.min(maxItemChars - 1, budget), render, trial => trial.text.length <= budget) || result;
 }
 
-function escapeRegex(str) {
-  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function resolveAttachmentMeta(kind, attachment, resolveAttachmentPath) {
-  if (!attachment || typeof attachment !== 'object') return null;
-  const name = String(attachment.name || attachment.attachmentId || kind).trim();
-  let hostPath = '';
-  try {
-    if (typeof resolveAttachmentPath === 'function') {
-      hostPath = String(resolveAttachmentPath(kind, attachment) || '').trim();
-    }
-  } catch (_) { /* ignore */ }
-  if (!hostPath && typeof attachment.hostPath === 'string') {
-    hostPath = attachment.hostPath.trim();
-  }
-  const mimeType = String(attachment.mediaType || attachment.mimeType || (kind === 'image' ? 'image/png' : 'application/octet-stream')).trim();
-  const width = Number.isFinite(attachment.width) ? attachment.width : 0;
-  const height = Number.isFinite(attachment.height) ? attachment.height : 0;
-  const bytes = Number.isFinite(attachment.bytes) ? attachment.bytes : 0;
-  return { name, hostPath, mimeType, width, height, bytes, attachmentId: String(attachment.attachmentId || '') };
-}
-
-export function extractMessageImages(msg, { resolveAttachmentPath = null } = {}) {
-  if (!msg || !Array.isArray(msg.content)) return [];
-  const images = [];
-  for (const block of msg.content) {
-    if (!block || typeof block !== 'object' || block.type !== 'image' || !block.attachment) continue;
-    const meta = resolveAttachmentMeta('image', block.attachment, resolveAttachmentPath);
-    if (meta) images.push(meta);
-  }
-  return images;
-}
-
-export function extractMessageText(msg, { resolveAttachmentPath = null, sessionAlias = '', omitNativeImageHints = false } = {}) {
-  if (!msg) return '';
-  if (typeof msg.content === 'string') return msg.content.trim();
-  if (!Array.isArray(msg.content)) return '';
-  const parts = [];
-  const sessArg = sessionAlias ? `, dsh_session=${JSON.stringify(String(sessionAlias))}` : '';
-  for (const block of msg.content) {
-    if (!block || typeof block !== 'object') continue;
-    if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-      parts.push(block.text.trim());
-    } else if (block.type === 'tool-call' && typeof block.name === 'string') {
-      const rawArgs = typeof block.arguments === 'string' ? block.arguments : '';
-      const shortArgs = rawArgs.length > 240 ? `${rawArgs.slice(0, 240)}…` : rawArgs;
-      parts.push(`[tool-call name="${escapeAttr(block.name)}" args=${escapeAttr(JSON.stringify(shortArgs))}]`);
-    } else if (block.type === 'file' && block.attachment) {
-      const meta = resolveAttachmentMeta('file', block.attachment, resolveAttachmentPath);
-      if (meta && meta.hostPath) {
-        parts.push(`<dsh-file-attachment name="${escapeAttr(meta.name)}" path="${escapeAttr(meta.hostPath)}" hint="read(file_path=${escapeAttr(JSON.stringify(meta.hostPath))}${escapeAttr(sessArg)})" />`);
-      } else {
-        parts.push(`<dsh-file-attachment name="${escapeAttr((meta && meta.name) || 'file')}" />`);
-      }
-    } else if (block.type === 'image' && block.attachment) {
-      if (omitNativeImageHints) continue;
-      const meta = resolveAttachmentMeta('image', block.attachment, resolveAttachmentPath);
-      const dims = (meta && meta.width && meta.height) ? ` size="${escapeAttr(`${meta.width}x${meta.height}`)}"` : '';
-      if (meta && meta.hostPath) {
-        parts.push(`<dsh-image-attachment name="${escapeAttr(meta.name)}"${dims} mime="${escapeAttr(meta.mimeType)}" path="${escapeAttr(meta.hostPath)}" />`);
-      } else {
-        parts.push(`<dsh-image-attachment name="${escapeAttr((meta && meta.name) || 'image')}"${dims} />`);
-      }
-    }
-  }
-  return parts.join('\n').trim();
-}
-
-export function clipHeadTail(text, maxChars) {
-  const s = String(text || '').trim();
-  if (!s || maxChars <= 0) return '';
-  if (s.length <= maxChars) return s;
-  if (maxChars < 80) return s.slice(0, maxChars);
-  const headLen = Math.floor(maxChars * 0.65);
-  const tailLen = Math.max(0, maxChars - headLen - 48);
-  return `${s.slice(0, headLen)}\n\n...[truncated: ${s.length} chars total]...\n\n${s.slice(s.length - tailLen)}`;
-}
-
-export function collectSyncableMessages(messages, options = {}) {
-  const turns = [];
-  for (const m of Array.isArray(messages) ? messages : []) {
-    if (!m || !['user', 'assistant', 'developer', 'system', 'tool'].includes(m.role)) continue;
-    const images = m.role === 'user' ? extractMessageImages(m, options) : [];
-    const text = extractMessageText(m, options);
-    if (!text && images.length === 0) continue;
-    const provider = (m.source && typeof m.source.provider === 'string') ? m.source.provider : '';
-    const toolCallId = String(m.toolCallId || (m.source && m.source.callId) || '');
-    turns.push({ role: m.role, text, images, provider, toolCallId });
-  }
-  return turns;
-}
-
-export function isSyntheticSystemUserMessage(text) {
-  const s = String(text || '').trim();
-  if (!s) return true;
-  const stripped = s
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
-    .replace(/^\[model changed:[^\]]*\]\s*/gim, '')
-    .replace(/^time-context\b[\s\S]*$/i, '')
-    .replace(/^Time sampled while preparing turn\b[\s\S]*$/i, '')
-    .trim();
-  return stripped.length === 0;
-}
-
-const ACTIVE_REMINDER_RE = /<skill_content\b|subagent|子代理|Agent\s+\S+\s+sent\s+a\s+message|defer(?:red)?\s+notice|task\s+notification|background\s+job|job\s+finished|scheduled\s+task/i;
-const PASSIVE_SNAPSHOT_RE = /time[\s-]context|time\s+sampled|browser\s+time\s+zone|elapsed\s+since|current\s+working\s+directory|current\s+dsh\s+file\s+policy|current\s+deepseek\s+harness|current\s+model|model\s+changed|timeline\s+delegation|available_skills|session\s+snapshot|setting\s+snapshot|environment\s+snapshot/i;
-
-export function isPassiveSnapshotInjection(text) {
-  const s = String(text || '').trim();
-  if (!s) return true;
-  const blocks = [];
-  const remainder = s
-    .replace(/<system-reminder>([\s\S]*?)<\/system-reminder>/gi, (_, inner) => {
-      blocks.push(String(inner || '').trim());
-      return '';
-    })
-    .replace(/^\[model changed:[^\]]*\]\s*/gim, () => {
-      blocks.push('model changed');
-      return '';
-    })
-    .replace(/^time-context\b[\s\S]*$/i, (m) => {
-      blocks.push(m.trim());
-      return '';
-    })
-    .replace(/^Time sampled while preparing turn\b[\s\S]*$/i, (m) => {
-      blocks.push(m.trim());
-      return '';
-    })
-    .trim();
-  if (remainder.length > 0) return false;
-  if (blocks.length === 0) return false;
-  for (const b of blocks) {
-    if (!b) continue;
-    if (ACTIVE_REMINDER_RE.test(b)) return false;
-    if (!PASSIVE_SNAPSHOT_RE.test(b)) return false;
-  }
-  return true;
-}
-
-export function extractMidTurnInjections(messages, fromIndex = 0, seenHashes = null) {
-  const list = Array.isArray(messages) ? messages : [];
-  const start = Math.max(0, Number(fromIndex) || 0);
-  const active = [];
-  const passive = [];
-  for (let i = start; i < list.length; i += 1) {
-    const m = list[i];
-    if (!m || !['developer', 'system', 'user'].includes(m.role)) continue;
-    const text = extractMessageText(m);
-    if (!text) continue;
-    const h = hashText(normalizeForHash(text));
-    if (seenHashes && h) {
-      if (seenHashes.has(h)) continue;
-      seenHashes.add(h);
-    }
-    const isPassive = isPassiveSnapshotInjection(text);
-    const entry = {
-      role: m.role,
-      kind: (m.role === 'user' && !isPassive) ? 'steering' : 'context',
-      text,
-      hash: h,
-      isPassive,
+function renderInjections(items, {
+  maxItemChars,
+  allowItemClip = true,
+  quietWithUser = false,
+  sessionAlias = '',
+  confirmedState = null,
+} = {}) {
+  const list = Array.isArray(items) ? items.filter((it) => it && (it.text || it.plainText || (Array.isArray(it.files) && it.files.length > 0) || (Array.isArray(it.images) && it.images.length > 0))) : [];
+  if (list.length === 0) {
+    return {
+      text: '',
+      fullIds: [],
+      clippedIds: [],
+      exhaustedIds: [],
+      fullHashes: [],
+      clippedHashes: [],
+      exhaustedHashes: [],
+      partialEntries: [],
+      completedIds: [],
+      completedHashes: [],
+      hasClipped: false,
     };
-    if (isPassive) passive.push(entry);
-    else active.push(entry);
   }
-  return { active, passive };
+
+  const hasHumanSteering = list.some(isHumanSteeringItem);
+  const allHumanSteering = list.every(isHumanSteeringItem);
+  const allPassive = list.every((it) => !isHumanSteeringItem(it) && it.isPassive === true);
+  const nonUserAttr = allHumanSteering ? 'false' : 'true';
+  const originAttr = allHumanSteering ? 'dsh-user-steering' : 'dsh-runtime';
+
+  const fullIds = [];
+  const clippedIds = [];
+  const exhaustedIds = [];
+  const fullHashes = [];
+  const clippedHashes = [];
+  const exhaustedHashes = [];
+  const partialEntries = [];
+  const completedIds = [];
+  const completedHashes = [];
+  let hasClipped = false;
+
+  const body = list.map((it, idx) => {
+    const role = it.role || 'system';
+    const kind = it.kind || 'context';
+    const isHumanItem = isHumanSteeringItem(it);
+    const id = typeof it.id === 'string' ? it.id.trim() : '';
+    const h = itemContentHash(it);
+    const prevPartial = (!isHumanItem && confirmedState) ? getItemPartialState(it, confirmedState) : null;
+    const shouldClipCap = (allowItemClip && !isHumanItem && maxItemChars > 0) ? maxItemChars : 0;
+
+    let sliceMeta = null;
+    const { rendered, clipped } = renderTextWithAttachments(it, {
+      sessionAlias,
+      maxTextChars: shouldClipCap,
+      clipFn: (prose, cap) => {
+        sliceMeta = computePartialDeliverySlice(prose, cap, prevPartial, { id, hash: h });
+        return sliceMeta.text;
+      },
+    });
+    // Also handle continuation when the message is resuming a previous partial whose
+    // remaining middle fits inside `maxItemChars` (so `prose.length > cap` would be false
+    // unless we check `prevPartial` directly).
+    let finalRendered = rendered;
+    let isContinuation = false;
+    let isComplete = true;
+    let isClipped = clipped;
+    let isExhausted = false;
+    let nextPartial = null;
+
+    if (prevPartial && !sliceMeta) {
+      const hasStructuredAttachments = Array.isArray(it.files) || Array.isArray(it.images);
+      const hasPlainText = typeof it.plainText === 'string';
+      const rawProse = ((hasPlainText || hasStructuredAttachments)
+        ? String(hasPlainText ? it.plainText : '')
+        : String(it.text || '')).trim();
+      const cont = computePartialDeliverySlice(rawProse, shouldClipCap || MAX_RUNTIME_ITEM_CHARS, prevPartial, { id, hash: h });
+      if (cont.isContinuation) {
+        finalRendered = escapeXmlTagContent(cont.text);
+        isContinuation = true;
+        isComplete = cont.isComplete;
+        isClipped = cont.clipped;
+        isExhausted = cont.exhausted;
+        nextPartial = cont.nextPartial;
+      }
+    } else if (sliceMeta) {
+      isContinuation = sliceMeta.isContinuation;
+      isComplete = sliceMeta.isComplete;
+      isClipped = sliceMeta.clipped;
+      isExhausted = sliceMeta.exhausted;
+      nextPartial = sliceMeta.nextPartial;
+    }
+
+    if (isComplete) {
+      if (id) {
+        fullIds.push(id);
+        if (isContinuation) completedIds.push(id);
+      }
+      if (h) {
+        fullHashes.push(h);
+        if (isContinuation) completedHashes.push(h);
+      }
+    } else {
+      hasClipped = true;
+      if (id) clippedIds.push(id);
+      if (h) clippedHashes.push(h);
+      if (nextPartial) {
+        partialEntries.push(nextPartial);
+      } else if (isExhausted) {
+        if (id) {
+          exhaustedIds.push(id);
+          completedIds.push(id);
+        }
+        if (h) {
+          exhaustedHashes.push(h);
+          completedHashes.push(h);
+        }
+      }
+    }
+
+    const attrs = [
+      `index="${idx + 1}"`,
+      `role="${escapeAttr(role)}"`,
+      `kind="${escapeAttr(kind)}"`,
+    ];
+    if (it.sourceKind) attrs.push(`source="${escapeAttr(it.sourceKind)}"`);
+    if (id) attrs.push(`id="${escapeAttr(id)}"`);
+    if (hasHumanSteering && !allHumanSteering) {
+      attrs.push(`non_user="${isHumanItem ? 'false' : 'true'}"`);
+    }
+    if (isContinuation) attrs.push('continuation="true"');
+    if (isClipped) attrs.push('clipped="true"');
+    return `<item ${attrs.join(' ')}>\n${finalRendered}\n</item>`;
+  }).join('\n');
+
+  let headerNote;
+  if (allHumanSteering) {
+    headerNote = '说明: 以下为用户追加的补充输入，请优先结合处理；勿将标签或计数作为回答主题。';
+  } else if (hasHumanSteering) {
+    headerNote = '说明: 以下条目混有用户追加输入（non_user="false"）与运行通知/背景信息（non_user="true"，并非用户本人新输入的普通对话）。请优先回应用户追加输入，背景条目仅作静默参考，勿将标签或计数作为回答主题。';
+  } else if (allPassive) {
+    headerNote = quietWithUser
+      ? '说明: 以下条目为附带于本轮用户提问之前的静默背景快照，并非用户本人新输入的普通对话，仅作参考，请直接回应下方用户提问，勿讨论标签或计数。'
+      : '说明: 以下条目为静默背景上下文快照，并非用户本人新输入的普通对话，仅作参考，勿将标签或计数作为回答主题。';
+  } else {
+    headerNote = quietWithUser
+      ? '说明: 以下条目为附带于本轮用户提问之前的 DSH 运行时通知/插件或子代理消息，并非用户本人新输入的普通对话。请结合任务静默参考，并以下方用户提问为主，勿将标签或计数作为回答主题。'
+      : '说明: 以下条目为 DSH 运行时通知/插件或子代理消息，并非用户本人新输入的普通对话。请结合内容静默处理或回应，勿将标签或计数作为回答主题。';
+  }
+
+  return {
+    text: [
+      `<dsh-runtime-injection origin="${originAttr}" non_user="${nonUserAttr}" count="${list.length}">`,
+      headerNote,
+      body,
+      '</dsh-runtime-injection>',
+    ].join('\n'),
+    fullIds,
+    clippedIds,
+    exhaustedIds,
+    fullHashes,
+    clippedHashes,
+    exhaustedHashes,
+    partialEntries,
+    completedIds,
+    completedHashes,
+    hasClipped,
+  };
 }
 
 /**
  * Standardized structured envelope for mid-turn runtime context injections
  * (subagent messages, developer/system notices, passive snapshots, steering).
  */
-export function formatQueuedInjectionsPrompt(items = []) {
-  const list = Array.isArray(items) ? items.filter((it) => it && it.text) : [];
-  if (list.length === 0) return '';
-  const body = list.map((it, idx) => {
-    const role = it.role || 'system';
-    const kind = it.kind || 'context';
-    const clipped = it.text.length > 6000 ? clipHeadTail(it.text, 6000) : it.text;
-    return `<item index="${idx + 1}" role="${escapeAttr(role)}" kind="${escapeAttr(kind)}">\n${escapeXmlTagContent(clipped)}\n</item>`;
-  }).join('\n');
-  return [
-    `<dsh-runtime-injection origin="dsh-runtime" non_user="true" count="${list.length}">`,
-    '说明: 以下条目由 DSH 系统/插件/子代理通信机制在会话过程中自动注入并队列补发，并非用户本人新输入的普通对话。请结合内容继续处理或回应。',
-    body,
-    '</dsh-runtime-injection>',
-  ].join('\n');
+export function formatQueuedInjectionsPrompt(items = [], opts = {}) {
+  return formatQueuedInjectionsResult(items, opts).text;
 }
 
 /**
@@ -230,11 +350,12 @@ export function formatImageDeliveryManifest(images = [], {
   source = 'read_image',
   delivery = 'cdp-native-upload',
   nonUser = source === 'read_image',
+  offset = 0,
 } = {}) {
   const list = Array.isArray(images) ? images.filter(Boolean) : [];
   if (list.length === 0) return '';
   const lines = list.map((img, idx) => {
-    const order = idx + 1;
+    const order = offset + idx + 1;
     const p = String(img.path || img.hostPath || '').trim();
     const name = String(img.name || (p ? path.basename(p) : `image-${order}`)).trim();
     const fields = [
@@ -272,84 +393,65 @@ export function formatImageDeliveryManifest(images = [], {
   ].join('\n');
 }
 
-export function stripDshPromptWrappers(rawText, { mcpMentionName = DEFAULT_MCP_MENTION_NAME } = {}) {
-  let s = String(rawText || '').trim();
-  if (!s) return '';
-  const cleanMention = String(mcpMentionName || '').trim().replace(/^@+/, '');
-  if (cleanMention) {
-    const mentionRe = new RegExp(`^@${escapeRegex(cleanMention)}(?=\\s|$)\\s*`, 'iu');
-    s = s.replace(mentionRe, '');
-  }
-  // Current standardized XML envelopes & attachment markers
-  s = s.replace(/<dsh-session-binding\b[^>]*>[\s\S]*?<\/dsh-session-binding>\s*/gu, '');
-  s = s.replace(/<dsh-system-context\b[^>]*>[\s\S]*?<\/dsh-system-context>\s*/gu, '');
-  s = s.replace(/<dsh-cross-model-sync\b[^>]*>[\s\S]*?<\/dsh-cross-model-sync>\s*/gu, '');
-  s = s.replace(/<dsh-runtime-injection\b[^>]*>[\s\S]*?<\/dsh-runtime-injection>\s*/gu, '');
-  s = s.replace(/<dsh-image-manifest\b[^>]*>[\s\S]*?<\/dsh-image-manifest>\s*/gu, '');
-  s = s.replace(/<dsh-file-attachment\b[^>]*\/?>\s*/gu, '');
-  s = s.replace(/<dsh-image-attachment\b[^>]*\/?>\s*/gu, '');
-  // Legacy bracket wrappers (retained for backward compatibility with existing Gemini Web history)
-  s = s.replace(/^\[DSH 会话绑定:[^\n]*\]\s*/u, '');
-  s = s.replace(/\[DSH 系统上下文(?:更新)?\][\s\S]*?\[DSH 系统上下文(?:更新)?结束\]\s*/gu, '');
-  s = s.replace(/\[此前在其他模型中产生的上下文同步\][\s\S]*?\[上下文同步结束\]\s*/gu, '');
-  s = s.replace(/\[DSH 会话过程上下文注入[\s\S]*?\[DSH 会话过程上下文注入结束\]\s*/gu, '');
-  return s.trim();
+function toInjectionItem(t) {
+  const isHuman = Boolean(t.isHumanUser);
+  const kind = isHuman
+    ? (t.sourceKind === 'user-question-reply' ? 'user-question-reply' : 'steering')
+    : ((t.classification && t.classification.injectionKind) || t.injectionKind || 'context');
+  return {
+    id: t.id || '',
+    role: t.role,
+    kind,
+    sourceKind: t.sourceKind || '',
+    sourceForm: t.sourceForm || '',
+    text: t.text,
+    ...(typeof t.plainText === 'string' ? { plainText: t.plainText } : {}),
+    ...(Array.isArray(t.files) && t.files.length > 0 ? { files: t.files } : {}),
+    ...(Array.isArray(t.images) && t.images.length > 0 ? { images: t.images } : {}),
+    hash: t.contentHash || hashText(normalizeForHash(t.plainText || t.text)),
+    isHumanUser: isHuman,
+    isPassive: Boolean(t.isPassive),
+  };
 }
 
-export function isToolContinuationMessages(messages, activeTurn = null) {
-  const list = Array.isArray(messages) ? messages : [];
-  if (activeTurn && activeTurn.emittedToolCallIds && activeTurn.emittedToolCallIds.size > 0) {
-    const start = Math.max(0, Number(activeTurn.lastObservedMsgCount) || 0);
-    for (let i = list.length - 1; i >= start; i -= 1) {
-      const m = list[i];
-      if (!m || m.role !== 'tool') continue;
-      const cid = String(m.toolCallId || (m.source && m.source.callId) || '');
-      if (cid && activeTurn.emittedToolCallIds.has(cid)) {
-        return true;
-      }
+function renderPendingUserSection(userTurns, { sessionAlias = '' } = {}) {
+  if (!Array.isArray(userTurns) || userTurns.length === 0) return '';
+  const renderOne = (t) => renderTextWithAttachments(t, {
+    sessionAlias,
+    omitNativeImageHints: true,
+  }).rendered;
+  if (userTurns.length === 1) {
+    return renderOne(userTurns[0]);
+  }
+  const parts = [];
+  for (let i = 0; i < userTurns.length; i += 1) {
+    const t = userTurns[i];
+    if (!t) continue;
+    const body = renderOne(t);
+    if (!body) continue;
+    if (i === 0) {
+      parts.push(body);
+    } else {
+      const idAttr = t.id ? ` id="${escapeAttr(t.id)}"` : '';
+      const kind = t.sourceKind === 'user-question-reply' ? 'user-question-reply' : 'steering';
+      parts.push(`<dsh-user-steering kind="${kind}"${idAttr}>\n${body}\n</dsh-user-steering>`);
     }
   }
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    const m = list[i];
-    if (!m) continue;
-    if (m.role === 'developer' || m.role === 'system') continue;
-    if (m.role === 'user' && isSyntheticSystemUserMessage(extractMessageText(m))) continue;
-    return m.role === 'tool';
+  return parts.join('\n\n');
+}
+
+function isPreviousUserAlreadySynced(lastUserTurn, lastAssistantTurn, confirmedState, binding) {
+  if (!lastUserTurn) return false;
+  if (lastAssistantTurn && lastAssistantTurn.provider === GEMINI_CDP_PROVIDER_ID) return true;
+  if (lastUserTurn.id && confirmedState.confirmedMessageIds.has(lastUserTurn.id)) return true;
+  if (lastAssistantTurn && lastAssistantTurn.id && confirmedState.confirmedMessageIds.has(lastAssistantTurn.id)) return true;
+  if (lastUserTurn.contentHash && lastAssistantTurn && lastAssistantTurn.contentHash) {
+    const pairKey = `${lastUserTurn.contentHash}:${lastAssistantTurn.contentHash}`;
+    if (confirmedState.confirmedPairHashes.has(pairKey)) return true;
   }
+  // Presence of an assistant reply from another local model does NOT prove
+  // this user turn was ever delivered to the bound Gemini Web chat.
   return false;
-}
-
-export function findLastGenuineUserIndex(turns) {
-  let fallbackIdx = -1;
-  for (let i = turns.length - 1; i >= 0; i -= 1) {
-    if (turns[i].role !== 'user') continue;
-    if (fallbackIdx === -1) fallbackIdx = i;
-    const hasImages = Array.isArray(turns[i].images) && turns[i].images.length > 0;
-    if (hasImages || !isSyntheticSystemUserMessage(turns[i].text)) {
-      return i;
-    }
-  }
-  return fallbackIdx;
-}
-
-function buildCrossModelSyncSection(unsyncedList, charBudget = MAX_SYNC_CHARS) {
-  if (!Array.isArray(unsyncedList) || unsyncedList.length === 0 || charBudget <= 0) return '';
-  const unsynced = unsyncedList.slice(-MAX_SYNC_TURNS);
-  const keptLines = [];
-  let used = 0;
-  for (let i = unsynced.length - 1; i >= 0; i -= 1) {
-    const t = unsynced[i];
-    const clipped = t.text.length > 800 ? `${t.text.slice(0, 800)}…` : t.text;
-    const line = `<turn role="${escapeAttr(t.role)}">${escapeXmlTagContent(clipped)}</turn>`;
-    if (used + line.length > charBudget) {
-      if (keptLines.length === 0) break;
-      break;
-    }
-    keptLines.unshift(line);
-    used += line.length;
-  }
-  if (keptLines.length === 0) return '';
-  return `<dsh-cross-model-sync count="${keptLines.length}">\n${keptLines.join('\n')}\n</dsh-cross-model-sync>`;
 }
 
 export function buildGeminiOutboundPrompt({
@@ -362,13 +464,19 @@ export function buildGeminiOutboundPrompt({
   mcpMentionName = DEFAULT_MCP_MENTION_NAME,
   queuedPassiveInjections = [],
   resolveAttachmentPath = null,
+  allowUserTruncation = false,
 } = {}) {
+  const targetAlias = sessionAlias || sessionId;
+  const effectiveSystem = extractEffectiveSystemPrompt({ system, messages });
   const turns = collectSyncableMessages(messages, {
     resolveAttachmentPath,
-    sessionAlias: sessionAlias || sessionId,
+    sessionAlias: targetAlias,
     omitNativeImageHints: true,
+    mcpMentionName,
   });
 
+  const isFirstBoundMessage = !binding || !binding.chatUrl;
+  const confirmedState = readConfirmedContextState(binding);
   const lastUserIdx = findLastGenuineUserIndex(turns);
   let lastAssistantIdx = -1;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
@@ -378,53 +486,130 @@ export function buildGeminiOutboundPrompt({
     }
   }
 
-  let latestUserText = '';
+  const filterUnconfirmedInjections = (items) => (
+    isFirstBoundMessage
+      ? items
+      : items.filter((it) => !isInjectionItemHandled(it, confirmedState))
+  );
+
+  // Classify post-assistant messages (skip system prompt messages folded into system slot)
+  const postAssistantTurns = lastAssistantIdx >= 0
+    ? turns.slice(lastAssistantIdx + 1).filter(
+        (t) => !(t.role === 'system' && effectiveSystem.consumedRawIndices.has(t.rawIndex)),
+      )
+    : [];
+  const postAssistantHumanUsers = postAssistantTurns.filter((t) => t.role === 'user' && t.isHumanUser);
+  const postAssistantInjections = postAssistantTurns.filter(
+    (t) => (t.role === 'developer' || t.role === 'system' || (t.role === 'user' && !t.isHumanUser)),
+  );
+  const normalizedQueued = filterUnconfirmedInjections(
+    (Array.isArray(queuedPassiveInjections) ? queuedPassiveInjections : []).filter((it) => it && (it.text || it.plainText)),
+  );
+
+  let deliveryKind = 'user';
+  let latestUserSection = '';
   let outboundImages = [];
   let priorTurns = [];
-  let trailingContextTurns = [];
-  const postAssistantInjections = lastAssistantIdx >= 0
-    ? turns.slice(lastAssistantIdx + 1).filter((t) => t.role === 'developer' || t.role === 'system' || t.role === 'user')
-    : [];
+  let trailingInjections = [];
+  let targetMessageIds = [];
+  let targetInjections = [];
 
-  if (lastUserIdx !== -1 && lastUserIdx > lastAssistantIdx) {
-    latestUserText = turns[lastUserIdx].text;
-    outboundImages = Array.isArray(turns[lastUserIdx].images) ? turns[lastUserIdx].images : [];
-    priorTurns = turns.slice(0, lastUserIdx);
-    trailingContextTurns = turns.slice(lastUserIdx + 1).filter((t) => t.role === 'developer' || t.role === 'system');
-  } else if (postAssistantInjections.length > 0) {
-    priorTurns = turns.slice(0, lastAssistantIdx + 1);
-    latestUserText = formatQueuedInjectionsPrompt(postAssistantInjections.map((t) => ({
-      role: t.role,
-      kind: (t.role === 'user' && !isPassiveSnapshotInjection(t.text)) ? 'steering' : 'context',
-      text: t.text,
-    })));
+  const selectInjectionDelivery = (basePriorTurns, rawPostInjections) => {
+    const injItems = filterUnconfirmedInjections([
+      ...normalizedQueued,
+      ...rawPostInjections.map(toInjectionItem),
+    ]);
+    if (injItems.length === 0) {
+      throw new Error('No unconfirmed user message or runtime injection to deliver; refusing to resend.');
+    }
+    const activeItems = injItems.filter((it) => !it.isPassive);
+    targetInjections = activeItems.length > 0 ? activeItems : injItems;
+    deliveryKind = 'injection';
+    priorTurns = basePriorTurns;
+    targetMessageIds = targetInjections.map((it) => it.id).filter(Boolean);
+  };
+
+  if (postAssistantHumanUsers.length > 0 || (lastAssistantIdx === -1 && lastUserIdx !== -1 && turns[lastUserIdx].isHumanUser)) {
+    // Normal human user turn (possibly with multiple unconfirmed steering appends after last assistant)
+    const candidateUsers = lastAssistantIdx >= 0
+      ? postAssistantHumanUsers
+      : turns.filter((t) => t.role === 'user' && t.isHumanUser);
+
+    // On a new binding, all candidate users in this window are unsent to the new chat;
+    // on an existing binding, never fall back to resending already-confirmed user IDs.
+    const unconfirmedUsers = isFirstBoundMessage
+      ? candidateUsers
+      : candidateUsers.filter((t) => !(t.id && confirmedState.confirmedMessageIds.has(t.id)));
+
+    if (unconfirmedUsers.length === 0) {
+      const lastConfirmedIdx = turns.indexOf(candidateUsers[candidateUsers.length - 1]);
+      const trailingActive = turns.slice(lastConfirmedIdx + 1).filter((t) => {
+        if (t.role === 'system' && effectiveSystem.consumedRawIndices.has(t.rawIndex)) return false;
+        if (t.role === 'developer' || t.role === 'system') return !t.isPassive;
+        if (t.role === 'user' && !t.isHumanUser) return !t.isPassive;
+        return false;
+      });
+      const basePrior = turns.slice(0, lastConfirmedIdx + 1);
+      const unconfirmedTrailing = filterUnconfirmedInjections(trailingActive.map(toInjectionItem));
+      if (unconfirmedTrailing.length > 0 || normalizedQueued.length > 0) {
+        selectInjectionDelivery(basePrior, trailingActive);
+      } else {
+        throw new Error('All user messages are already confirmed delivered; refusing to resend confirmed user turn.');
+      }
+    } else {
+      const firstTargetIdx = turns.indexOf(unconfirmedUsers[0]);
+      deliveryKind = 'user';
+      latestUserSection = renderPendingUserSection(unconfirmedUsers, { sessionAlias: targetAlias });
+      outboundImages = unconfirmedUsers.flatMap((t) => (Array.isArray(t.images) ? t.images : []));
+      targetMessageIds = unconfirmedUsers.map((t) => t.id).filter(Boolean);
+      priorTurns = turns.slice(0, firstTargetIdx);
+
+      // Preserve unconfirmed active runtime notices / developer messages that arrived between or after target user message(s)
+      const betweenAndAfter = turns
+        .slice(firstTargetIdx + 1)
+        .filter((t) => {
+          if (unconfirmedUsers.includes(t)) return false;
+          if (t.role === 'system' && effectiveSystem.consumedRawIndices.has(t.rawIndex)) return false;
+          if (t.role === 'developer' || t.role === 'system') return !t.isPassive;
+          // Keep active notices (subagent-settled, agent-message, skill-invocation, etc.);
+          // do NOT pollute the user turn with trailing passive time-context snapshots.
+          if (t.role === 'user' && !t.isHumanUser) return !t.isPassive;
+          return false;
+        });
+      trailingInjections = filterUnconfirmedInjections(betweenAndAfter.map(toInjectionItem));
+    }
+  } else if (postAssistantInjections.length > 0 || (lastAssistantIdx >= 0 && normalizedQueued.length > 0)) {
+    // Injection-only turn after the last assistant response: NEVER re-send the old user prompt!
+    selectInjectionDelivery(turns.slice(0, lastAssistantIdx + 1), postAssistantInjections);
   } else if (lastUserIdx !== -1) {
-    latestUserText = turns[lastUserIdx].text;
-    outboundImages = Array.isArray(turns[lastUserIdx].images) ? turns[lastUserIdx].images : [];
-    priorTurns = turns.slice(0, lastUserIdx);
-    trailingContextTurns = turns.slice(lastUserIdx + 1).filter((t) => t.role === 'developer' || t.role === 'system');
+    const lastUserTurn = turns[lastUserIdx];
+    const lastAssistantTurn = lastAssistantIdx >= 0 ? turns[lastAssistantIdx] : null;
+    if (lastAssistantTurn && isPreviousUserAlreadySynced(lastUserTurn, lastAssistantTurn, confirmedState, binding)) {
+      throw new Error('No new user message or runtime injection after last assistant response; refusing to resend previous user turn.');
+    }
+    if (!lastUserTurn.isHumanUser) {
+      selectInjectionDelivery(turns.slice(0, lastUserIdx), [lastUserTurn]);
+    } else {
+      deliveryKind = 'user';
+      latestUserSection = renderPendingUserSection([lastUserTurn], { sessionAlias: targetAlias });
+      outboundImages = Array.isArray(lastUserTurn.images) ? lastUserTurn.images : [];
+      targetMessageIds = lastUserTurn.id ? [lastUserTurn.id] : [];
+      priorTurns = turns.slice(0, lastUserIdx);
+    }
   } else {
     throw new Error('No user message found in request.');
   }
 
-  const isFirstBoundMessage = !binding || !binding.chatUrl;
-  const rawSyncedBefore = binding && Number.isInteger(binding.lastSyncedCount) ? binding.lastSyncedCount : 0;
-  const ledgerDshTurns = binding && binding.syncLedger && binding.syncLedger.watermark && Number.isInteger(binding.syncLedger.watermark.dshTurnCount)
-    ? binding.syncLedger.watermark.dshTurnCount
-    : 0;
-  const syncedBefore = Math.max(rawSyncedBefore, ledgerDshTurns * 2);
-  const knownLedgerHashes = new Set();
-  if (binding && binding.syncLedger && Array.isArray(binding.syncLedger.entries)) {
-    for (const e of binding.syncLedger.entries) {
-      if (e && e.userHash) knownLedgerHashes.add(`u:${e.userHash}`);
-      if (e && e.assistantHash) knownLedgerHashes.add(`a:${e.assistantHash}`);
-    }
-  }
-
-  const normalizedSystem = typeof system === 'string' ? system.trim() : '';
-  const systemHash = hashText(normalizedSystem);
-  const lastSystemHash = binding && typeof binding.lastSystemHash === 'string' ? binding.lastSystemHash : '';
-  const shouldIncludeSystem = Boolean(normalizedSystem && (isFirstBoundMessage || systemHash !== lastSystemHash));
+  const normalizedSystem = effectiveSystem.text;
+  const computedSystemHash = effectiveSystem.hash;
+  const lastSystemHash = confirmedState.lastSystemHash;
+  const lastSystemClippedHash = confirmedState.lastSystemClippedHash;
+  const alreadyDeliveredSystemFull = Boolean(computedSystemHash && computedSystemHash === lastSystemHash);
+  const alreadyDeliveredSystemClipped = Boolean(computedSystemHash && computedSystemHash === lastSystemClippedHash);
+  const shouldIncludeSystem = Boolean(
+    normalizedSystem
+    && (isFirstBoundMessage || (!alreadyDeliveredSystemFull && !alreadyDeliveredSystemClipped)),
+  );
 
   let mentionName = '';
   let bindingSection = '';
@@ -432,13 +617,10 @@ export function buildGeminiOutboundPrompt({
   // drop a connector between turns (or after a long idle period), so relying on the first
   // bound message alone makes tools disappear until the user re-@s.
   if (sessionAlias || sessionId) {
-    // Empty means "not customized": always fall back to the default connector mention.
     const cleanMention = String(mcpMentionName || '').trim().replace(/^@+/, '') || DEFAULT_MCP_MENTION_NAME;
-    if (cleanMention) {
-      mentionName = cleanMention;
-    }
+    if (cleanMention) mentionName = cleanMention;
   }
-  // The verbose binding/isolation/alias block stays first-bound-only to avoid repeating it every turn.
+  // Verbose binding/isolation/alias block stays first-bound-only.
   if (isFirstBoundMessage && (sessionAlias || sessionId)) {
     const targetSession = sessionAlias || sessionId;
     const attrs = [`session="${escapeAttr(targetSession)}"`];
@@ -454,55 +636,52 @@ export function buildGeminiOutboundPrompt({
   }
 
   const systemMode = isFirstBoundMessage ? 'initial' : 'update';
-  let systemSection = shouldIncludeSystem
-    ? `<dsh-system-context mode="${systemMode}">\n${escapeXmlTagContent(clipHeadTail(normalizedSystem, MAX_SYSTEM_CHARS))}\n</dsh-system-context>`
-    : '';
-
-  // Post-compaction cross-model sync fallback: if priorTurns.length <= syncedBefore because DSH
-  // compacted history, anchor on the latest known ledger hash or Gemini Web assistant turn.
-  const hasCompactionAnchor = knownLedgerHashes.size > 0
-    || priorTurns.some((t) => t.role === 'assistant' && t.provider === GEMINI_CDP_PROVIDER_ID);
-  let rawUnsyncedSlice = [];
-  if (priorTurns.length > syncedBefore) {
-    rawUnsyncedSlice = priorTurns.slice(syncedBefore);
-  } else if (hasCompactionAnchor) {
-    let anchorIdx = -1;
-    for (let i = priorTurns.length - 1; i >= 0; i -= 1) {
-      const t = priorTurns[i];
-      if (t.role === 'assistant' && t.provider === GEMINI_CDP_PROVIDER_ID) {
-        anchorIdx = i;
-        break;
-      }
-      if (t.role === 'assistant' && knownLedgerHashes.has(`a:${hashText(normalizeForHash(t.text))}`)) {
-        anchorIdx = i;
-        break;
-      }
-      if (t.role === 'user' && knownLedgerHashes.has(`u:${hashText(normalizeForHash(stripDshPromptWrappers(t.text, { mcpMentionName })))}`)) {
-        anchorIdx = i;
-        break;
-      }
-    }
-    rawUnsyncedSlice = priorTurns.slice(anchorIdx + 1);
+  let systemClipped = false;
+  let systemShrunkForBudget = false;
+  let systemShed = false;
+  let systemSection = '';
+  let systemSliceMeta = null;
+  const prevSystemPartial = (!isFirstBoundMessage && confirmedState.lastSystemPartial)
+    ? confirmedState.lastSystemPartial
+    : null;
+  function renderSystem(cap) {
+    const slice = computePartialDeliverySlice(normalizedSystem, cap, prevSystemPartial, { hash: computedSystemHash });
+    const attrs = [`mode="${systemMode}"`];
+    if (slice.isContinuation) attrs.push('continuation="true"');
+    if (slice.clipped) attrs.push('clipped="true"');
+    return { slice, section: `<dsh-system-context ${attrs.join(' ')}>\n${escapeXmlTagContent(slice.text)}\n</dsh-system-context>` };
+  }
+  if (shouldIncludeSystem) {
+    ({ slice: systemSliceMeta, section: systemSection } = renderSystem(MAX_SYSTEM_CHARS));
+    systemClipped = systemSliceMeta.clipped;
   }
 
-  const unsyncedList = rawUnsyncedSlice.filter((t) => {
-    if (t.role === 'tool' && t.toolCallId && t.toolCallId.startsWith('lmcp_echo_')) return false;
-    if (t.role === 'user' && isSyntheticSystemUserMessage(t.text)) return false;
-    if (t.role === 'assistant' && t.provider === GEMINI_CDP_PROVIDER_ID) return false;
-    if (t.role === 'user' && knownLedgerHashes.has(`u:${hashText(normalizeForHash(stripDshPromptWrappers(t.text, { mcpMentionName })))}`)) return false;
-    if (t.role === 'assistant' && knownLedgerHashes.has(`a:${hashText(normalizeForHash(t.text))}`)) return false;
-    return true;
+  // Atomic logical-group selection for cross-model sync (new bindings carry full prior context)
+  const syncRenderOpts = {
+    includeGeminiHistory: isFirstBoundMessage,
+    confirmedState: isFirstBoundMessage ? null : confirmedState,
+  };
+  const { unsyncedGroups } = selectUnsyncedGroups(priorTurns, binding, {
+    consumedSystemIndices: effectiveSystem.consumedRawIndices,
+    isFirstBoundMessage,
   });
+  let syncBuild = buildCrossModelSyncSectionFromGroups(unsyncedGroups, MAX_SYNC_CHARS, syncRenderOpts);
+  let syncSection = syncBuild.section;
 
-  let syncSection = buildCrossModelSyncSection(unsyncedList, MAX_SYNC_CHARS);
-
-  const piggybackInjections = [
-    ...(Array.isArray(queuedPassiveInjections) ? queuedPassiveInjections : []),
-    ...trailingContextTurns.map((t) => ({ role: t.role, kind: 'context', text: t.text })),
-  ].filter((it) => it && it.text);
-  let injectionSection = piggybackInjections.length > 0
-    ? formatQueuedInjectionsPrompt(piggybackInjections)
-    : '';
+  // Piggyback queued passive injections + active trailing notices (only when deliveryKind === 'user',
+  // because when deliveryKind === 'injection' they are already rendered as latestUserSection).
+  const piggybackInjections = deliveryKind === 'user'
+    ? [...normalizedQueued, ...trailingInjections].filter((it) => it && (it.text || it.plainText || (Array.isArray(it.files) && it.files.length > 0)))
+    : [];
+  const injectionOptions = {
+    quietWithUser: deliveryKind === 'user', sessionAlias: targetAlias, confirmedState: syncRenderOpts.confirmedState,
+    budget: MAX_PROMPT_CHARS - (bindingSection ? bindingSection.length + 2 : 0),
+  };
+  let injectionResult = formatQueuedInjectionsResult(deliveryKind === 'user' ? piggybackInjections : targetInjections, injectionOptions);
+  if (deliveryKind === 'injection') latestUserSection = injectionResult.text;
+  let injectionSection = deliveryKind === 'user' ? injectionResult.text : '';
+  let injectionShed = false;
+  let injectionClipped = injectionResult.hasClipped;
 
   const imageManifestSection = outboundImages.length > 0
     ? formatImageDeliveryManifest(outboundImages, {
@@ -512,7 +691,9 @@ export function buildGeminiOutboundPrompt({
       })
     : '';
 
-  let userSection = latestUserText ? escapeXmlTagContent(latestUserText) : '';
+  let userSection = latestUserSection;
+  let userClipped = false;
+  let userTruncatedChars = 0;
 
   const assemble = () => [
     bindingSection,
@@ -527,47 +708,174 @@ export function buildGeminiOutboundPrompt({
   if (promptText.length > MAX_PROMPT_CHARS) {
     const excess = () => Math.max(0, assemble().length - MAX_PROMPT_CHARS);
 
-    // 1. Shed/shrink <dsh-cross-model-sync> first
+    // 1. Shed/shrink <dsh-cross-model-sync> first using whole-group atomic trimming
     if (syncSection && excess() > 0) {
       const avail = syncSection.length - excess();
-      syncSection = avail > 120 ? buildCrossModelSyncSection(unsyncedList, Math.max(0, avail - 64)) : '';
+      syncBuild = avail > 120
+        ? buildCrossModelSyncSectionFromGroups(unsyncedGroups, Math.max(0, avail - 16), syncRenderOpts)
+        : buildCrossModelSyncSectionFromGroups(unsyncedGroups, 0, syncRenderOpts);
+      syncSection = syncBuild.section;
     }
 
-    // 2. Shrink/shed <dsh-system-context> next
+    // 2. Size the actual escaped section. Keep the cursor from that exact
+    // slice, never from a larger draft that did not make it to the page.
     if (systemSection && excess() > 0) {
       const avail = systemSection.length - excess();
-      const overhead = `<dsh-system-context mode="${systemMode}">\n\n</dsh-system-context>`.length;
-      if (avail > overhead + 120) {
-        const clippedSys = clipHeadTail(normalizedSystem, avail - overhead);
-        systemSection = `<dsh-system-context mode="${systemMode}">\n${escapeXmlTagContent(clippedSys)}\n</dsh-system-context>`;
-      } else {
-        systemSection = '';
-      }
+      const fit = fitRenderedSlice(121, Math.min(MAX_SYSTEM_CHARS, avail), renderSystem, trial => trial.section.length <= avail);
+      systemSection = fit?.section || '';
+      systemSliceMeta = fit?.slice;
+      systemShed = !fit;
+      systemClipped = Boolean(fit?.slice.clipped);
+      systemShrunkForBudget = Boolean(fit);
     }
 
-    // 3. Shrink <dsh-runtime-injection> if still over budget
+    // 3. Shrink/shed piggyback <dsh-runtime-injection> cleanly by whole item before shedding
     if (injectionSection && excess() > 0) {
       const avail = injectionSection.length - excess();
-      const openTag = `<dsh-runtime-injection origin="dsh-runtime" non_user="true" count="${piggybackInjections.length}">`;
-      const closeTag = '</dsh-runtime-injection>';
-      const overhead = openTag.length + closeTag.length + 4;
-      if (avail > overhead + 80) {
-        const innerMatch = injectionSection.match(/^<dsh-runtime-injection\b[^>]*>\n([\s\S]*)\n<\/dsh-runtime-injection>$/u);
-        const rawInner = innerMatch ? innerMatch[1] : injectionSection;
-        injectionSection = `${openTag}\n${clipHeadTail(rawInner, avail - overhead)}\n${closeTag}`;
+      let rebuilt = null;
+      // Prefer keeping newest / human steering items whole; drop oldest non-human items first.
+      const kept = [];
+      for (let i = piggybackInjections.length - 1; i >= 0; i -= 1) {
+        const candidate = [piggybackInjections[i], ...kept];
+        const trial = formatQueuedInjectionsResult(candidate, { ...injectionOptions, budget: avail });
+        if (trial.text.length <= avail) {
+          kept.unshift(piggybackInjections[i]);
+          rebuilt = trial;
+        }
+      }
+      if (rebuilt && rebuilt.text) {
+        injectionResult = rebuilt;
+        injectionSection = rebuilt.text;
+        injectionClipped = rebuilt.hasClipped || kept.length < piggybackInjections.length;
       } else {
+        // Not even one whole item fits: shed cleanly so unconfirmed items can catch up later.
+        injectionResult = formatQueuedInjectionsResult([]);
         injectionSection = '';
+        injectionShed = true;
+        injectionClipped = false;
       }
     }
 
-    // 4. Only as a last resort, clip oversized user text with head+tail while keeping binding & image manifest intact
+    // 4. Do NOT silently truncate genuine user input! Only clip when caller explicitly opts in.
     if (userSection && excess() > 0) {
+      if (!allowUserTruncation) {
+        const needed = assemble().length;
+        const err = new RangeError(
+          `Outbound prompt exceeds MAX_PROMPT_CHARS (${needed} > ${MAX_PROMPT_CHARS}) even after shedding sync, system, and runtime injections; refusing to silently truncate user input.`,
+        );
+        err.code = 'USER_PROMPT_TOO_LONG';
+        err.promptChars = needed;
+        err.maxPromptChars = MAX_PROMPT_CHARS;
+        throw err;
+      }
+      const origLen = userSection.length;
       const avail = Math.max(0, userSection.length - excess());
       userSection = avail > 0 ? clipHeadTail(userSection, avail) : '';
+      userClipped = true;
+      userTruncatedChars = Math.max(0, origLen - avail);
     }
 
     promptText = assemble();
   }
+
+  const systemActuallyIncluded = Boolean(systemSection);
+  let confirmedSystemHash = isFirstBoundMessage ? '' : lastSystemHash;
+  let systemClippedHash = isFirstBoundMessage ? '' : lastSystemClippedHash;
+  let systemFullConfirmed = Boolean(!isFirstBoundMessage && alreadyDeliveredSystemFull);
+  let systemPendingHash = '';
+  let systemSentChars = 0;
+  let systemPartial = undefined;
+  let systemDeliveryStatus = alreadyDeliveredSystemFull
+    ? 'full'
+    : (alreadyDeliveredSystemClipped ? 'clipped' : 'none');
+
+  if (shouldIncludeSystem) {
+    if (systemActuallyIncluded && systemSliceMeta?.isComplete) {
+      // Full system prompt delivered (either in one turn or after completing its missing middle chunk).
+      confirmedSystemHash = computedSystemHash;
+      systemClippedHash = '';
+      systemFullConfirmed = true;
+      systemPendingHash = '';
+      systemSentChars = 0;
+      systemPartial = null;
+      systemDeliveryStatus = 'full';
+    } else if (systemActuallyIncluded && systemSliceMeta && systemSliceMeta.nextPartial) {
+      // Partial system prompt delivered: keep range cursor for real middle-segment catch-up.
+      confirmedSystemHash = isFirstBoundMessage ? '' : lastSystemHash;
+      systemClippedHash = isFirstBoundMessage ? '' : lastSystemClippedHash;
+      systemFullConfirmed = false;
+      systemPendingHash = computedSystemHash;
+      systemSentChars = systemSliceMeta.isContinuation ? systemSliceMeta.text.length
+        : normalizedSystem.length - (systemSliceMeta.nextPartial.end - systemSliceMeta.nextPartial.next);
+      systemPartial = systemSliceMeta.nextPartial;
+      systemDeliveryStatus = systemShrunkForBudget ? 'shrunk' : 'clipped';
+    } else if (systemActuallyIncluded && systemSliceMeta?.exhausted) {
+      // Reached bounded chunk cap: stop auto-continuing without falsely claiming full delivery.
+      confirmedSystemHash = isFirstBoundMessage ? '' : lastSystemHash;
+      systemClippedHash = computedSystemHash;
+      systemFullConfirmed = false;
+      systemPendingHash = computedSystemHash;
+      systemSentChars = systemSliceMeta.text.length;
+      systemPartial = null;
+      systemDeliveryStatus = 'clipped';
+    } else if (systemShed) {
+      confirmedSystemHash = isFirstBoundMessage ? '' : lastSystemHash;
+      systemClippedHash = isFirstBoundMessage ? '' : lastSystemClippedHash;
+      systemFullConfirmed = false;
+      systemPendingHash = computedSystemHash;
+      systemSentChars = (confirmedState.lastSystemPendingHash === computedSystemHash)
+        ? confirmedState.lastSystemSentChars
+        : 0;
+      systemPartial = prevSystemPartial && prevSystemPartial.hash === computedSystemHash ? prevSystemPartial : null;
+      systemDeliveryStatus = 'shed';
+    }
+  }
+
+  const omittedSyncMessageIds = syncBuild.omittedGroups
+    .flatMap((g) => g.ids)
+    .filter(Boolean);
+
+  const contextReceipt = buildContextReceipt({
+    prevReceipt: isFirstBoundMessage ? null : confirmedState.receipt,
+    systemHash: confirmedSystemHash,
+    systemClippedHash,
+    systemFullConfirmed,
+    systemPendingHash,
+    systemSentChars,
+    systemDeliveryStatus,
+    systemPartial,
+    systemIncluded: systemActuallyIncluded,
+    systemShed,
+    systemClipped,
+    deliveryKind,
+    targetMessageIds,
+    syncIncludedMessageIds: syncBuild.includedMessageIds,
+    clippedSyncMessageIds: syncBuild.clippedSyncMessageIds,
+    summaryMessageIds: syncBuild.summaryMessageIds,
+    clippedSummaryMessageIds: syncBuild.clippedSummaryMessageIds,
+    injectionIncludedMessageIds: deliveryKind === 'user' ? injectionResult.fullIds : [],
+    clippedInjectionMessageIds: injectionResult.exhaustedIds,
+    partialInjections: [...syncBuild.partialInjections, ...injectionResult.partialEntries],
+    completedPartialIds: [...syncBuild.completedPartialIds, ...injectionResult.completedIds],
+    completedPartialHashes: [...syncBuild.completedPartialHashes, ...injectionResult.completedHashes],
+    deliveredPairs: syncBuild.deliveredPairs,
+    clippedPairs: syncBuild.clippedPairs,
+    deliveredContextHashes: [...syncBuild.deliveredContextHashes, ...injectionResult.fullHashes],
+    clippedContextHashes: [...syncBuild.clippedContextHashes, ...injectionResult.exhaustedHashes],
+    syncGroupCount: syncBuild.keptGroups.length,
+    syncTurnCount: syncBuild.keptLineCount,
+    syncClippedGroupCount: syncBuild.clippedGroupCount,
+    syncStatus: syncBuild.syncStatus,
+    omittedSyncGroupCount: syncBuild.omittedGroups.length,
+    omittedSyncMessageIds,
+    injectionShed,
+    injectionClipped,
+    userClipped,
+    userTruncatedChars,
+    promptChars: promptText.length,
+    mentionName,
+    isFirstBoundMessage,
+  });
 
   return {
     promptText,
@@ -575,6 +883,7 @@ export function buildGeminiOutboundPrompt({
     outboundImages,
     totalTurnsAfterReply: turns.length + 1,
     isFirstBoundMessage,
-    systemHash,
+    systemHash: confirmedSystemHash,
+    contextReceipt,
   };
 }

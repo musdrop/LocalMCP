@@ -1,469 +1,324 @@
-// Browser-side DOM selectors and Runtime.evaluate script builders for Gemini Web.
-// All shared DOM helpers (isVisible, isNoiseEl, isInsideEl, isBusy, getRespId,
-// extractCleanText, detectNeedsLogin, parseModelItemText) are defined once as
-// composable preambles so DOM updates only need to be edited in one place.
+// Browser-side Runtime.evaluate script builders for Gemini Web.
+// Selectors, attachment recognition rules, and shared DOM preambles live in ./dom-selectors.js.
 
-export const GEMINI_INPUT_SELECTORS = [
-  'rich-textarea .ql-editor[contenteditable="true"]',
-  'div.ql-editor[contenteditable="true"]',
-  'rich-textarea [role="textbox"]',
-  '[contenteditable="true"][role="textbox"]',
-];
+import {
+  DOM_COMPARE_DOC_ORDER_PREAMBLE,
+  DOM_DETECT_NEEDS_LOGIN_PREAMBLE,
+  DOM_EXTRACT_ASSISTANT_CONTENT_PREAMBLE,
+  DOM_EXTRACT_ATTACHMENTS_PREAMBLE,
+  DOM_EXTRACT_BODY_PANELS_PREAMBLE,
+  DOM_EXTRACT_CHAT_ID_PREAMBLE,
+  DOM_EXTRACT_CLEAN_TEXT_PREAMBLE,
+  DOM_EXTRACT_PLAIN_PREAMBLE,
+  DOM_EXTRACT_THOUGHTS_PREAMBLE,
+  DOM_EXTRACT_USER_TEXT_PREAMBLE,
+  DOM_GET_RESP_ID_PREAMBLE,
+  DOM_GET_USER_ID_PREAMBLE,
+  DOM_HISTORY_EDIT_PREAMBLE,
+  DOM_INSPECT_DRAFT_PREAMBLE,
+  DOM_IS_BUSY_PREAMBLE,
+  DOM_IS_INSIDE_EL_PREAMBLE,
+  DOM_IS_NOISE_EL_PREAMBLE,
+  DOM_IS_VISIBLE_PREAMBLE,
+  DOM_NORM_FINGERPRINT_PREAMBLE,
+  DOM_PARSE_MODEL_ITEM_PREAMBLE,
+  DOM_SELECT_ROLE_NODES_PREAMBLE,
+  DOM_THINKING_LEVEL_PREAMBLE,
+  GEMINI_ASSISTANT_ATTACHMENT_SELECTORS,
+  GEMINI_COMPOSER_ATTACHMENT_SELECTORS,
+  GEMINI_CONVERSATION_CONTAINER_SELECTORS,
+  GEMINI_EXCLUDED_COMPOSER_ANCESTORS,
+  GEMINI_EXCLUDED_MENTION_ANCESTORS,
+  GEMINI_GLOBAL_BUSY_SELECTORS,
+  GEMINI_INPUT_SELECTORS,
+  GEMINI_LAST_RESPONSE_BUSY_SELECTORS,
+  GEMINI_MENTION_OPTION_SELECTORS,
+  GEMINI_MODEL_OPTION_SELECTORS,
+  GEMINI_MODEL_SWITCHER_SELECTORS,
+  GEMINI_NOISE_ANCESTOR_SELECTOR,
+  GEMINI_PAGE_ERROR_SELECTORS,
+  GEMINI_RESPONSE_BODY_SELECTORS,
+  GEMINI_RESPONSE_SELECTORS,
+  GEMINI_SEND_SELECTORS,
+  GEMINI_STOP_SELECTORS,
+  GEMINI_THOUGHT_SELECTORS,
+  GEMINI_USER_ATTACHMENT_SELECTORS,
+  GEMINI_USER_SELECTORS,
+  GEMINI_USER_TEXT_SELECTORS,
+} from './dom-selectors.js';
 
-export const GEMINI_SEND_SELECTORS = [
-  'button.send-button:not([disabled])',
-  'button[aria-label*="Send" i]:not([disabled])',
-  'button[aria-label*="发送"]:not([disabled])',
-  'button[data-test-id="send-button"]:not([disabled])',
-  'button.submit:not([disabled])',
-];
-
-export const GEMINI_STOP_SELECTORS = [
-  'button[aria-label*="Stop" i]',
-  'button[aria-label*="停止"]',
-  'button.send-button.stop',
-  'mat-icon[fonticon="stop"]',
-  'gem-icon[icon="stop"]',
-  '.stop-icon',
-  'button.stop-button',
-];
-
-export const GEMINI_GLOBAL_BUSY_SELECTORS = [
-  ...GEMINI_STOP_SELECTORS,
-  'mat-progress-bar',
-];
-
-export const GEMINI_LAST_RESPONSE_BUSY_SELECTORS = [
-  'response-container.in-progress',
-  '.in-progress',
-  '.loading-indicator',
-  '.thinking-indicator',
-];
-
-export const GEMINI_NOISE_ANCESTOR_SELECTOR = [
-  'thinking-overlay',
-  'model-thoughts',
-  '.thoughts-container',
-  '.thoughts-content',
-  '.thinking-indicator',
-  'tool-call-card',
-  '.response-footer',
-  '.response-container-footer',
-  'message-actions',
-  '.message-actions',
-  '.feedback-buttons',
-  'sources-list',
-  'election-info-disclaimer',
-  'finance-info-disclaimer',
-  'permissions-reminder-banner',
-  'sensitive-memories-banner',
-  'gem-popover',
-  'mat-menu',
-  'thumb-up-button',
-  'thumb-down-button',
-  'regenerate-button',
-  'copy-button',
-  '.cdk-visually-hidden',
-  '.visually-hidden',
-  '.model-response-label-announcer',
-  '.screen-reader-model-response-label',
-  '.hotline-card-live-region',
-].join(', ');
-
-export const GEMINI_RESPONSE_SELECTORS = [
-  'model-response',
-  '[data-message-author-role="model"]',
-  '.response-container',
-];
-
-export const GEMINI_RESPONSE_BODY_SELECTORS = [
-  'message-content .markdown.markdown-main-panel',
-  'structured-content-container.model-response-text message-content',
-  'message-content',
-  '.markdown',
-  '.model-response-text',
-  '.response-content',
-];
-
-export const GEMINI_MENTION_OPTION_SELECTORS = [
-  '.at-mentions-menu-redesign-panel [role="menuitem"]',
-  '.at-mentions-menu-redesign-panel [role="option"]',
-  '.at-mentions-v2-panel [role="menuitem"]',
-  '.at-mentions-v2-panel [role="option"]',
-  '.at-mentions-v2-panel button',
-  'mat-option',
-  '.mat-mdc-option',
-  '[role="option"]',
-  '[role="menuitem"]',
-  '.mention-item',
-  '.extension-menu-item',
-  'extensions-menu-item',
-  'button.mat-mdc-menu-item',
-];
-
-export const GEMINI_MODEL_SWITCHER_SELECTORS = [
-  '[data-test-id="bard-mode-menu-button"]',
-  'bard-mode-switcher button',
-  'button.input-area-switch',
-  'button[aria-label*="model" i]',
-  'button[aria-label*="mode" i]',
-  'button[aria-label*="模型"]',
-  'button[aria-label*="模式"]',
-];
-
-export const GEMINI_MODEL_OPTION_SELECTORS = [
-  'gem-menu[data-test-id="gem-mode-menu"] gem-menu-item[role="menuitemradio"]',
-  'gem-menu-item[role="menuitemradio"]',
-  '[role="menuitemradio"]',
-  '[role="menuitem"]',
-  '[role="option"]',
-  'button.mat-mdc-menu-item',
-  'mat-option',
-  '.mat-mdc-option',
-];
-
-const DOM_IS_VISIBLE_PREAMBLE = `
-    const isVisible = (el) => {
-      if (!el) return false;
-      const r = el.getBoundingClientRect();
-      const st = window.getComputedStyle(el);
-      return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+// Both streaming receipts and subsequent history scans must hash the same text.
+const ASSISTANT_ATTACHMENTS = `
+    const assistantAttachmentSels = ${JSON.stringify(GEMINI_ASSISTANT_ATTACHMENT_SELECTORS)};
+    const withAttachments = (node, body) => {
+      const descriptions = extractAttachments(node, assistantAttachmentSels, { excludeThought: true });
+      return [body, ...descriptions.filter(desc => !body.includes(desc))].join('\\n').trim();
     };`;
 
-const DOM_IS_INSIDE_EL_PREAMBLE = `
-    const isInsideEl = (node, ancestor) => {
-      if (!node || !ancestor) return false;
-      let cur = node;
-      while (cur) {
-        if (cur === ancestor) return true;
-        cur = cur.parentElement;
-      }
-      return false;
-    };`;
+export {
+  GEMINI_COMPOSER_ATTACHMENT_SELECTORS,
+  GEMINI_CONVERSATION_CONTAINER_SELECTORS,
+  GEMINI_GLOBAL_BUSY_SELECTORS,
+  GEMINI_INPUT_SELECTORS,
+  GEMINI_LAST_RESPONSE_BUSY_SELECTORS,
+  GEMINI_MENTION_OPTION_SELECTORS,
+  GEMINI_MODEL_OPTION_SELECTORS,
+  GEMINI_MODEL_SWITCHER_SELECTORS,
+  GEMINI_NOISE_ANCESTOR_SELECTOR,
+  GEMINI_RESPONSE_BODY_SELECTORS,
+  GEMINI_RESPONSE_SELECTORS,
+  GEMINI_SEND_SELECTORS,
+  GEMINI_STOP_SELECTORS,
+  GEMINI_USER_ATTACHMENT_SELECTORS,
+  GEMINI_USER_SELECTORS,
+};
 
-const DOM_IS_BUSY_PREAMBLE = `
-    const isPageBusy = (lastResp, checkLastResp = true) => {
-      let busy = globalBusySels.some((sel) => isVisible(document.querySelector(sel)));
-      if (!busy && checkLastResp && lastResp && typeof lastResp.querySelector === 'function') {
-        busy = lastRespBusySels.some((sel) => isVisible(lastResp.querySelector(sel)));
-      }
-      return busy;
-    };`;
+function normalizeExpectedChatId(expectedChatId) {
+  if (expectedChatId === undefined) return { enforce: false, target: '' };
+  if (expectedChatId === null) return { enforce: true, target: '' };
+  return { enforce: true, target: String(expectedChatId).trim() };
+}
 
-const DOM_IS_NOISE_EL_PREAMBLE = `
-    const isNoiseEl = (el) => {
-      if (!el || el.nodeType !== 1) return false;
-      const tag = String(el.tagName || '').toUpperCase();
-      if (
-        tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT' ||
-        tag === 'GEM-ICON' || tag === 'GEM-ICON-BUTTON' || tag === 'MESSAGE-ACTIONS' ||
-        tag === 'THINKING-OVERLAY' || tag === 'MODEL-THOUGHTS' || tag === 'TOOL-CALL-CARD' ||
-        tag === 'SOURCES-LIST' || tag === 'GEM-POPOVER' || tag === 'MAT-MENU' ||
-        tag === 'THUMB-UP-BUTTON' || tag === 'THUMB-DOWN-BUTTON' || tag === 'REGENERATE-BUTTON' || tag === 'COPY-BUTTON' ||
-        tag === 'ELECTION-INFO-DISCLAIMER' || tag === 'FINANCE-INFO-DISCLAIMER' ||
-        tag === 'PERMISSIONS-REMINDER-BANNER' || tag === 'SENSITIVE-MEMORIES-BANNER'
-      ) return true;
-      if (typeof el.getAttribute === 'function') {
-        if (el.getAttribute('aria-hidden') === 'true') return true;
-        if (el.getAttribute('role') === 'button') return true;
-      }
-      if (typeof el.matches === 'function') {
-        try {
-          if (el.matches('thinking-overlay, model-thoughts, tool-call-card, .tool-call-card, .thoughts-container, .thoughts-content, .thinking-indicator, .code-block-decoration, .copy-button, .sr-only, .cdk-visually-hidden, .visually-hidden, .model-response-label-announcer, .screen-reader-model-response-label, .hotline-card-live-region, .citation-chip, sup.citation, .response-footer, .response-container-footer, message-actions, .message-actions, .feedback-buttons, sources-list')) {
-            return true;
-          }
-        } catch (_) {}
-      }
-      return false;
-    };`;
-
-const DOM_GET_RESP_ID_PREAMBLE = `
-    const getRespId = (el) => {
-      if (!el) return '';
+const DOM_CHECK_TARGET_CHAT_PREAMBLE = `
+    const isGeminiBlankAppUrlInPage = (urlStr) => {
+      const raw = String(urlStr || '').trim();
+      if (!raw) return false;
       try {
-        const conv = typeof el.closest === 'function' ? el.closest('.conversation-container[id]') : null;
-        if (conv && conv.id) return String(conv.id);
-      } catch (_) {}
-      if (el.id) return String(el.id);
-      if (typeof el.querySelector === 'function') {
-        const mc = el.querySelector('message-content[id], [id^="model-response-message-content"]');
-        if (mc && mc.id) return String(mc.id);
+        const u = new URL(raw);
+        if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'gemini.google.com') return false;
+        return /^\\/(?:(?:u\\/\\d+\\/)?app)?\\/?$/.test(u.pathname);
+      } catch (_) {
+        return false;
+      }
+    };
+    const matchesExpectedTarget = (href, chatId, enforceTarget, targetChatId) => {
+      if (!enforceTarget) return true;
+      if (targetChatId) return chatId === targetChatId;
+      return isGeminiBlankAppUrlInPage(href) && chatId === null;
+    };`;
+
+const DOM_VERIFY_COMPOSER_TEXT_PREAMBLE = `
+    const verifyExpectedComposerText = (draft, expectedNorm, { requireText, hasMention, mentionLower, mentionTool, beforeTyping }) => {
+      if (draft.editing) return { ok: false, code: 'HISTORY_EDITING', error: '网页正在编辑历史提问，已暂停发送。' };
+      if (hasMention ? (draft.chipCount !== 1 || !draft.chipVisible || !draft.chipTool || !mentionLower ||
+        draft.chipLabel.toLowerCase() !== mentionLower || (mentionTool && draft.chipTool !== mentionTool)) : draft.chipCount !== 0) {
+        return { ok: false, code: 'MENTION_MISMATCH', error: '输入框中的应用标签缺失或与所选连接器不一致，已停止发送。' };
+      }
+      if (beforeTyping && document.activeElement !== draft.inputEl) {
+        return { ok: false, code: 'INPUT_NOT_FOCUSED', error: '输入焦点已离开 Gemini 输入框。' };
+      }
+      const actual = draft.normalizedText;
+      // Quill inserts a single separator after a mention. All other whitespace
+      // (including blank lines and indentation) belongs to the prompt.
+      if (actual !== expectedNorm && !(hasMention && actual === ' ' + expectedNorm)) {
+        return { ok: false, code: requireText ? 'INPUT_VERIFY_FAILED' : 'DRAFT_EXISTS', error: '输入框正文或排版与待发内容不一致，已停止发送。' };
+      }
+      if (!beforeTyping && !actual.trim() && !draft.hasAttachments) {
+        return { ok: false, code: 'EMPTY_COMPOSER', error: 'Gemini composer is empty before submit.' };
+      }
+      return { ok: true };
+    };`;
+
+function normalizeExpectedTextForScript(text) {
+  return String(text || '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ');
+}
+
+function attachmentGuard({ allowUploadedAttachments, expectedAttachmentCount, attachmentToken } = {}) {
+  const count = allowUploadedAttachments ? (expectedAttachmentCount ?? 1) : 0;
+  return `
+    const attachmentMismatch = draft => draft.attachmentCount !== ${JSON.stringify(count)}
+      || draft.previews.some(el => ${JSON.stringify(attachmentToken || '')} && el[Symbol.for('localmcp:upload')] !== ${JSON.stringify(attachmentToken || '')});`;
+}
+
+function conversationGuard(baseline) {
+  if (!Number.isInteger(baseline?.userQueryCount)) return '';
+  return `
+    ${DOM_GET_USER_ID_PREAMBLE}
+    const users = selectRoleNodes(document, ${JSON.stringify(GEMINI_USER_SELECTORS)});
+    const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
+    const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
+    ${DOM_IS_BUSY_PREAMBLE}
+    const latestResponse = selectRoleNodes(document, ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)}).at(-1);
+    if (users.length !== ${baseline.userQueryCount} || getUserId(users.at(-1)) !== ${JSON.stringify(baseline.lastUserId || '')}
+        || isPageBusy(latestResponse)) {
+      return { ok: false, clicked: false, blocked: true, code: 'WEB_TURN_CHANGED', error: '网页提问或生成状态已变化，请重新同步。' };
+    }`;
+}
+
+// Only accept a terminal notice from the response UI. A model quoting the
+// notice in Markdown, a spinner or an unmounted body is not a completed turn.
+const DOM_RESPONSE_STATUS = `
+    const terminalStatus = (node) => {
+      if (!node) return '';
+      const notices = 'response-info-line .info-content, [data-test-id="response-stopped"], .response-stopped, .response-error, .error-message, [role="alert"]';
+      for (const marker of node.querySelectorAll?.(notices) || []) {
+        if (!isVisible(marker) || marker.closest?.('message-content, .markdown, model-thoughts, user-query')) continue;
+        const label = String(marker.innerText || marker.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (/^(?:你已让系统停止这条回答|你已停止(?:生成|这条回答)|已停止生成|you stopped (?:this |the )?response|you stopped Gemini from responding|response stopped(?: by (?:the )?user)?|generation stopped)[.!。！]?$/i.test(label)) return 'stopped';
+        if (/^(?:出了点问题|生成回答时出错|无法生成回答|something went wrong|couldn.t generate a response)(?:[.,，。!！ ]+(?:请(?:稍后)?重试|please try again(?: later)?)?)?[.。!！]?$/i.test(label)) return 'failed';
       }
       return '';
     };`;
 
-const DOM_EXTRACT_CLEAN_TEXT_PREAMBLE = `
-    const extractCleanText = (root) => {
-      if (!root) return '';
-      if (!root.childNodes || root.childNodes.length === 0) {
-        return String(root.innerText || root.textContent || '').trim();
-      }
-      const walk = (node) => {
-        if (!node) return '';
-        if (node.nodeType === 3) return String(node.nodeValue || '');
-        if (node.nodeType !== 1) return '';
-        if (isNoiseEl(node)) return '';
-        const tag = String(node.tagName || '').toUpperCase();
-        if (tag === 'BR') return '\\n';
-        if (tag === 'CODE-BLOCK' || tag === 'PRE') {
-          let lang = '';
-          if (tag === 'CODE-BLOCK' && typeof node.querySelector === 'function') {
-            const deco = node.querySelector('.code-block-decoration span, .header span');
-            const rawLang = deco ? String(deco.textContent || '').trim() : '';
-            if (rawLang && rawLang.length <= 24 && !/copy|复制/i.test(rawLang)) lang = rawLang;
-          }
-          const codeEl = typeof node.querySelector === 'function' ? (node.querySelector('pre code') || node.querySelector('code') || node.querySelector('pre')) : null;
-          const codeText = String((codeEl ? codeEl.textContent : node.textContent) || '').replace(/^\\n+|\\n+$/g, '');
-          return '\\n\`\`\`' + lang + '\\n' + codeText + '\\n\`\`\`\\n';
-        }
-        if (tag === 'CODE') {
-          const t = String(node.textContent || '');
-          return t.includes('\`') ? t : ('\`' + t + '\`');
-        }
-        if (tag === 'HR') return '\\n---\\n\\n';
-        if (tag === 'TABLE') {
-          const rowEls = typeof node.querySelectorAll === 'function' ? Array.from(node.querySelectorAll('tr')) : [];
-          if (rowEls.length > 0) {
-            const mdRows = [];
-            for (const tr of rowEls) {
-              const cells = Array.from(tr.childNodes || [])
-                .filter((c) => c && c.nodeType === 1 && (String(c.tagName || '').toUpperCase() === 'TH' || String(c.tagName || '').toUpperCase() === 'TD'))
-                .map((c) => walk(c).replace(/\\s+/g, ' ').replace(/\\|/g, '\\\\|').trim());
-              if (cells.length > 0) mdRows.push(cells);
-            }
-            if (mdRows.length > 0) {
-              const colCount = Math.max(...mdRows.map((r) => r.length));
-              const padRow = (r) => '| ' + Array.from({ length: colCount }, (_, i) => r[i] || '').join(' | ') + ' |';
-              const lines = [
-                padRow(mdRows[0]),
-                '| ' + Array.from({ length: colCount }, () => '---').join(' | ') + ' |',
-                ...mdRows.slice(1).map(padRow),
-              ];
-              return '\\n' + lines.join('\\n') + '\\n\\n';
-            }
-          }
-        }
-        const inner = Array.from(node.childNodes || []).map(walk).join('');
-        if (tag === 'STRONG' || tag === 'B') {
-          const t = inner.trim();
-          return t ? ('**' + t + '**') : '';
-        }
-        if (tag === 'EM' || tag === 'I') {
-          const t = inner.trim();
-          return t ? ('*' + t + '*') : '';
-        }
-        if (tag === 'A' && typeof node.getAttribute === 'function') {
-          const href = String(node.getAttribute('href') || '').trim();
-          const label = inner.trim();
-          if (href && /^https?:\\/\\//i.test(href) && label && label !== href) {
-            return '[' + label + '](' + href + ')';
-          }
-          return label || href;
-        }
-        if (/^H[1-6]$/.test(tag)) {
-          const level = Number(tag.slice(1)) || 1;
-          return '\\n' + '#'.repeat(level) + ' ' + inner.trim() + '\\n\\n';
-        }
-        if (tag === 'LI') {
-          const cleaned = inner.trim();
-          if (!cleaned) return '';
-          const parentTag = node.parentElement ? String(node.parentElement.tagName || '').toUpperCase() : '';
-          if (parentTag === 'OL' && node.parentElement && node.parentElement.childNodes && typeof node.parentElement.childNodes.length === 'number') {
-            let idx = 0;
-            for (const sib of Array.from(node.parentElement.childNodes)) {
-              if (sib && sib.nodeType === 1 && String(sib.tagName || '').toUpperCase() === 'LI') {
-                idx += 1;
-                if (sib === node) break;
-              }
-            }
-            return (idx || 1) + '. ' + cleaned + '\\n';
-          }
-          return '- ' + cleaned + '\\n';
-        }
-        if (tag === 'BLOCKQUOTE') {
-          const trimmed = inner.trim();
-          if (!trimmed) return '';
-          return trimmed.split('\\n').map((l) => (l.trim() ? ('> ' + l) : '>')).join('\\n') + '\\n\\n';
-        }
-        if (tag === 'P' || tag === 'DIV' || tag === 'UL' || tag === 'OL') {
-          const trimmed = inner.trim();
-          return trimmed ? (trimmed + '\\n\\n') : '';
-        }
-        return inner;
-      };
-      return walk(root).replace(/\\n{3,}/g, '\\n\\n').trim();
-    };`;
-
-const DOM_EXTRACT_BODY_PANELS_PREAMBLE = `
-    const extractBodyPanels = (root, thoughtEl, hasStructured, { skipEmptyInnerText = false } = {}) => {
-      let bodyEls = [];
-      let text = '';
-      for (const bsel of bodySels) {
-        if (bsel === '.response-content' && hasStructured) continue;
-        const candidates = Array.from(root.querySelectorAll ? root.querySelectorAll(bsel) : [root.querySelector(bsel)].filter(Boolean));
-        const collectedEls = [];
-        const collectedTexts = [];
-        for (const candidate of candidates) {
-          if (!candidate) continue;
-          if (thoughtEl && isInsideEl(candidate, thoughtEl)) continue;
-          if (collectedEls.some((prev) => isInsideEl(candidate, prev))) continue;
-          if (typeof candidate.closest === 'function') {
-            try {
-              if (candidate.closest(noiseAncestorSel)) continue;
-            } catch (_) {}
-          }
-          if (skipEmptyInnerText && typeof candidate.innerText === 'string' && !candidate.innerText.trim()) continue;
-          const extracted = extractCleanText(candidate);
-          if (extracted) {
-            collectedEls.push(candidate);
-            collectedTexts.push(extracted);
-          }
-        }
-        if (collectedTexts.length > 0) {
-          bodyEls = collectedEls;
-          text = collectedTexts.join('\\n\\n');
-          break;
-        }
-      }
-      if (bodyEls.length === 0 && !hasStructured) {
-        if (!skipEmptyInnerText || typeof root.innerText !== 'string' || root.innerText.trim()) {
-          text = extractCleanText(root);
-        }
-      }
-      return { bodyEl: bodyEls[0] || null, bodyEls, text };
-    };`;
-
-const DOM_DETECT_NEEDS_LOGIN_PREAMBLE = `
-    const detectNeedsLogin = (inputFound) => {
-      const hostLower = String((window.location && window.location.hostname) || '').toLowerCase();
-      if (hostLower.includes('accounts.google.com')) return true;
-      if (inputFound) return false;
-      const signInSels = [
-        'a[href*="accounts.google.com/ServiceLogin"]',
-        'a[href*="accounts.google.com"]',
-        'button[aria-label*="Sign in" i]',
-        'button[aria-label*="登录"]',
-        'a[aria-label*="Sign in" i]',
-        'a[aria-label*="登录"]',
-      ];
-      if (signInSels.some((sel) => {
-        const list = typeof document.querySelectorAll === 'function'
-          ? Array.from(document.querySelectorAll(sel))
-          : [document.querySelector(sel)].filter(Boolean);
-        return list.some((el) => isVisible(el));
-      })) {
-        return true;
-      }
-      const actionEls = typeof document.querySelectorAll === 'function'
-        ? Array.from(document.querySelectorAll('button, a'))
-        : [];
-      const signInTextRe = /^(?:sign\\s*in|log\\s*in|登录|立即登录|登入)$/i;
-      return actionEls.some((el) => {
-        if (!isVisible(el)) return false;
-        const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-        return Boolean(txt && txt.length <= 24 && signInTextRe.test(txt));
-      });
-    };`;
-
-const DOM_PARSE_MODEL_ITEM_PREAMBLE = `
-    const parseModelItemText = (lines) => {
-      let label = (lines[0] || '').replace(/\\s+/g, ' ').trim();
-      let description = lines.slice(1).join(' · ').replace(/\\s+/g, ' ').trim().slice(0, 140);
-      if (lines.length === 2) {
-        const l0 = lines[0].replace(/\\s+/g, ' ').trim();
-        const l1 = lines[1].replace(/\\s+/g, ' ').trim();
-        const l1IsModelToken = /^[A-Za-z][A-Za-z0-9.+-]*(?:\\s+[A-Za-z0-9.+-]+){0,2}$/.test(l1) && l1.length <= 24;
-        const l0LooksLikeTagline = /[^\\x00-\\x7F]/.test(l0) || (l0.includes(' ') && !l1.includes(' '));
-        if (l1IsModelToken && l0LooksLikeTagline) {
-          label = l1;
-          description = l0.slice(0, 140);
-        }
-      }
-      return { label, description };
-    };`;
-
-export function buildReadConversationTurnsScript() {
+export function buildReadConversationTurnsScript({ recovery = false } = {}) {
   return `(() => {
     const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
     const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
     const respSels = ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)};
     const bodySels = ${JSON.stringify(GEMINI_RESPONSE_BODY_SELECTORS)};
     const noiseAncestorSel = ${JSON.stringify(GEMINI_NOISE_ANCESTOR_SELECTOR)};
-    const userSels = ['user-query', '[data-message-author-role="user"]', '.user-query-container'];
+    const userSels = ${JSON.stringify(GEMINI_USER_SELECTORS)};
+    const userTextSels = ${JSON.stringify(GEMINI_USER_TEXT_SELECTORS)};
+    const userAttachmentSels = ${JSON.stringify(GEMINI_USER_ATTACHMENT_SELECTORS)};
+    ${ASSISTANT_ATTACHMENTS}
+    const thoughtSel = ${JSON.stringify(GEMINI_THOUGHT_SELECTORS.join(', '))};
+    const containerSel = ${JSON.stringify(GEMINI_CONVERSATION_CONTAINER_SELECTORS.join(', '))};
     ${DOM_IS_VISIBLE_PREAMBLE}
     ${DOM_IS_INSIDE_EL_PREAMBLE}
     ${DOM_IS_BUSY_PREAMBLE}
     ${DOM_IS_NOISE_EL_PREAMBLE}
     ${DOM_GET_RESP_ID_PREAMBLE}
+    ${DOM_GET_USER_ID_PREAMBLE}
+    ${DOM_COMPARE_DOC_ORDER_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_ATTACHMENTS_PREAMBLE}
     ${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_PLAIN_PREAMBLE}
+    ${DOM_EXTRACT_USER_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_THOUGHTS_PREAMBLE}
     ${DOM_EXTRACT_BODY_PANELS_PREAMBLE}
-    const extractPlain = (root) => {
-      if (!root) return '';
-      const walk = (node) => {
-        if (!node) return '';
-        if (node.nodeType === 3) return String(node.nodeValue || '');
-        if (node.nodeType !== 1 || isNoiseEl(node)) return '';
-        const tag = String(node.tagName || '').toUpperCase();
-        if (tag === 'BR') return '\\n';
-        const inner = Array.from(node.childNodes || []).map(walk).join('');
-        if (tag === 'P' || tag === 'DIV' || tag === 'LI') {
-          const t = inner.trim();
-          return t ? (t + '\\n') : '';
-        }
-        return inner;
-      };
-      return walk(root).replace(/\\n{3,}/g, '\\n\\n').trim();
-    };
+    ${DOM_EXTRACT_ASSISTANT_CONTENT_PREAMBLE}
+    ${DOM_HISTORY_EDIT_PREAMBLE}
+    ${DOM_RESPONSE_STATUS}
+
     const extractPair = (uNode, rNode, idx, turnNode) => {
-      const uEl = uNode && typeof uNode.querySelector === 'function'
-        ? (uNode.querySelector('.query-text, .user-query-bubble-with-background') || uNode)
-        : uNode;
-      const userText = uEl ? extractPlain(uEl) : '';
+      const { text: userText, plain: userPlainText, attachmentCount: userAttachmentCount } = extractUserParts(uNode);
       let assistantText = '';
       if (rNode) {
-        const thoughtEl = typeof rNode.querySelector === 'function'
-          ? rNode.querySelector('thinking-overlay, model-thoughts, .thoughts-container, .thoughts-content')
-          : null;
-        const hasStructured = Boolean(thoughtEl || (typeof rNode.querySelector === 'function' && rNode.querySelector('message-content, .markdown-main-panel')));
-        const bodyRes = extractBodyPanels(rNode, thoughtEl, hasStructured, { skipEmptyInnerText: false });
-        assistantText = bodyRes.text || '';
+        assistantText = extractAssistantContent(rNode, { skipEmptyInnerText: false }).text;
       }
-      const containerId = getRespId(turnNode) || getRespId(rNode) || getRespId(uNode) || '';
-      return (userText || assistantText) ? { index: idx, containerId, userText, assistantText } : null;
+      const userId = uNode ? getUserId(uNode) : '';
+      const containerId = getRespId(turnNode) || getRespId(rNode) || userId || '';
+      const terminal = terminalStatus(rNode);
+      if (terminal) {
+        const note = terminal === 'stopped' ? '[用户已停止生成]' : '[Gemini 生成失败]';
+        assistantText = assistantText ? assistantText + '\\n\\n' + note : note;
+      }
+      return { index: idx, containerId, userId, userText, userPlainText, userAttachmentCount, assistantText,
+        ...(terminal ? { terminal } : {}) };
     };
 
-    let respNodes = [];
-    for (const sel of respSels) {
-      const found = Array.from(document.querySelectorAll(sel));
-      if (found.length > respNodes.length) respNodes = found;
-    }
+    const pairNodesInDocOrder = (uList, rList, orderMap, scopeNode = null) => {
+      const events = [];
+      for (const node of uList) {
+        if (node) events.push({ role: 'user', node });
+      }
+      for (const node of rList) {
+        if (node) events.push({ role: 'model', node });
+      }
+      if (events.length === 0) return [];
+      if (events.length === 1) {
+        const ev = events[0];
+        return [ev.role === 'user'
+          ? { uNode: ev.node, rNode: null, turnNode: scopeNode || ev.node }
+          : { uNode: null, rNode: ev.node, turnNode: scopeNode || ev.node }];
+      }
+      let hasOrderSignal = false;
+      for (let i = 0; i < events.length && !hasOrderSignal; i += 1) {
+        for (let j = i + 1; j < events.length; j += 1) {
+          if (compareDocOrder(events[i].node, events[j].node, orderMap) !== 0) {
+            hasOrderSignal = true;
+            break;
+          }
+        }
+      }
+      if (!hasOrderSignal) {
+        // Minimal mock fallback with zero DOM position APIs: pair by index without dropping gaps.
+        const total = Math.max(uList.length, rList.length);
+        const fallbackPairs = [];
+        for (let i = 0; i < total; i += 1) {
+          const uNode = uList[i] || null;
+          const rNode = rList[i] || null;
+          fallbackPairs.push({ uNode, rNode, turnNode: scopeNode || rNode || uNode });
+        }
+        return fallbackPairs;
+      }
+      const indexed = events.map((ev, origIdx) => ({ ...ev, origIdx }));
+      indexed.sort((a, b) => {
+        const cmp = compareDocOrder(a.node, b.node, orderMap);
+        if (cmp !== 0) return cmp;
+        if (a.role !== b.role) return a.role === 'user' ? -1 : 1;
+        return a.origIdx - b.origIdx;
+      });
+      const pairs = [];
+      let pendingUser = null;
+      for (const ev of indexed) {
+        if (ev.role === 'user') {
+          if (pendingUser) {
+            pairs.push({ uNode: pendingUser, rNode: null, turnNode: scopeNode || pendingUser });
+          }
+          pendingUser = ev.node;
+        } else {
+          if (pendingUser) {
+            pairs.push({ uNode: pendingUser, rNode: ev.node, turnNode: scopeNode || ev.node || pendingUser });
+            pendingUser = null;
+          } else {
+            pairs.push({ uNode: null, rNode: ev.node, turnNode: scopeNode || ev.node });
+          }
+        }
+      }
+      if (pendingUser) {
+        pairs.push({ uNode: pendingUser, rNode: null, turnNode: scopeNode || pendingUser });
+      }
+      return pairs;
+    };
+
+    const respNodes = selectRoleNodes(document, respSels);
     const busy = isPageBusy(respNodes.length > 0 ? respNodes[respNodes.length - 1] : null, respNodes.length > 0);
+    const orderMap = buildDocOrderMap();
 
     const turns = [];
-    const containers = Array.from(document.querySelectorAll('.conversation-container'));
+    const containers = Array.from(document.querySelectorAll(containerSel));
     if (containers.length > 0) {
       for (let i = 0; i < containers.length; i += 1) {
         const c = containers[i];
-        const uNode = userSels.map((s) => c.querySelector(s)).find(Boolean) || null;
-        const rNode = respSels.map((s) => c.querySelector(s)).find(Boolean) || null;
-        const pair = extractPair(uNode, rNode, turns.length, c);
-        if (pair) turns.push(pair);
+        let uNodes = selectRoleNodes(c, userSels);
+        let rNodes = selectRoleNodes(c, respSels);
+        if (uNodes.length === 0 && typeof c.querySelector === 'function') {
+          const uFallback = userSels.map((s) => c.querySelector(s)).find(Boolean) || null;
+          if (uFallback) uNodes = [uFallback];
+        }
+        if (rNodes.length === 0 && typeof c.querySelector === 'function') {
+          const rFallback = respSels.map((s) => c.querySelector(s)).find(Boolean) || null;
+          if (rFallback) rNodes = [rFallback];
+        }
+        const pairs = pairNodesInDocOrder(uNodes, rNodes, orderMap, c);
+        if (pairs.length > 0) {
+          for (const p of pairs) {
+            turns.push(extractPair(p.uNode, p.rNode, turns.length, p.turnNode));
+          }
+        } else if (getRespId(c)) {
+          // Preserve identified empty container slot so ledger can detect the gap.
+          turns.push(extractPair(null, null, turns.length, c));
+        }
       }
     } else {
-      let userNodes = [];
-      for (const sel of userSels) {
-        const found = Array.from(document.querySelectorAll(sel));
-        if (found.length > userNodes.length) userNodes = found;
-      }
-      const total = Math.max(userNodes.length, respNodes.length);
-      for (let i = 0; i < total; i += 1) {
-        const rNode = respNodes[i] || null;
-        const uNode = userNodes[i] || null;
-        const pair = extractPair(uNode, rNode, turns.length, rNode || uNode);
-        if (pair) turns.push(pair);
+      const userNodes = selectRoleNodes(document, userSels);
+      const pairs = pairNodesInDocOrder(userNodes, respNodes, orderMap, null);
+      for (const p of pairs) {
+        turns.push(extractPair(p.uNode, p.rNode, turns.length, p.turnNode));
       }
     }
-    return { busy, href: window.location.href, title: document.title, turns };
+    ${recovery ? `${DOM_NORM_FINGERPRINT_PREAMBLE}
+    const seen = new Set();
+    for (const turn of turns) {
+      const fingerprint = normalizeFingerprint(turn.assistantText);
+      if (fingerprint.length > 24 && seen.has(fingerprint)) turn.recycledText = true;
+      if (fingerprint) seen.add(fingerprint);
+    }` : ''}
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const title = (typeof document !== 'undefined' && document.title) || '';
+    return { busy, href, title, turns, editing: historyEditing() };
   })()`;
 }
 
@@ -489,48 +344,112 @@ export function buildCheckLoginStateScript() {
   })()`;
 }
 
-export function buildReadyAndBaselineScript() {
+export function buildReadyAndBaselineScript({ probe = false } = {}) {
   return `(() => {
     const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
     const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
     const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
     const respSels = ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)};
+    ${probe ? '' : `const bodySels = ${JSON.stringify(GEMINI_RESPONSE_BODY_SELECTORS)};`}
+    const noiseAncestorSel = ${JSON.stringify(GEMINI_NOISE_ANCESTOR_SELECTOR)};
+    const userSels = ${JSON.stringify(GEMINI_USER_SELECTORS)};
+    const userTextSels = ${JSON.stringify(GEMINI_USER_TEXT_SELECTORS)};
+    const userAttachmentSels = ${JSON.stringify(GEMINI_USER_ATTACHMENT_SELECTORS)};
+    const composerAttachmentSels = ${JSON.stringify(GEMINI_COMPOSER_ATTACHMENT_SELECTORS)};
+    const excludedComposerAncestors = ${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)};
+    const thoughtSel = ${JSON.stringify(GEMINI_THOUGHT_SELECTORS.join(', '))};
+    const containerSel = ${JSON.stringify(GEMINI_CONVERSATION_CONTAINER_SELECTORS.join(', '))};
     ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
     ${DOM_IS_BUSY_PREAMBLE}
+    ${DOM_IS_NOISE_EL_PREAMBLE}
     ${DOM_GET_RESP_ID_PREAMBLE}
+    ${DOM_GET_USER_ID_PREAMBLE}
+    ${DOM_COMPARE_DOC_ORDER_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_THOUGHTS_PREAMBLE}
+    ${DOM_NORM_FINGERPRINT_PREAMBLE}
+    ${DOM_EXTRACT_ATTACHMENTS_PREAMBLE}
+    ${probe ? '' : ASSISTANT_ATTACHMENTS}
+    ${probe ? '' : DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_PLAIN_PREAMBLE}
+    ${DOM_EXTRACT_USER_TEXT_PREAMBLE}
+    ${probe ? '' : DOM_EXTRACT_BODY_PANELS_PREAMBLE}
+    ${probe ? '' : DOM_EXTRACT_ASSISTANT_CONTENT_PREAMBLE}
+    ${DOM_INSPECT_DRAFT_PREAMBLE}
     ${DOM_DETECT_NEEDS_LOGIN_PREAMBLE}
-    let inputFound = false;
-    for (const sel of inputSels) {
-      for (const el of document.querySelectorAll(sel)) {
-        if (isVisible(el)) { inputFound = true; break; }
-      }
-      if (inputFound) break;
-    }
-    let respNodes = [];
-    for (const sel of respSels) {
-      const found = Array.from(document.querySelectorAll(sel));
-      if (found.length > respNodes.length) respNodes = found;
-    }
+
+    const draftInfo = inspectComposerDraft();
+    const inputFound = draftInfo.inputFound;
+    const hasDraft = draftInfo.hasDraft;
+    const respNodes = selectRoleNodes(document, respSels);
+    const userNodes = selectRoleNodes(document, userSels);
     const responseCount = respNodes.length;
+    const userQueryCount = userNodes.length;
     const responseIds = respNodes.map(getRespId).filter(Boolean);
     const responseTextHeads = [];
-    for (const r of respNodes) {
+    const thoughtTextHeads = [];
+    for (const r of ${probe ? 'respNodes.slice(-1)' : 'respNodes'}) {
+      ${probe ? `const thoughtEl = typeof r.querySelector === 'function'
+        ? r.querySelector(thoughtSel)
+        : null;
+      if (thoughtEl) {
+        const tHead = normalizeFingerprint(extractThoughtsText(thoughtEl));
+        if (tHead) thoughtTextHeads.push(tHead);
+      }
       const panel = typeof r.querySelector === 'function'
         ? (r.querySelector('message-content .markdown.markdown-main-panel, message-content, .markdown-main-panel') || r)
         : r;
-      const raw = String((panel && (panel.innerText || panel.textContent)) || '').replace(/\\s+/g, ' ').trim();
-      if (raw.length >= 16) responseTextHeads.push(raw.slice(0, 64));
+      const raw = normalizeFingerprint((panel && (panel.innerText || panel.textContent)) || '');
+      if (raw) responseTextHeads.push(raw);` : `const assistant = extractAssistantContent(r, { skipEmptyInnerText: false });
+      const tHead = normalizeFingerprint(assistant.thoughts);
+      if (tHead) thoughtTextHeads.push(tHead);
+      const raw = normalizeFingerprint(assistant.text);
+      if (raw) responseTextHeads.push(raw);`}
     }
     const lastResp = respNodes.length > 0 ? respNodes[respNodes.length - 1] : null;
+    const lastUserNode = userNodes.length > 0 ? userNodes[userNodes.length - 1] : null;
+    const { text: lastUserText, plain: lastUserPlainText, attachmentCount: lastUserAttachmentCount } = extractUserParts(lastUserNode);
+    const lastUserId = lastUserNode ? getUserId(lastUserNode) : '';
+    const containers = Array.from(document.querySelectorAll(containerSel));
+    let lastContainerId = '';
+    if (containers.length > 0) {
+      for (let i = containers.length - 1; i >= 0; i -= 1) {
+        const cid = getRespId(containers[i]);
+        if (cid) { lastContainerId = cid; break; }
+      }
+    }
+    if (!lastContainerId) {
+      const orderMap = buildDocOrderMap();
+      if (lastResp && lastUserNode) {
+        const cmp = compareDocOrder(lastUserNode, lastResp, orderMap);
+        lastContainerId = cmp < 0
+          ? (getRespId(lastResp) || lastUserId || '')
+          : (cmp > 0 ? (lastUserId || getRespId(lastResp) || '') : (getRespId(lastResp) || lastUserId || ''));
+      } else {
+        lastContainerId = getRespId(lastResp) || lastUserId || '';
+      }
+    }
     const busy = isPageBusy(lastResp, Boolean(lastResp));
     const needsLogin = detectNeedsLogin(inputFound);
     return {
       ready: inputFound,
       readyState: document.readyState || 'complete',
+      hidden: document.hidden === true,
       busy,
+      hasDraft,
+      editing: draftInfo.editing,
+      attachmentCount: draftInfo.attachmentCount,
+      lastUserPlainText,
+      lastUserAttachmentCount,
       responseCount,
+      userQueryCount,
       responseIds,
       responseTextHeads,
+      thoughtTextHeads,
+      lastUserText,
+      lastUserId,
+      lastContainerId,
       needsLogin,
       href: window.location.href,
       title: document.title,
@@ -538,24 +457,111 @@ export function buildReadyAndBaselineScript() {
   })()`;
 }
 
-export function buildFocusInputScript() {
+export function buildCheckPageChatIdScript(expectedChatId) {
+  const { enforce, target } = normalizeExpectedChatId(expectedChatId);
+  return `(() => {
+    const enforceExpectedChatId = ${JSON.stringify(enforce)};
+    const expectedChatId = ${JSON.stringify(target)};
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    ${DOM_CHECK_TARGET_CHAT_PREAMBLE}
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const chatId = extractGeminiChatIdInPage(href);
+    if (!matchesExpectedTarget(href, chatId, enforceExpectedChatId, expectedChatId)) {
+      return {
+        ok: false,
+        code: 'CHAT_ID_MISMATCH',
+        error: expectedChatId ? 'Gemini tab navigated away from expected chat.' : 'Gemini tab is not on blank /app page.',
+        expectedChatId,
+        chatId,
+        href,
+      };
+    }
+    return { ok: true, expectedChatId, chatId, href };
+  })()`;
+}
+
+export function buildFocusInputScript(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const preserveDraft = Boolean(opts.preserveDraft);
+  const allowUploadedAttachments = Boolean(opts.allowUploadedAttachments);
+  const { enforce, target } = normalizeExpectedChatId(opts.expectedChatId);
   return `(() => {
     const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
+    const composerAttachmentSels = ${JSON.stringify(GEMINI_COMPOSER_ATTACHMENT_SELECTORS)};
+    const excludedComposerAncestors = ${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)};
+    const preserveDraft = ${JSON.stringify(preserveDraft)};
+    const allowUploadedAttachments = ${JSON.stringify(allowUploadedAttachments)};
+    ${attachmentGuard(opts)}
+    const enforceExpectedChatId = ${JSON.stringify(enforce)};
+    const expectedChatId = ${JSON.stringify(target)};
     ${DOM_IS_VISIBLE_PREAMBLE}
-    let target = null;
-    for (const sel of inputSels) {
-      for (const el of document.querySelectorAll(sel)) {
-        if (isVisible(el)) { target = el; break; }
-      }
-      if (target) break;
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    ${DOM_CHECK_TARGET_CHAT_PREAMBLE}
+    ${DOM_INSPECT_DRAFT_PREAMBLE}
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const chatId = extractGeminiChatIdInPage(href);
+    if (!matchesExpectedTarget(href, chatId, enforceExpectedChatId, expectedChatId)) {
+      return {
+        ok: false,
+        code: 'CHAT_ID_MISMATCH',
+        error: expectedChatId
+          ? 'Gemini tab navigated away from expected chat before focusing composer.'
+          : 'Gemini tab is not on blank /app page before focusing composer.',
+        expectedChatId,
+        chatId,
+        href,
+      };
     }
-    if (!target) return { ok: false, error: 'Could not locate visible Gemini chat input box.' };
-    target.scrollIntoView({ block: 'center' });
-    target.focus();
+    const draftInfo = inspectComposerDraft();
+    const target = draftInfo.inputEl;
+    if (draftInfo.editing) return { ok: false, code: 'HISTORY_EDITING', error: '网页正在修改历史提问，已暂停输入。', href, chatId };
+    if (draftInfo.uploading) return { ok: false, code: 'UPLOAD_IN_PROGRESS', error: '网页正在上传附件，已暂停输入。', href, chatId };
+    if (!target) {
+      return {
+        ok: false,
+        code: 'INPUT_NOT_FOUND',
+        error: 'Could not locate visible Gemini chat input box.',
+        href,
+        chatId,
+      };
+    }
+    if (preserveDraft) {
+      if (draftInfo.hasTextDraft) {
+        return {
+          ok: false,
+          code: 'DRAFT_EXISTS',
+          error: 'Refusing to overwrite existing Gemini composer draft text.',
+          hasDraft: true,
+          hasTextDraft: true,
+          hasAttachments: draftInfo.hasAttachments,
+          attachmentCount: draftInfo.attachmentCount,
+          draftPreview: draftInfo.normalizedText.slice(0, 120),
+          href,
+          chatId,
+        };
+      }
+      if (attachmentMismatch(draftInfo)) {
+        return {
+          ok: false,
+          code: allowUploadedAttachments ? 'ATTACHMENT_MISMATCH' : 'DRAFT_ATTACHMENTS_EXIST',
+          error: '网页附件与本次上传不一致，已暂停输入。',
+          hasDraft: draftInfo.hasDraft,
+          hasTextDraft: false,
+          hasAttachments: draftInfo.hasAttachments,
+          attachmentCount: draftInfo.attachmentCount,
+          href,
+          chatId,
+        };
+      }
+    }
+    if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'center' });
+    if (typeof target.focus === 'function') target.focus();
     if (target.isContentEditable) {
-      const hadDraft = Boolean((target.innerText || target.textContent || '').trim());
-      const sel = window.getSelection();
-      if (sel) {
+      const hadDraft = !preserveDraft && Boolean((target.innerText || target.textContent || '').trim());
+      const sel = typeof window !== 'undefined' && typeof window.getSelection === 'function' ? window.getSelection() : null;
+      if (sel && typeof document.createRange === 'function') {
         const range = document.createRange();
         range.selectNodeContents(target);
         sel.removeAllRanges();
@@ -576,129 +582,484 @@ export function buildFocusInputScript() {
         sel.getRangeAt(0).collapse(false);
       }
     }
-    return { ok: true };
+    return {
+      ok: true,
+      hasDraft: draftInfo.hasDraft,
+      hasTextDraft: draftInfo.hasTextDraft,
+      hasAttachments: draftInfo.hasAttachments,
+      attachmentCount: draftInfo.attachmentCount,
+      href,
+      chatId,
+    };
   })()`;
 }
 
-export function buildClickSendScript() {
+export function buildVerifyComposerScript({
+  expectedChatId,
+  expectedText = '',
+  requireText = false,
+  allowUploadedAttachments = false,
+  hasMention = false,
+  mentionName = '',
+  mentionTool = '',
+  beforeTyping = false,
+  clearEmptyMention = false,
+  baseline,
+  expectedAttachmentCount,
+  attachmentToken,
+} = {}) {
+  const { enforce, target } = normalizeExpectedChatId(expectedChatId);
+  const normalizedExpected = normalizeExpectedTextForScript(expectedText);
+  const expectedLength = normalizedExpected.length;
+  const mentionLower = String(mentionName || '').trim().replace(/^@+/, '').toLowerCase();
+  return `(() => {
+    const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
+    const composerAttachmentSels = ${JSON.stringify(GEMINI_COMPOSER_ATTACHMENT_SELECTORS)};
+    const excludedComposerAncestors = ${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)};
+    const enforceExpectedChatId = ${JSON.stringify(enforce)};
+    const expectedChatId = ${JSON.stringify(target)};
+    const requireText = ${JSON.stringify(Boolean(requireText))};
+    const allowUploadedAttachments = ${JSON.stringify(Boolean(allowUploadedAttachments))};
+    const hasMention = ${JSON.stringify(Boolean(hasMention))};
+    const mentionLower = ${JSON.stringify(mentionLower)};
+    const expectedLength = ${expectedLength};
+    const expectedExact = ${JSON.stringify(normalizedExpected)};
+    ${attachmentGuard({ allowUploadedAttachments, expectedAttachmentCount, attachmentToken })}
+    ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    ${DOM_CHECK_TARGET_CHAT_PREAMBLE}
+    ${DOM_INSPECT_DRAFT_PREAMBLE}
+    ${DOM_VERIFY_COMPOSER_TEXT_PREAMBLE}
+
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const chatId = extractGeminiChatIdInPage(href);
+    const base = { href, chatId };
+    if (!matchesExpectedTarget(href, chatId, enforceExpectedChatId, expectedChatId)) {
+      return {
+        ok: false,
+        code: 'CHAT_ID_MISMATCH',
+        error: expectedChatId
+          ? 'Gemini tab navigated away from expected chat before submit.'
+          : 'Gemini tab is not on blank /app page before submit.',
+        expectedChatId,
+        ...base,
+      };
+    }
+    ${conversationGuard(baseline)}
+    const draftInfo = inspectComposerDraft();
+    if (!draftInfo.inputFound) {
+      return {
+        ok: false,
+        code: 'INPUT_NOT_FOUND',
+        error: 'Gemini chat input box disappeared before submit.',
+        ...base,
+      };
+    }
+    if (attachmentMismatch(draftInfo)) {
+      return {
+        ok: false,
+        code: allowUploadedAttachments ? 'ATTACHMENT_MISMATCH' : 'DRAFT_ATTACHMENTS_EXIST',
+        error: '网页附件与本轮待发附件不一致，已停止发送。',
+        hasAttachments: draftInfo.hasAttachments,
+        attachmentCount: draftInfo.attachmentCount,
+        ...base,
+      };
+    }
+    const uploading = draftInfo.uploading;
+    if (uploading) {
+      return {
+        ok: false,
+        code: 'UPLOAD_IN_PROGRESS',
+        error: 'Composer attachment upload is still in progress.',
+        uploading: true,
+        hasAttachments: draftInfo.hasAttachments,
+        attachmentCount: draftInfo.attachmentCount,
+        ...base,
+      };
+    }
+    const actualNorm = draftInfo.normalizedText;
+    const verifyTextRes = verifyExpectedComposerText(draftInfo, expectedExact, {
+      requireText,
+      hasMention,
+      mentionLower,
+      mentionTool: ${JSON.stringify(mentionTool)},
+      beforeTyping: ${JSON.stringify(beforeTyping)},
+    });
+    const textMatches = verifyTextRes.ok;
+    if (!verifyTextRes.ok) {
+      return {
+        ok: false,
+        code: verifyTextRes.code,
+        error: verifyTextRes.error,
+        textLength: actualNorm.length,
+        expectedLength,
+        textMatches: false,
+        hasAttachments: draftInfo.hasAttachments,
+        attachmentCount: draftInfo.attachmentCount,
+        ...base,
+      };
+    }
+    ${clearEmptyMention && beforeTyping && !expectedLength && hasMention && mentionTool ? `
+    // The same focused connector, verified empty body, unchanged conversation
+    // and zero previews were checked together in this evaluation.
+    const input = draftInfo.inputEl;
+    const sel = window.getSelection?.();
+    if (!sel || !input.isContentEditable || draftInfo.hasAttachments || !document.execCommand) return { ok: false };
+    const range = document.createRange();
+    range.selectNodeContents(input);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.execCommand('delete', false);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    ` : ''}
+    if (${JSON.stringify(beforeTyping && expectedLength > 0)} && draftInfo.inputEl.isContentEditable) {
+      const sel = window.getSelection();
+      if (!sel) return { ok: false, code: 'INPUT_NOT_FOCUSED', error: '无法核对输入光标。' };
+      const range = document.createRange();
+      range.selectNodeContents(draftInfo.inputEl);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    return {
+      ok: true,
+      inputFound: true,
+      hasDraft: draftInfo.hasDraft,
+      hasTextDraft: draftInfo.hasTextDraft,
+      hasAttachments: draftInfo.hasAttachments,
+      attachmentCount: draftInfo.attachmentCount,
+      uploading: false,
+      mentionTool: draftInfo.chipTool,
+      textLength: actualNorm.length,
+      textMatches,
+      ...base,
+    };
+  })()`;
+}
+
+function finalSelectionGuard(selection) {
+  if (!selection) return '';
+  return `
+    const picker = ${buildDetectModelSwitcherScript(selection.modelLabel, { open: false })};
+    if (!picker.alreadySelected || (${selection.reasoningEffort !== undefined} && (picker.reasoningEffort
+        ? picker.reasoningEffort !== ${JSON.stringify(selection.reasoningEffort)}
+        : picker.currentText !== ${JSON.stringify(selection.currentText)}))) {
+      return { clicked: false, blocked: true, code: 'MODEL_SELECTION_CHANGED', error: '发送前网页模型或推理等级发生变化，请检查网页草稿并重新选择。' };
+    }`;
+}
+
+export function buildClickSendScript(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const { enforce, target } = normalizeExpectedChatId(opts.expectedChatId);
+  const verifyState = opts.expectedText !== undefined || opts.requireText !== undefined || opts.allowUploadedAttachments !== undefined;
+  const normalizedExpected = verifyState ? normalizeExpectedTextForScript(opts.expectedText) : '';
+  const requireText = Boolean(opts.requireText);
+  const allowUploadedAttachments = Boolean(opts.allowUploadedAttachments);
+  const hasMention = Boolean(opts.hasMention);
+  const mentionLower = String(opts.mentionName || '').trim().replace(/^@+/, '').toLowerCase();
   return `(() => {
     const sendSels = ${JSON.stringify(GEMINI_SEND_SELECTORS)};
+    const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
+    const composerAttachmentSels = ${JSON.stringify(GEMINI_COMPOSER_ATTACHMENT_SELECTORS)};
+    const excludedComposerAncestors = ${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)};
+    const enforceExpectedChatId = ${JSON.stringify(enforce)};
+    const expectedChatId = ${JSON.stringify(target)};
+    const verifyState = ${JSON.stringify(verifyState)};
+    const requireText = ${JSON.stringify(requireText)};
+    const allowUploadedAttachments = ${JSON.stringify(allowUploadedAttachments)};
+    const hasMention = ${JSON.stringify(hasMention)};
+    const mentionLower = ${JSON.stringify(mentionLower)};
+    const expectedExact = ${JSON.stringify(normalizedExpected)};
+    ${attachmentGuard(opts)}
     ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    ${DOM_CHECK_TARGET_CHAT_PREAMBLE}
+    ${DOM_INSPECT_DRAFT_PREAMBLE}
+    ${DOM_VERIFY_COMPOSER_TEXT_PREAMBLE}
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const chatId = extractGeminiChatIdInPage(href);
+    if (!matchesExpectedTarget(href, chatId, enforceExpectedChatId, expectedChatId)) {
+      return {
+        clicked: false,
+        blocked: true,
+        code: 'CHAT_ID_MISMATCH',
+        error: expectedChatId
+          ? 'Gemini tab navigated away from expected chat before clicking send.'
+          : 'Gemini tab is not on blank /app page before clicking send.',
+        expectedChatId,
+        chatId,
+        href,
+      };
+    }
+    ${conversationGuard(opts.baseline)}
+    ${finalSelectionGuard(opts.verifiedSelection)}
+    let verified = !verifyState;
+    if (verifyState) {
+      const draftInfo = inspectComposerDraft();
+      if (!draftInfo.inputFound) {
+        return { clicked: false, blocked: true, verified: false, code: 'INPUT_NOT_FOUND', error: 'Gemini chat input box disappeared before clicking send.', chatId, href };
+      }
+      if (attachmentMismatch(draftInfo)) {
+        return {
+          clicked: false,
+          blocked: true,
+          verified: false,
+          code: allowUploadedAttachments ? 'ATTACHMENT_MISMATCH' : 'DRAFT_ATTACHMENTS_EXIST',
+          error: '发送前附件发生变化，已停止发送。',
+          hasAttachments: draftInfo.hasAttachments,
+          attachmentCount: draftInfo.attachmentCount,
+          chatId,
+          href,
+        };
+      }
+      const uploading = draftInfo.uploading;
+      if (uploading) {
+        return {
+          clicked: false,
+          blocked: true,
+          verified: false,
+          code: 'UPLOAD_IN_PROGRESS',
+          error: 'Composer attachment upload is still in progress.',
+          uploading: true,
+          chatId,
+          href,
+        };
+      }
+      const verifyTextRes = verifyExpectedComposerText(draftInfo, expectedExact, {
+        requireText,
+        hasMention,
+        mentionLower,
+        mentionTool: ${JSON.stringify(opts.mentionTool || '')},
+      });
+      if (!verifyTextRes.ok) {
+        return {
+          clicked: false,
+          blocked: true,
+          verified: false,
+          code: verifyTextRes.code,
+          error: verifyTextRes.error,
+          textLength: draftInfo.normalizedText.length,
+          expectedLength: expectedExact.length,
+          chatId,
+          href,
+        };
+      }
+      verified = true;
+    }
+    const composerEl = findVisibleInput();
+    const inputFocused = Boolean(composerEl && isInsideEl(document.activeElement, composerEl));
+    const composerScope = composerScopeOf(composerEl);
+    const candidates = new Map();
     for (const sel of sendSels) {
-      for (const el of document.querySelectorAll(sel)) {
-        if (isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {
-          el.click();
-          return { clicked: true, selector: sel };
-        }
+      for (const el of composerScope.querySelectorAll(sel)) {
+        if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+        if (el.closest?.(excludedComposerAncestors)) continue;
+        const label = String(el.getAttribute('aria-label') || '').trim();
+        if (label && !/^(?:send(?: (?:message|prompt))?|发送(?:消息|提示(?:词)?)?)$/i.test(label)) continue;
+        if (!candidates.has(el)) candidates.set(el, sel);
       }
     }
-    return { clicked: false };
+    if (composerEl && candidates.size === 1) {
+      const [el, selector] = candidates.entries().next().value;
+      el.click();
+      return { clicked: true, verified, selector, chatId, href, inputFocused, scoped: composerScope !== document };
+    }
+    return { clicked: false, verified, chatId, href, inputFocused };
   })()`;
 }
 
-export function buildClickStopScript() {
+export function buildClickStopScript(expectedChatId) {
+  const { enforce, target } = normalizeExpectedChatId(expectedChatId);
   return `(() => {
     const stopSels = ${JSON.stringify(GEMINI_STOP_SELECTORS)};
+    const enforceExpectedChatId = ${JSON.stringify(enforce)};
+    const expectedChatId = ${JSON.stringify(target)};
     ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    ${DOM_CHECK_TARGET_CHAT_PREAMBLE}
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const chatId = extractGeminiChatIdInPage(href);
+    if (!matchesExpectedTarget(href, chatId, enforceExpectedChatId, expectedChatId)) {
+      return {
+        clicked: false,
+        blocked: true,
+        code: 'CHAT_ID_MISMATCH',
+        error: expectedChatId
+          ? 'Gemini tab navigated away from expected chat before clicking stop.'
+          : 'Gemini tab is not on blank /app page before clicking stop.',
+        expectedChatId,
+        chatId,
+        href,
+      };
+    }
     for (const sel of stopSels) {
       for (const el of document.querySelectorAll(sel)) {
         if (isVisible(el)) {
           const btn = el.closest('button') || el;
           btn.click();
-          return { clicked: true };
+          return { clicked: true, chatId, href };
         }
       }
     }
-    return { clicked: false };
+    return { clicked: false, chatId, href };
   })()`;
 }
 
-export function buildReadResponseScript(baselineCount, baselineIds = [], baselineTextHeads = []) {
-  return `(() => {
+export function buildReadResponseScript(
+  baselineCount,
+  baselineIds = [],
+  baselineTextHeads = [],
+  baselineThoughtHeads = [],
+  baselineUserCount = 0,
+  options = {},
+) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const baselineLastUserId = String(opts.baselineLastUserId || '').trim();
+  const allowIdenticalShortReply = opts.allowIdenticalShortReply !== false;
+  const finalRead = opts.finalRead === true;
+  const reusable = opts.asReader === true;
+  const inspectDraft = opts.inspectDraft === true;
+  return `${reusable ? '(__finalRead) => {' : '(() => {'}
     const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
     const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
     const respSels = ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)};
     const bodySels = ${JSON.stringify(GEMINI_RESPONSE_BODY_SELECTORS)};
     const noiseAncestorSel = ${JSON.stringify(GEMINI_NOISE_ANCESTOR_SELECTOR)};
+    const userSels = ${JSON.stringify(GEMINI_USER_SELECTORS)};
+    const userTextSels = ${JSON.stringify(GEMINI_USER_TEXT_SELECTORS)};
+    const userAttachmentSels = ${JSON.stringify(GEMINI_USER_ATTACHMENT_SELECTORS)};
+    const thoughtSel = ${JSON.stringify(GEMINI_THOUGHT_SELECTORS.join(', '))};
+    const pageErrorSels = ${JSON.stringify(GEMINI_PAGE_ERROR_SELECTORS)};
+    ${ASSISTANT_ATTACHMENTS}
     const baselineIdList = ${JSON.stringify(Array.isArray(baselineIds) ? baselineIds.filter(Boolean) : [])};
     const baselineIdSet = new Set(baselineIdList);
-    const baselineHeadList = ${JSON.stringify(Array.isArray(baselineTextHeads) ? baselineTextHeads.filter((s) => typeof s === 'string' && s.length >= 16) : [])};
+    const baselineHeadList = ${JSON.stringify(Array.isArray(baselineTextHeads) ? baselineTextHeads.filter((s) => typeof s === 'string' && s.trim().length > 0) : [])};
+    const baselineThoughtHeadList = ${JSON.stringify(Array.isArray(baselineThoughtHeads) ? baselineThoughtHeads.filter((s) => typeof s === 'string' && s.trim().length > 0) : [])};
+    const baselineUserQueryCount = ${Number(baselineUserCount) || 0};
+    const baselineLastUserIdStr = ${JSON.stringify(baselineLastUserId)};
+    const allowIdenticalShortReply = ${JSON.stringify(allowIdenticalShortReply)};
     ${DOM_IS_VISIBLE_PREAMBLE}
     ${DOM_IS_INSIDE_EL_PREAMBLE}
     ${DOM_IS_BUSY_PREAMBLE}
     ${DOM_IS_NOISE_EL_PREAMBLE}
     ${DOM_GET_RESP_ID_PREAMBLE}
+    ${DOM_GET_USER_ID_PREAMBLE}
+    ${DOM_COMPARE_DOC_ORDER_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_THOUGHTS_PREAMBLE}
+    ${DOM_NORM_FINGERPRINT_PREAMBLE}
+    ${DOM_EXTRACT_ATTACHMENTS_PREAMBLE}
     ${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_PLAIN_PREAMBLE}
+    ${DOM_EXTRACT_USER_TEXT_PREAMBLE}
     ${DOM_EXTRACT_BODY_PANELS_PREAMBLE}
-    const extractThoughtsText = (thoughtRoot) => {
-      if (!thoughtRoot) return '';
-      const headerRe = /^(show thinking|hide thinking|thinking|thought process|显示思路|隐藏思路|思考过程|正在思考)$/i;
-      const walkThought = (node) => {
-        if (!node) return '';
-        if (node.nodeType === 3) return String(node.nodeValue || '');
-        if (node.nodeType !== 1) return '';
-        const tag = String(node.tagName || '').toUpperCase();
-        if (tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'SVG' || tag === 'STYLE' || tag === 'SCRIPT') return '';
-        if (typeof node.getAttribute === 'function' && (node.getAttribute('aria-hidden') === 'true' || node.getAttribute('role') === 'button')) return '';
-        if (tag === 'BR') return '\\n';
-        const inner = Array.from(node.childNodes || []).map(walkThought).join('');
-        if (tag === 'P' || tag === 'DIV' || tag === 'LI') {
-          const t = inner.trim();
-          return t ? (t + '\\n') : '';
-        }
-        return inner;
-      };
-      const raw = walkThought(thoughtRoot).replace(/\\n{3,}/g, '\\n\\n').trim();
-      if (!raw) return '';
-      const lines = raw.split(/\\r?\\n/).map((s) => s.trim()).filter((l) => l && !headerRe.test(l));
-      return lines.join('\\n').trim();
-    };
+    ${DOM_EXTRACT_ASSISTANT_CONTENT_PREAMBLE}
+    ${DOM_RESPONSE_STATUS}
+    ${inspectDraft ? `const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
+    const composerAttachmentSels = ${JSON.stringify(GEMINI_COMPOSER_ATTACHMENT_SELECTORS)};
+    const excludedComposerAncestors = ${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)};
+    ${DOM_INSPECT_DRAFT_PREAMBLE}` : DOM_HISTORY_EDIT_PREAMBLE}
 
-    let nodes = [];
-    for (const sel of respSels) {
-      const found = Array.from(document.querySelectorAll(sel));
-      if (found.length > nodes.length) nodes = found;
-    }
+    const nodes = selectRoleNodes(document, respSels);
+    const userNodes = selectRoleNodes(document, userSels);
     const count = nodes.length;
+    const userQueryCount = userNodes.length;
     const lastNodeCandidate = nodes.length > 0 ? nodes[nodes.length - 1] : null;
+    const lastUserNode = userNodes.length > 0 ? userNodes[userNodes.length - 1] : null;
     const lastId = getRespId(lastNodeCandidate);
-    const hasNew = (baselineIdSet.size > 0 && lastId)
+    const lastUserId = lastUserNode ? getUserId(lastUserNode) : '';
+    const { text: lastUserText, plain: lastUserPlainText, attachmentCount: lastUserAttachmentCount } = extractUserParts(lastUserNode);
+    const orderMap = buildDocOrderMap();
+    const userIdAdvanced = Boolean(baselineLastUserIdStr && lastUserId && lastUserId !== baselineLastUserIdStr);
+
+    let hasNew = (baselineIdSet.size > 0 && lastId)
       ? !baselineIdSet.has(lastId)
       : (count > ${Number(baselineCount) || 0});
+
+    let docOrderUserBeforeResp = false;
+    if (lastNodeCandidate && lastUserNode) {
+      const cmp = compareDocOrder(lastUserNode, lastNodeCandidate, orderMap);
+      if (cmp < 0) {
+        docOrderUserBeforeResp = true;
+      } else if (cmp > 0) {
+        // Structural DOM order guard: latest user-query appears AFTER latest model-response,
+        // so the new reply node has not mounted yet and lastNodeCandidate belongs to an earlier turn.
+        hasNew = false;
+      }
+    }
+    if (hasNew && !userIdAdvanced && baselineUserQueryCount > 0 && userQueryCount > 0 && userQueryCount <= baselineUserQueryCount && count <= ${Number(baselineCount) || 0}) {
+      hasNew = false;
+    }
+
+    let sameNewContainer = false;
+    if (hasNew && lastNodeCandidate && lastUserNode && lastId && !baselineIdSet.has(lastId)) {
+      if (lastUserId && lastUserId === lastId) {
+        sameNewContainer = true;
+      } else if (typeof lastNodeCandidate.closest === 'function' && typeof lastUserNode.closest === 'function') {
+        try {
+          const rc = lastNodeCandidate.closest('.conversation-container');
+          const uc = lastUserNode.closest('.conversation-container');
+          if (rc && uc && rc === uc) sameNewContainer = true;
+        } catch (_) {}
+      }
+    }
+    const userTurnAdvanced = Boolean(
+      (baselineUserQueryCount > 0 && userQueryCount > baselineUserQueryCount) ||
+      userIdAdvanced ||
+      sameNewContainer
+    );
+    const isConfirmedNewTurn = Boolean(
+      hasNew &&
+      userTurnAdvanced &&
+      (docOrderUserBeforeResp || sameNewContainer)
+    );
+
     const busy = isPageBusy(lastNodeCandidate, Boolean(hasNew && lastNodeCandidate));
     let text = '';
     let thoughts = '';
+    let recycledText = false;
     if (hasNew && nodes.length > 0) {
       const last = nodes[nodes.length - 1];
-      const thoughtEl = typeof last.querySelector === 'function'
-        ? last.querySelector('thinking-overlay, model-thoughts, .thoughts-container, .thoughts-content')
-        : null;
-      if (thoughtEl) {
-        thoughts = extractThoughtsText(thoughtEl);
-      }
-      const hasStructuredContainer = Boolean(
-        thoughtEl ||
-        (typeof last.querySelector === 'function' && last.querySelector('message-content, .markdown-main-panel'))
-      );
-      const bodyRes = extractBodyPanels(last, thoughtEl, hasStructuredContainer, { skipEmptyInnerText: true });
-      text = bodyRes.text || '';
-      if (text && thoughts && text === thoughts) {
-        text = '';
-      }
-      // Reject recycled historical response text that matches any prior turn's head fingerprint
-      if (text && baselineHeadList.length > 0) {
-        const normHead = text.replace(/\\s+/g, ' ').trim().slice(0, 64);
-        if (normHead.length >= 16 && baselineHeadList.some((h) => normHead.startsWith(h) || h.startsWith(normHead))) {
+      const assistant = extractAssistantContent(last, { skipEmptyInnerText: ${reusable ? '!__finalRead' : JSON.stringify(!finalRead)} });
+      thoughts = assistant.thoughts;
+      text = assistant.text;
+      // A hidden panel can leave a visible attachment or paragraph behind.
+      // Compare the full response too, without streaming the hidden content.
+      const wholeText = text && assistant.skippedPanel && baselineHeadList.length
+        ? extractAssistantContent(last, { skipEmptyInnerText: false }).text : text;
+      const recycledFragment = wholeText !== text && matchesBaselineFingerprint(wholeText, baselineHeadList);
+      // Reject recycled historical response/thoughts matching any prior turn's normalized fingerprint.
+      // Exception: when this turn is structurally confirmed to be a brand-new turn (new user query
+      // strictly preceding this response or sharing a brand-new container) and generation is idle,
+      // allow legitimate exact short replies (<= 24 normalized chars) repeating a prior short reply.
+      if (text && (recycledFragment || matchesBaselineFingerprint(text, baselineHeadList))) {
+        const allowSameShort = Boolean(
+          allowIdenticalShortReply &&
+          !busy &&
+          isConfirmedNewTurn &&
+          isExactShortBaselineMatch(text, baselineHeadList, 24)
+        );
+        if (recycledFragment || !allowSameShort) {
           text = '';
+          thoughts = '';
+          recycledText = true;
         }
+      }
+      if (thoughts && matchesBaselineFingerprint(thoughts, baselineThoughtHeadList)) {
+        thoughts = '';
       }
     }
     let pageError = '';
     if (!text && !busy) {
-      const errSels = ['[role="alert"]', '.error-message', 'mat-snack-bar-container', '.snackbar-message'];
-      for (const esel of errSels) {
-        const el = document.querySelector(esel);
-        if (isVisible(el)) {
+      for (const esel of pageErrorSels) {
+        for (const el of document.querySelectorAll(esel)) {
+          if (!isVisible(el) || el.closest?.('message-content, .markdown, user-query, model-thoughts')) continue;
+          const response = el.closest?.('model-response, [data-message-author-role="model"]');
+          if (response && (!hasNew || !isInsideEl(el, lastNodeCandidate))) continue;
           const msg = String(el.innerText || el.textContent || '').trim();
           if (msg && /something went wrong|error|limit|try again|unavailable|出了点问题|错误|上限|请重试|无法/i.test(msg)) {
             pageError = msg.slice(0, 240);
@@ -707,8 +1068,27 @@ export function buildReadResponseScript(baselineCount, baselineIds = [], baselin
         }
       }
     }
-    return { count, hasNew, containerId: lastId, text, thoughts, busy, pageError, href: window.location.href, title: document.title };
-  })()`;
+    return {
+      count,
+      hasNew,
+      ${inspectDraft ? 'hasDraft: inspectComposerDraft().hasDraft,' : ''}
+      editing: historyEditing(),
+      terminal: hasNew && !busy ? terminalStatus(lastNodeCandidate) : '',
+      containerId: lastId,
+      lastUserText,
+      lastUserPlainText,
+      lastUserAttachmentCount,
+      lastUserId,
+      userQueryCount,
+      text,
+      thoughts,
+      recycledText,
+      busy,
+      pageError,
+      href: window.location.href,
+      title: document.title,
+    };
+  }${reusable ? '' : ')()'}`;
 }
 
 export function buildClickMentionOptionScript(mentionName) {
@@ -717,7 +1097,7 @@ export function buildClickMentionOptionScript(mentionName) {
     const targetLower = ${JSON.stringify(target.toLowerCase())};
     if (!targetLower) return { selected: false };
     const sels = ${JSON.stringify(GEMINI_MENTION_OPTION_SELECTORS)};
-    const excludedAncestors = 'side-navigation-v2, bard-sidenav-container, nav, rich-textarea, model-response';
+    const excludedAncestors = ${JSON.stringify(GEMINI_EXCLUDED_MENTION_ANCESTORS)};
     ${DOM_IS_VISIBLE_PREAMBLE}
     const isExcluded = (el) => {
       if (!el || typeof el.closest !== 'function') return false;
@@ -728,38 +1108,70 @@ export function buildClickMentionOptionScript(mentionName) {
       : null;
     const searchRoot = (popupRoot && isVisible(popupRoot)) ? popupRoot : document;
     const candidates = [];
+    const seen = new Set();
     const activeSels = searchRoot === popupRoot
       ? ['[role="menuitem"]', '[role="option"]', 'button', 'mat-option', '.mat-mdc-option', '.mention-item']
-      : sels;
+      : sels.filter(s => /(?:mention|extension|mat-option)/.test(s));
     for (const sel of activeSels) {
       for (const el of searchRoot.querySelectorAll(sel)) {
-        if (!isVisible(el) || isExcluded(el)) continue;
+        if (!isVisible(el) || isExcluded(el) || seen.has(el)) continue;
+        seen.add(el);
+        if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) continue;
         const txt = String(el.innerText || el.textContent || '').trim();
         if (!txt) continue;
-        const lower = txt.toLowerCase();
-        if (lower === targetLower || lower === ('@' + targetLower) || lower.includes(targetLower)) {
-          candidates.push({ el, txt, exact: lower === targetLower || lower === ('@' + targetLower), len: txt.length });
-        }
+        const [label, ...detail] = txt.split(/\\r?\\n/).map(s => s.trim());
+        if (label.replace(/^@/, '').toLowerCase() !== targetLower) continue;
+        if (detail.some(s => /^(?:关联|连接|添加|重新关联|connect|link|add|reconnect)$/i.test(s))) continue;
+        const key = String(el.getAttribute?.('data-item-key') || '');
+        const parts = key.match(/^\\d+:([^:]+)::(.+)$/);
+        if (parts && parts[2].trim().toLowerCase() !== targetLower) continue;
+        const tool = el.getAttribute?.('data-mention-tool-name') || parts?.[1] || '';
+        candidates.push({ el, txt: label, tool });
       }
     }
-    if (candidates.length === 0) return { selected: false };
-    candidates.sort((a, b) => (a.exact !== b.exact ? (a.exact ? -1 : 1) : a.len - b.len));
+    if (candidates.length !== 1) return { selected: false };
     const best = candidates[0];
     best.el.click();
-    return { selected: true, text: best.txt };
+    return { selected: true, text: best.txt, tool: best.tool };
   })()`;
 }
 
-export function buildOpenModelMenuScript() {
+function pickerTargetGuard(expectedChatId) {
+  if (expectedChatId === undefined) return '';
+  return `const targetCheck = ${buildCheckPageChatIdScript(expectedChatId)};
+    if (!targetCheck.ok) return targetCheck;`;
+}
+
+const visibleModelMenus = `Array.from(document.querySelectorAll('gem-menu[data-test-id="gem-mode-menu"]'))
+      .filter(el => isVisible(el) && el.getAttribute('data-visible') !== 'false' && el.getAttribute('aria-hidden') !== 'true')`;
+
+// A model overlay can render later than its trigger. While waiting, never
+// mistake an unrelated navigation menu or the @-mention popup for a model.
+const modelRows = `
+    const menus = ${visibleModelMenus};
+    const modeMenu = menus.length === 1 ? menus[0] : null;
+    const elements = modeMenu ? modeMenu.querySelectorAll('[role="menuitemradio"]')
+      : menus.length ? [] : document.querySelectorAll(${JSON.stringify(GEMINI_MODEL_OPTION_SELECTORS.join(', '))});
+    const enabledRow = el => isVisible(el) && !el.disabled && !el.hasAttribute?.('disabled') && el.getAttribute('aria-disabled') !== 'true'
+      && el.getAttribute('aria-hidden') !== 'true' && !el.closest?.('[value="thinking_level"]')
+      && !el.closest?.(${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)})
+      && (modeMenu || !el.closest?.('gem-menu'));`;
+
+export function buildOpenModelMenuScript(expectedChatId, { retry = false } = {}) {
   return `(() => {
+    ${pickerTargetGuard(expectedChatId)}
     const sels = ${JSON.stringify(GEMINI_MODEL_SWITCHER_SELECTORS)};
     ${DOM_IS_VISIBLE_PREAMBLE}
+    if (${visibleModelMenus}.length) return { found: true, openedMenu: false, alreadyOpen: true };
     for (const sel of sels) {
       for (const el of document.querySelectorAll(sel)) {
-        if (!isVisible(el)) continue;
+        if (!isVisible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true'
+            || el.closest?.(${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)})) continue;
         const raw = String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
         const firstLine = raw.split(/\\r?\\n/).map((s) => s.trim()).find(Boolean) || raw;
-        el.click();
+        const button = el.querySelector?.('button');
+        if (button?.disabled || button?.getAttribute('aria-disabled') === 'true') continue;
+        (${JSON.stringify(retry)} && button ? button : el).click();
         return { found: true, openedMenu: true, currentText: firstLine };
       }
     }
@@ -767,33 +1179,20 @@ export function buildOpenModelMenuScript() {
   })()`;
 }
 
-export function buildReadModelMenuOptionsScript() {
+export function buildReadModelMenuOptionsScript(expectedChatId) {
   return `(() => {
-    const sels = ${JSON.stringify(GEMINI_MODEL_OPTION_SELECTORS)};
+    ${pickerTargetGuard(expectedChatId)}
     const ignoreRe = /^(upgrade|learn more|manage|settings|help|feedback|thinking level|升级|了解更多|设置|帮助|反馈|思考等级)$/i;
     ${DOM_IS_VISIBLE_PREAMBLE}
     ${DOM_PARSE_MODEL_ITEM_PREAMBLE}
-    const modeMenu = typeof document.querySelector === 'function'
-      ? document.querySelector('gem-menu[data-test-id="gem-mode-menu"]')
-      : null;
-    const elements = (modeMenu && isVisible(modeMenu))
-      ? Array.from(modeMenu.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]'))
-      : (() => {
-          const out = [];
-          for (const sel of sels) {
-            for (const el of document.querySelectorAll(sel)) out.push(el);
-          }
-          return out;
-        })();
+    ${modelRows}
     const seen = new Set();
+    const duplicates = new Set();
     const options = [];
     for (const el of elements) {
-      if (!isVisible(el)) continue;
+      if (!enabledRow(el)) continue;
       const modeId = typeof el.getAttribute === 'function' ? String(el.getAttribute('data-mode-id') || '').trim() : '';
-      const itemVal = typeof el.getAttribute === 'function' ? String(el.getAttribute('value') || '').trim() : '';
-      const ariaDisabled = typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true';
-      if (ariaDisabled || el.disabled) continue;
-      if (/^upsell_/i.test(modeId) || itemVal === 'thinking_level') continue;
+      if (/^upsell_/i.test(modeId) || el.getAttribute('value') === 'thinking_level') continue;
       const raw = String(el.innerText || el.textContent || '').trim();
       if (!raw) continue;
       const lines = raw.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
@@ -801,7 +1200,7 @@ export function buildReadModelMenuOptionsScript() {
       const { label, description } = parseModelItemText(lines);
       if (!label || label.length > 60 || ignoreRe.test(label)) continue;
       const key = label.toLowerCase();
-      if (seen.has(key)) continue;
+      if (seen.has(key)) { duplicates.add(key); continue; }
       seen.add(key);
       const ariaChecked = typeof el.getAttribute === 'function' && (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true');
       const classSelected = Boolean(el.classList && (el.classList.contains('selected') || el.classList.contains('mdc-list-item--selected') || el.classList.contains('mat-mdc-option-active')));
@@ -809,77 +1208,124 @@ export function buildReadModelMenuOptionsScript() {
       options.push({
         label,
         description,
-        selected: Boolean(ariaChecked || classSelected || hasCheckIcon),
+        selected: el.getAttribute?.('aria-checked') === 'false' ? false : Boolean(ariaChecked || classSelected || hasCheckIcon),
         ...(modeId ? { modeId } : {}),
       });
     }
-    return { options };
+    const thinking = Array.from(modeMenu?.querySelectorAll('[value="thinking_level"]') || [])
+      .find(el => isVisible(el) && el.getAttribute('aria-hidden') !== 'true');
+    return {
+      options: options.filter(o => !duplicates.has(o.label.toLowerCase())), menu: menus.length > 0,
+      ambiguous: Array.from(duplicates),
+      hasModelRows: Boolean(modeMenu?.querySelector?.('[data-mode-id]')),
+      hasThinkingLevels: isVisible(thinking) && !thinking.disabled && !thinking.hasAttribute?.('disabled') && thinking.getAttribute('aria-disabled') !== 'true',
+    };
   })()`;
 }
 
-export function buildDetectModelSwitcherScript(targetLabel) {
+export function buildDetectModelSwitcherScript(targetLabel, { open = true, expectedChatId } = {}) {
   const cleanTarget = String(targetLabel || '').replace(/\s+/g, ' ').trim();
   return `(() => {
+    ${pickerTargetGuard(expectedChatId)}
     const targetLower = ${JSON.stringify(cleanTarget.toLowerCase())};
-    if (!targetLower) return { found: false, alreadySelected: false };
+    if (!targetLower && ${JSON.stringify(open)}) return { found: false, alreadySelected: false };
     const sels = ${JSON.stringify(GEMINI_MODEL_SWITCHER_SELECTORS)};
     ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_THINKING_LEVEL_PREAMBLE}
+    const norm = s => String(s || '').replace(/\\s+/g, ' ').trim();
+    const text = node => isVisible(node) ? norm(node.innerText || node.textContent) : '';
     for (const sel of sels) {
       for (const el of document.querySelectorAll(sel)) {
         if (!isVisible(el)) continue;
-        const raw = String(el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim();
-        const firstLine = (raw.split(/\\r?\\n/).map((s) => s.trim()).find(Boolean) || raw).replace(/\\s+/g, ' ').trim();
-        const firstLower = firstLine.toLowerCase();
-        const rawLower = raw.replace(/\\s+/g, ' ').trim().toLowerCase();
-        const alreadySelected = firstLower === targetLower || rawLower === targetLower;
-        if (alreadySelected) {
-          return { found: true, alreadySelected: true, currentText: firstLine };
+        const primary = text(el.querySelector?.('.picker-primary-text'));
+        const secondary = text(el.querySelector?.('.picker-secondary-text'));
+        const currentText = [primary, secondary].filter(Boolean).join(' ') || text(el) || norm(el.getAttribute?.('aria-label'));
+        // A bare brand + model carries no effort information. Only a separate
+        // level token or a Chinese suffix identifies a level on the button.
+        const suffix = currentText.match(/(?:\\s+([a-z]+)|\\s*([低中高]))$/i);
+        const reasoningEffort = effortId(suffix?.[1] || suffix?.[2]);
+        let modelLabel = reasoningEffort ? currentText.slice(0, suffix.index).trim() : currentText;
+        if (!targetLower.startsWith('gemini')) {
+          modelLabel = modelLabel.replace(/^gemini(?:\\s+|(?=[a-z0-9\\u4e00-\\u9fff]))/i, '').trim();
         }
+        const alreadySelected = Boolean(targetLower && modelLabel.toLowerCase() === targetLower);
+        const result = { found: true, alreadySelected, currentText, modelLabel, reasoningEffort };
+        if (alreadySelected || !${JSON.stringify(open)} || el.disabled || el.getAttribute?.('aria-disabled') === 'true') return result;
         el.click();
-        return { found: true, alreadySelected: false, openedMenu: true, currentText: firstLine };
+        return { ...result, openedMenu: true };
       }
     }
     return { found: false, alreadySelected: false };
   })()`;
 }
 
-export function buildClickModelOptionScript(targetLabel, targetModeId = '') {
+// On Gemini the expandable thinking_level row owns its own menuitemradio
+// children. Never look for a level by text elsewhere on the page.
+export function buildThinkingLevelScript({ modelLabel = '', expectedChatId, expand = false, select = '' } = {}) {
+  return `(() => {
+    ${pickerTargetGuard(expectedChatId)}
+    ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_THINKING_LEVEL_PREAMBLE}
+    const menus = ${visibleModelMenus};
+    if (menus.length !== 1) return { menu: menus.length > 0 };
+    const menu = menus[0];
+    const { options } = ${buildReadModelMenuOptionsScript()};
+    const current = options.filter(o => o.selected);
+    const expected = ${JSON.stringify(modelLabel.toLowerCase())};
+    if (current.length !== 1 || (expected && current[0].label.toLowerCase() !== expected)) return { menu: true };
+    const state = { menu: true, options, modelLabel: current[0].label };
+    const enabled = el => !el.disabled && !el.hasAttribute?.('disabled') && el.getAttribute('aria-disabled') !== 'true' && el.getAttribute('aria-hidden') !== 'true';
+    const groups = Array.from(menu.querySelectorAll('[value="thinking_level"]')).filter(el => isVisible(el) && el.getAttribute('aria-hidden') !== 'true');
+    if (groups.length !== 1 || !enabled(groups[0]) || !enabled(menu)) return state;
+    const group = groups[0];
+    const radios = Array.from(group.querySelectorAll('[role="menuitemradio"]')).filter(el => isVisible(el) && el.getAttribute('aria-hidden') !== 'true');
+    if (group.getAttribute('aria-busy') === 'true') return state;
+    if (group.getAttribute('aria-expanded') === 'false' || !radios.length) {
+      if (group.getAttribute('aria-expanded') === 'true') state.efforts = [];
+      if (${JSON.stringify(expand)} && group.getAttribute('aria-expanded') !== 'true') {
+        group.click();
+        state.expanded = true;
+      }
+      return state;
+    }
+    const entries = radios.map(el => {
+      const label = el.querySelector('.label')?.textContent || String(el.innerText || el.textContent || '').trim().split(/\\r?\\n/)[0];
+      const id = effortId(label);
+      const checked = el.getAttribute('aria-checked');
+      const selected = checked === 'true' || (checked === null && el.classList.contains('selected'));
+      return { el, id, selected, english: label.trim().toLowerCase() === id, available: id && enabled(el) && !el.getAttribute('data-mode-id') };
+    });
+    const unique = entries.filter(e => e.available && entries.filter(other => other.id === e.id).length === 1);
+    const selected = entries.filter(e => e.selected);
+    if (unique.length && (selected.length !== 1 || !unique.includes(selected[0]))) return state;
+    if (!unique.length && entries.some(e => !e.id || e.available)) return state;
+    state.efforts = unique.map(e => e.id);
+    if (!unique.length) return state;
+    if (unique.every(e => e.english)) state.effortLanguage = 'en';
+    state.reasoningEffort = selected[0].id;
+    const target = unique.find(e => e.id === ${JSON.stringify(select)});
+    if (target && !target.selected) {
+      target.el.click();
+      state.clicked = true;
+    }
+    return state;
+  })()`;
+}
+
+export function buildClickModelOptionScript(targetLabel, targetModeId = '', expectedChatId) {
   const cleanTarget = String(targetLabel || '').replace(/\s+/g, ' ').trim();
   const cleanModeId = String(targetModeId || '').trim();
   return `(() => {
+    ${pickerTargetGuard(expectedChatId)}
     const targetLower = ${JSON.stringify(cleanTarget.toLowerCase())};
     const targetModeId = ${JSON.stringify(cleanModeId)};
     if (!targetLower) return { selected: false };
-    const sels = ${JSON.stringify(GEMINI_MODEL_OPTION_SELECTORS)};
     ${DOM_IS_VISIBLE_PREAMBLE}
     ${DOM_PARSE_MODEL_ITEM_PREAMBLE}
-    if (targetModeId && !/^upsell_/i.test(targetModeId)) {
-      const escapedModeId = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
-        ? CSS.escape(targetModeId)
-        : targetModeId.replace(/([\\\\"\\[\\]'=])/g, '\\\\$1');
-      const byId = typeof document.querySelector === 'function'
-        ? document.querySelector('[data-mode-id="' + escapedModeId + '"]')
-        : null;
-      if (byId && isVisible(byId)) {
-        byId.click();
-        return { selected: true, text: ${JSON.stringify(cleanTarget)}, modeId: targetModeId };
-      }
-    }
-    const modeMenu = typeof document.querySelector === 'function'
-      ? document.querySelector('gem-menu[data-test-id="gem-mode-menu"]')
-      : null;
-    const elements = (modeMenu && isVisible(modeMenu))
-      ? Array.from(modeMenu.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]'))
-      : (() => {
-          const out = [];
-          for (const sel of sels) {
-            for (const el of document.querySelectorAll(sel)) out.push(el);
-          }
-          return out;
-        })();
+    ${modelRows}
     const matches = [];
     for (const el of elements) {
-      if (!isVisible(el)) continue;
+      if (!enabledRow(el)) continue;
       const modeId = typeof el.getAttribute === 'function' ? String(el.getAttribute('data-mode-id') || '').trim() : '';
       const itemVal = typeof el.getAttribute === 'function' ? String(el.getAttribute('value') || '').trim() : '';
       if (/^upsell_/i.test(modeId) || itemVal === 'thinking_level') continue;
@@ -888,18 +1334,9 @@ export function buildClickModelOptionScript(targetLabel, targetModeId = '') {
       const lines = txt.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
       const parsedLabel = parseModelItemText(lines).label || txt;
       const labelLower = parsedLabel.toLowerCase();
-      const fullLower = txt.replace(/\\s+/g, ' ').trim().toLowerCase();
-      let score = -1;
-      if (labelLower === targetLower) score = 0;
-      else if (fullLower === targetLower) score = 1;
-      else if (labelLower.includes(targetLower)) score = 2;
-      else if (fullLower.includes(targetLower)) score = 3;
-      if (score >= 0) {
-        matches.push({ el, txt: parsedLabel, modeId, score, len: parsedLabel.length });
-      }
+      if (labelLower === targetLower) matches.push({ el, txt: parsedLabel, modeId });
     }
-    if (matches.length === 0) return { selected: false };
-    matches.sort((a, b) => (a.score !== b.score ? a.score - b.score : a.len - b.len));
+    if (matches.length !== 1 || (targetModeId && matches[0].modeId !== targetModeId)) return { selected: false };
     const best = matches[0];
     best.el.click();
     return { selected: true, text: best.txt, ...(best.modeId ? { modeId: best.modeId } : {}) };
@@ -911,58 +1348,62 @@ export function buildClickModelOptionScript(targetLabel, targetModeId = '') {
  * Intended to be evaluated with `returnByValue: false` so the returned RemoteObject can be
  * passed to `DOM.requestNode` -> `DOM.setFileInputFiles`.
  */
-export function buildFindImageFileInputScript() {
+const uploadInspection = ({ mentionName = '', mentionTool = '' } = {}) => `
+    const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
+    const composerAttachmentSels = ${JSON.stringify(GEMINI_COMPOSER_ATTACHMENT_SELECTORS)};
+    const excludedComposerAncestors = ${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)};
+    ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_INSPECT_DRAFT_PREAMBLE}
+    const draft = inspectComposerDraft();
+    const expectedChip = ${JSON.stringify(mentionName.toLowerCase())};
+    const expectedTool = ${JSON.stringify(mentionTool)};
+    const occupied = draft.editing || (expectedChip ?
+      (draft.chipCount !== 1 || !draft.chipVisible || draft.chipLabel.toLowerCase() !== expectedChip || !draft.chipTool
+        || (expectedTool && draft.chipTool !== expectedTool) || !['', ' '].includes(draft.normalizedText)) : draft.hasTextDraft);
+    const scope = composerScopeOf(draft.inputEl);`;
+
+export function buildFindImageFileInputScript(options) {
   return `(() => {
-    const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    ${uploadInspection(options)}
+    if (!draft.inputFound || occupied || draft.hasAttachments || draft.uploading) return null;
+    const inputs = Array.from(scope.querySelectorAll('input[type="file"]')).filter(el => !el.disabled && !el.closest?.(excludedComposerAncestors));
     if (inputs.length === 0) return null;
-    const imageSpecific = inputs.find((el) => /image/i.test(String(el.getAttribute('accept') || el.accept || '')));
+    const imageSpecific = inputs.find((el) => /image\\//i.test(String(el.getAttribute('accept') || el.accept || '')));
     if (imageSpecific) return imageSpecific;
     const inUploader = inputs.find((el) => el.closest && el.closest('uploader, images-files-uploader'));
-    return inUploader || inputs[0];
+    return inUploader || null;
   })()`;
 }
 
 /**
  * Inspect composer upload preview state after calling `DOM.setFileInputFiles`.
  */
-export function buildCheckUploadReadyScript(prevPreviewCount = 0) {
+export function buildCheckUploadReadyScript(prevPreviewCount = 0, { count = 1, token = '', ...options } = {}) {
   return `(() => {
+    ${uploadInspection(options)}
     const sendSels = ${JSON.stringify(GEMINI_SEND_SELECTORS)};
-    ${DOM_IS_VISIBLE_PREAMBLE}
-    const previewSels = [
-      'uploader-file-preview',
-      'file-preview',
-      '.file-preview',
-      '.file-preview-container',
-      'uploader img[src^="blob:"]',
-      'uploader img[src^="data:"]',
-      'images-files-uploader img[src^="blob:"]',
-      'images-files-uploader img[src^="data:"]',
-      '[data-test-id*="file-preview"]',
-    ];
-    let previewCount = 0;
-    for (const sel of previewSels) {
-      previewCount = Math.max(previewCount, document.querySelectorAll(sel).length);
-    }
-    const uploadingSels = [
-      'uploader mat-progress-spinner',
-      'uploader mat-progress-bar',
-      'images-files-uploader mat-progress-spinner',
-      'images-files-uploader mat-progress-bar',
-      '.upload-progress',
-    ];
-    const uploading = uploadingSels.some((sel) => isVisible(document.querySelector(sel)));
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    const { attachmentCount: previewCount, uploading, editing, hasTextDraft, inputFound } = draft;
     const sendReady = sendSels.some((sel) => {
-      for (const el of document.querySelectorAll(sel)) {
+      for (const el of scope.querySelectorAll(sel)) {
         if (isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true') return true;
       }
       return false;
     });
+    const ready = inputFound && !occupied && !uploading && sendReady && previewCount === ${Number(prevPreviewCount) + Number(count)};
+    const token = ${JSON.stringify(token)};
+    if (ready && token) for (const preview of draft.previews) preview[Symbol.for('localmcp:upload')] = token;
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const chatId = extractGeminiChatIdInPage(href);
     return {
       previewCount,
       uploading,
       sendReady,
-      ready: !uploading && (previewCount > ${Number(prevPreviewCount) || 0} || sendReady),
+      href,
+      chatId,
+      ready, editing, hasTextDraft, inputFound, occupied,
     };
   })()`;
 }

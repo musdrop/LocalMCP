@@ -1,0 +1,525 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { DOM_EXTRACT_CLEAN_TEXT_PREAMBLE } from '../dsh-plugin/cdp/dom-selectors.js';
+import {
+  createGeminiBindingStore, createGeminiCdpLlmAdapter, GEMINI_CDP_PROVIDER_ID, GEMINI_CDP_MODEL_ID,
+} from '../dsh-plugin/gemini-cdp-llm.js';
+import { createWebTurnWriter } from '../dsh-plugin/host/web-turn-writer.js';
+import { importHost } from './helpers/import-agent.mjs';
+import { commitCompletedDshTurn, reconcileSyncLedger } from '../dsh-plugin/sync/ledger.js';
+
+const sid = 'reply-qa';
+const href = 'https://gemini.google.com/app/replyqa';
+const chatId = 'app:replyqa';
+const user = { id: 'human-1', role: 'user', content: [{ type: 'text', text: 'question' }] };
+const testImage = fileURLToPath(new URL('../docs/panel.png', import.meta.url));
+
+// Only the simulated browser advances the clock. The adapter, delivery journal,
+// first-frame checks and stream continuation are the production code paths.
+function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {}) {
+  const time = Date.now();
+  const state = { ticks: 0, seconds: 0, stops: 0, sends: 0, fullReads: [], views: [], settings,
+    history: [], writes: [], messages: [user], historyReads: 0, uploads: [], prompts: [], uploaded: 0, cleanups: 0 };
+  t.mock.method(Date, 'now', () => time + state.seconds * 1000);
+  const store = createGeminiBindingStore({ stateFile: null });
+  store.set(sid, { chatUrl: href, tabId: 'tab' });
+  const { ctx, writes } = importHost(sid, { lastTurn: 1, messages: state.messages, flush: async () => state.flush?.() });
+  state.writes = writes;
+  const writer = createWebTurnWriter(ctx, { geminiBindingStore: store, hasActiveTurn: () => state.running });
+  t.after(() => writer.dispose());
+  let typed = '', submitted = '', adapter;
+  const fetchImpl = async url => {
+    assert.ok(url.endsWith('/json/list'));
+    return { ok: true, json: async () => [{ id: 'tab', type: 'page', url: href, webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/tab' }] };
+  };
+  function evaluate(x) {
+    const base = { ok: true, href, chatId };
+    const last = { lastUserId: `u${state.sends + 1}`, lastUserText: submitted || 'old', lastUserPlainText: submitted || 'old',
+      lastUserAttachmentCount: state.lastAttachments || 0, userQueryCount: state.sends + 1 };
+    if (x.includes('ready: inputFound')) return { ...base, ...last, ready: true, readyState: 'complete', busy: !!state.generating, hasDraft: false,
+      responseCount: 1, responseIds: ['u1'], ...state.baselineOverride };
+    if (x.includes('const pairNodesInDocOrder')) {
+      state.historyReads++;
+      state.beforeHistory?.(state.historyReads);
+      return { ...base, turns: state.history, href: state.location || href, busy: false, editing: !!state.editing };
+    }
+    if (x.includes('at-mentions-menu-redesign-panel')) { typed = ''; return { selected: true, text: 'LocalMCP' }; }
+    if (x.includes('attachmentCount: previewCount')) return { ...base, inputFound: true, ready: true, uploading: false, occupied: false, previewCount: state.uploaded };
+    if (x.includes('sendSels')) {
+      if (state.uploaded && state.blockClick) return { ...base, clicked: false, blocked: true, code: 'SUBMIT_BLOCKED' };
+      submitted = typed;
+      state.submitted = submitted;
+      state.prompts.push(submitted);
+      state.lastAttachments = state.uploaded;
+      state.uploaded = 0;
+      state.sends++;
+      if (state.lastAttachments && state.unknownClick) return {};
+      return { ...base, clicked: true, selector: 'button.send-button', inputFocused: true, verified: true };
+    }
+    if (x.includes('baselineIdSet')) {
+      const frame = { ...last, href, containerId: last.lastUserId, count: last.userQueryCount, hasNew: true, busy: false, text: '' };
+      if (tool) {
+        const fire = tool;
+        tool = false;
+        if (typeof fire === 'function') fire(null, adapter, state);
+        else adapter.recordExternalToolCall(sid, { name: 'read', arguments: {}, execResult: { isError: false, content: [] } });
+        return { ...frame, busy: true };
+      }
+      const view = adapter.getSyncState(sid).responseWait;
+      state.views.push(view);
+      state.fullReads.push(x.includes('const assistant = extractAssistantContent(last, { skipEmptyInnerText: false })'));
+      const step = frames[state.ticks++];
+      if (!step) throw Error('Unexpected extra poll');
+      const { at, callback, ...snapshot } = step;
+      state.seconds = at;
+      callback?.(view, adapter, state);
+      return { ...frame, ...snapshot };
+    }
+    if (x.includes('const stopSels =')) { state.stops++; return { ...base, clicked: true }; }
+    if (x.includes('textMatches') && x.includes("document.execCommand('delete', false)")) state.cleanups++;
+    if (x.includes('textMatches')) return { ...base, inputFound: true, textMatches: true, mentionTool: 'custom_1', hasDraft: true,
+      hasTextDraft: !!typed, hasAttachments: !!state.uploaded, attachmentCount: state.uploaded, uploading: false, textLength: typed.length };
+    if (x.includes('scrollIntoView')) return { ...base, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0 };
+    return base;
+  }
+  class Browser extends EventTarget {
+    constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event('open'))); }
+    close() { queueMicrotask(() => this.dispatchEvent(new Event('close'))); }
+    send(raw) {
+      const m = JSON.parse(raw);
+      if (m.method === 'Input.insertText') typed += m.params.text;
+      let result = {};
+      if (m.method === 'Runtime.evaluate') result = m.params.returnByValue === false
+        ? { result: state.failUpload ? {} : { objectId: 'file' } } : { result: { value: evaluate(m.params.expression) } };
+      if (m.method === 'DOM.requestNode') result = { nodeId: 42 };
+      if (m.method === 'DOM.setFileInputFiles') {
+        state.uploaded = m.params.files.length;
+        state.uploads.push({ at: state.seconds, files: m.params.files, queued: adapter.getPendingImageCounts()[sid] });
+      }
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ id: m.id, result }) })));
+    }
+  }
+  adapter = createGeminiCdpLlmAdapter({ cdpUrl: 'http://127.0.0.1:9222', bindingStore: store,
+    getRuntimeSettings: () => state.settings, fetchImpl, WebSocketImpl: Browser, isMainRequest: () => true,
+    pollIntervalMs: 2, modelMenuTimeoutMs: 1, onReplyRecovered: writer.appendRecoveredReply,
+    getDshConversationTurns: writer.getDshConversationTurns, isSessionBusy: writer.isSessionTurnOpen, ...opts });
+  t.after(() => adapter.disposeAllActiveTurns());
+  async function run(signal = AbortSignal.timeout(5000), requestMessages = [user]) {
+    const req = { provider: GEMINI_CDP_PROVIDER_ID, model: GEMINI_CDP_MODEL_ID, sessionId: sid, messages: requestMessages, signal };
+    const chunks = [];
+    for await (const ch of adapter.stream(req)) chunks.push(ch);
+    if (chunks.at(-1)?.reason?.kind === 'tool-calls') {
+      const id = chunks.find(ch => ch.block?.type === 'tool-call').block.id;
+      adapter.consumeReplayResult(id);
+      const messages = [...requestMessages, { role: 'assistant', content: [{ type: 'tool-call', id, name: 'read', arguments: '{}' }] },
+        { role: 'tool', toolCallId: id, content: [{ type: 'text', text: 'ok' }] }];
+      for await (const ch of adapter.stream({ ...req, messages })) chunks.push(ch);
+    }
+    return { reason: chunks.at(-1)?.reason, text: chunks.filter(ch => ch.type === 'text-delta').map(ch => ch.text).join(''),
+      blocks: chunks.filter(ch => ch.block?.type === 'text').map(ch => ch.block.text) };
+  }
+  return { state, run, adapter, store };
+}
+
+function readImage(_, adapter, state) {
+  const replayId = adapter.recordExternalToolCall(sid, { name: 'read_image', resultPromise: state.pendingTool, execResult: { content: [] } });
+  state.queued = adapter.queueTurnImageDelivery(sid, { path: testImage, replayId });
+}
+const emptyTools = () => [0, 1, 2].map(at => ({ at, hasNew: false, containerId: 'u1' }));
+const answer = start => [0, 1, 3].map(dt => ({ at: start + dt, text: 'seen' }));
+
+test('a late image from a previous request cannot join the new question in the same session', async t => {
+  const h = createBrowser(t, answer(0), { tool: (_, adapter, state) => {
+    state.queued = adapter.queueTurnImageDelivery(sid, { path: testImage, replayId: 'lmcp_echo_old_turn' });
+  } });
+  const out = await h.run();
+  assert.equal(out.reason.kind, 'stop');
+  assert.deepEqual(h.state.queued, { queued: false, position: 0 });
+  assert.equal(h.state.uploads.length, 0);
+  assert.equal(h.state.sends, 1);
+});
+
+test('read_image without a new response node sends once after two idle seconds and anchors both physical questions', async t => {
+  const h = createBrowser(t, [...emptyTools(), ...answer(3)], { tool: readImage });
+  const out = await h.run();
+  assert.equal(out.reason.kind, 'stop', JSON.stringify(out));
+  assert.deepEqual(out.blocks, ['seen']);
+  assert.deepEqual(h.state.uploads, [{ at: 2, files: [testImage], queued: 1 }]);
+  assert.equal(h.state.sends, 2);
+  assert.match(h.state.prompts[1], /<dsh-image-manifest source="read_image"/);
+  const { syncLedger, pendingDelivery } = h.store.get(sid);
+  assert.equal(pendingDelivery, undefined);
+  assert.deepEqual(syncLedger.entries.map(e => [e.containerId, e.webTurnIdx, e.completion]), [['u2', 1, 'tool_only'], ['u3', 2, undefined]]);
+  const rec = reconcileSyncLedger({ ledger: syncLedger, webTurns: [
+    { containerId: 'u2', userText: h.state.prompts[0], assistantText: '' },
+    { containerId: 'u3', userText: h.state.prompts[1], assistantText: 'seen' },
+    { containerId: 'u4', userText: 'later', assistantText: 'native' },
+  ] });
+  assert.deepEqual(rec.newWebTurns.map(t => t.containerId), ['u4']);
+  assert.equal(h.adapter.getSyncState(sid).failedFollowup, undefined);
+});
+
+test('unchanged pre-tool text, running tool and busy page delay image drain until a fresh idle window', async t => {
+  let settle;
+  const intro = 'checking';
+  const h = createBrowser(t, [0, 1, 2, 3, 6, 7, 8, 9, 10, 11].map(at => ({ at, text: intro,
+    busy: at === 8, callback: at === 2 ? readImage : at === 6 ? () => settle() : undefined })).concat(answer(12)));
+  h.state.pendingTool = new Promise(resolve => { settle = resolve; });
+  const out = await h.run();
+  assert.deepEqual(out.blocks, [intro, 'seen'], JSON.stringify(out));
+  assert.equal(h.state.uploads[0].at, 11);
+  assert.equal(h.store.get(sid).syncLedger.entries[0].completion, undefined);
+});
+
+for (const [cause, frame] of [['draft', { hasDraft: true }], ['different user turn', { lastUserId: 'other' }], ['changed text', { lastUserText: 'changed' }]]) {
+  test(`image delivery stops before upload on ${cause}`, async t => {
+    const h = createBrowser(t, [{ at: 0 }, { at: 2, ...frame }], { tool: readImage });
+    const out = await h.run();
+    assert.equal(out.reason.kind, 'error');
+    assert.equal(h.state.sends, 1);
+    assert.equal(h.state.uploads.length, 0);
+    const failed = h.adapter.getSyncState(sid).failedFollowup;
+    assert.equal(failed.imageCount, 1);
+    assert.equal(h.adapter.updateFollowup(sid, failed.id, 'arm_followup').ok, false);
+    assert.equal(h.adapter.updateFollowup(sid, failed.id, 'discard_followup').ok, true);
+    assert.equal(h.adapter.getSyncState(sid).failedFollowup, undefined);
+  });
+}
+
+test('a failed image upload remains unarmed and is attached once to a deliberately selected future question', async t => {
+  const h = createBrowser(t, [...emptyTools(), ...answer(3), ...answer(9)], { tool: readImage });
+  h.state.failUpload = true;
+  const out = await h.run();
+  assert.equal(out.reason.failure?.code, 'ATTACHMENT_UPLOAD_FAILED', JSON.stringify(out));
+  assert.equal(h.state.cleanups, 1);
+  assert.equal(h.store.get(sid).pendingDelivery, undefined);
+  assert.equal(h.store.get(sid).syncLedger.entries.at(-1).completion, 'tool_only');
+  const failed = h.adapter.getSyncState(sid).failedFollowup;
+  assert.equal(failed.armed, false);
+  h.state.failUpload = false;
+  const send = id => h.run(undefined, [{ id, role: 'user', content: [{ type: 'text', text: id }] }]);
+  assert.equal((await send('ordinary')).reason.kind, 'stop');
+  assert.equal(h.state.uploads.length, 0);
+  assert.equal(h.adapter.updateFollowup(sid, 'stale', 'arm_followup').ok, false);
+  for (const mode of ['arm_followup', 'disarm_followup', 'arm_followup']) assert.equal(h.adapter.updateFollowup(sid, failed.id, mode).ok, true);
+  const retry = await send('please retry');
+  assert.equal(retry.reason.kind, 'stop', JSON.stringify(retry));
+  assert.equal(h.state.uploads.length, 1);
+  assert.match(h.state.submitted, /read_image[\s\S]*please retry/);
+  assert.equal(h.adapter.getSyncState(sid).failedFollowup, undefined);
+});
+
+test('an uncertain second click stays fenced and cannot be silently retried', async t => {
+  const h = createBrowser(t, emptyTools(), { tool: readImage });
+  h.state.unknownClick = true;
+  const out = await h.run();
+  assert.equal(out.reason.failure?.code, 'SUBMIT_UNCONFIRMED', JSON.stringify(out));
+  const failed = h.adapter.getSyncState(sid).failedFollowup;
+  assert.equal(failed.blocked, true);
+  assert.equal(h.adapter.updateFollowup(sid, failed.id, 'arm_followup').ok, false);
+  assert.ok(h.store.get(sid).pendingDelivery.id);
+  assert.equal((await h.run()).reason.kind, 'error');
+  assert.equal(h.state.sends, 2);
+});
+
+test('a deterministic block on a follow-up keeps the acknowledged nonempty predecessor recoverable', async t => {
+  const h = createBrowser(t, [{ at: 0, text: 'intro' }, { at: 1, text: 'intro' }, { at: 2, callback: readImage },
+    { at: 3, text: 'intro' }, { at: 5, text: 'intro' }]);
+  h.state.blockClick = true;
+  assert.equal((await h.run()).reason.failure?.code, 'SUBMIT_BLOCKED');
+  const pending = h.store.get(sid).pendingDelivery;
+  assert.equal(pending.acknowledged, true);
+  assert.equal(pending.containerId, 'u2');
+  assert.equal(h.state.sends, 1);
+});
+
+test('stable post-tool prose cannot bypass missing user identity or loop past the final read', async t => {
+  const h = createBrowser(t, [0, 1, 4, 61, 62].map(at => ({ at, text: 'ready', lastUserId: '' })),
+    { tool: readImage, settings: { replyTimeoutMinutes: 1 } });
+  assert.equal((await h.run()).reason.failure?.code, 'CDP_TIMEOUT');
+  assert.equal(h.state.uploads.length, 0);
+  assert.equal(h.state.ticks, 5);
+});
+
+const extractText = runInNewContext(`${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}\nextractCleanText`, { isNoiseEl: () => false });
+const codeBlock = textContent => extractText({ nodeType: 1, tagName: 'DIV', childNodes: [{ nodeType: 1, tagName: 'PRE', textContent }] });
+
+for (const lastBusy of [false, true]) {
+  test(`growing a code block with the last line arriving while busy=${lastBusy} closes exactly once`, async t => {
+    const first = codeBlock('print(1)');
+    const final = codeBlock('print(1)\nprint(2)');
+    const h = createBrowser(t, [{ at: 0, busy: true, text: first }, { at: 1, busy: true, text: first },
+      { at: 2, busy: lastBusy, text: final }, { at: 3, text: final }, { at: 5, text: final }]);
+    const out = await h.run();
+    assert.equal(out.reason.kind, 'stop');
+    assert.equal(out.text, final);
+    assert.deepEqual(out.blocks, [final]);
+  });
+}
+
+for (const [initial, final] of [['The answer was A.', 'Correction: the answer is B.'],
+  ['删除这段文字', '删除'], ['运行工具', '运行**工具**'], ['| key | value |\n| --- | --- |', '| key | value | note |\n| --- | --- | --- |']]) {
+  test(`a late rewrite of ${initial} replaces the block and cannot confirm the old preview`, async t => {
+    const h = createBrowser(t, [{ at: 0, busy: true, text: initial }, { at: 1, busy: true, text: initial },
+      { at: 2, busy: true, text: 'intermediate' }, { at: 3, text: final }, { at: 5, text: final }], { flushSession: async () => {} });
+    const out = await h.run();
+    assert.deepEqual(out.blocks, [final]);
+    assert.equal(out.text, initial);
+    const assistant = { role: 'assistant', id: 'a', content: [{ type: 'text', text: initial }] };
+    h.state.messages.push(assistant);
+    assert.equal(await h.adapter.confirmSessionDelivery(sid), false);
+    assistant.content[0].text = final;
+    assert.equal(await h.adapter.confirmSessionDelivery(sid), true);
+  });
+}
+
+test('a replacement after tool replay only rewrites the current step', async t => {
+  const intro = 'I will check.';
+  const h = createBrowser(t, [{ at: 0, busy: true, text: intro }, { at: 1, busy: true, text: intro },
+    { at: 2, callback: (_, a) => a.recordExternalToolCall(sid, { name: 'read', execResult: { content: [] } }) },
+    { at: 3, text: intro + ' result A' }, { at: 4, text: intro + ' result A' },
+    { at: 5, text: intro + ' result B' }, { at: 8, text: intro + ' result B' }]);
+  assert.deepEqual((await h.run()).blocks, [intro, ' result B']);
+});
+
+for (const [intro, final, answer] of [
+  ['可以，我查一下。', '可以', '可以'],
+  ['正在核对配置。', '正在**核对**配置。\n\n配置已更新。', '\n\n配置已更新。'],
+  ['检查 `config`。', '检查 config。\n\n已完成。', '\n\n已完成。'],
+  ['第一点。', '另一个结论。\n\n第二点。', '另一个结论。\n\n第二点。'],
+]) {
+  test(`after a tool, preserve the final answer when the previous panel changes from ${intro}`, async t => {
+    const h = createBrowser(t, [{ at: 0, busy: true, text: intro }, { at: 1, busy: true, text: intro },
+      { at: 2, callback: (_, a) => a.recordExternalToolCall(sid, { name: 'read', execResult: { content: [] } }) },
+      { at: 3, text: final }, { at: 4, text: final }, { at: 6, text: final }], { flushSession: async () => {} });
+    const out = await h.run();
+    assert.equal(out.reason.kind, 'stop');
+    assert.deepEqual(out.blocks, [intro, answer]);
+    h.state.messages.push({ id: 'a1', role: 'assistant', content: intro }, { id: 'a2', role: 'assistant', content: answer });
+    assert.equal(await h.adapter.confirmSessionDelivery(sid), true);
+  });
+}
+
+test('post-tool reply arriving five minutes later stays in the same browser turn', async t => {
+  const h = createBrowser(t, [{ at: 0, busy: true }, { at: 35 }, { at: 80 }, { at: 250 },
+    { at: 300, text: 'answer' }, { at: 301, text: 'answer' }, { at: 302, text: 'answer' }, { at: 304, text: 'answer' }], { tool: true });
+  const out = await h.run();
+  assert.equal(out.reason.kind, 'stop', JSON.stringify(out));
+  assert.equal(out.text, 'answer');
+  assert.equal(h.state.sends, 1);
+  assert.ok(h.state.views.some(v => v?.stage === 'after_tool'));
+  assert.equal(h.adapter.getSyncState(sid).responseWait, undefined);
+});
+
+test('a recycled transient first frame never reaches the stream or the final block', async t => {
+  const h = createBrowser(t, [{ at: 0, busy: true, text: 'stale'.repeat(180) }, { at: 1, busy: true },
+    { at: 2, text: 'unrelated' }, { at: 3, text: 'new' }, { at: 4, text: 'new answer' },
+    { at: 5, text: 'new answer' }, { at: 7, text: 'new answer' }]);
+  const out = await h.run();
+  assert.equal(out.text, 'new answer');
+  assert.deepEqual(out.blocks, ['new answer']);
+});
+
+test('busy snapshots extend the wait past 15 minutes, then an idle answer settles in two seconds', async t => {
+  const h = createBrowser(t, [{ at: 899, busy: true }, { at: 1200, busy: true }, { at: 1900, busy: true },
+    { at: 2000, text: 'ok' }, { at: 2001, text: 'ok' }, { at: 2002, text: 'ok' }, { at: 2003, text: 'ok' }]);
+  const out = await h.run();
+  assert.equal(out.text, 'ok');
+  assert.equal(h.state.stops, 0);
+  assert.equal(h.state.seconds, 2003);
+});
+
+test('idle timeout performs a final read, preserves the page and keeps the confirmed delivery recoverable', async t => {
+  const h = createBrowser(t, [{ at: 0 }, { at: 899 }, { at: 900 }, { at: 901 }]);
+  const out = await h.run();
+  assert.equal(out.reason.failure.code, 'CDP_TIMEOUT');
+  assert.equal(out.reason.failure.retryable, false);
+  assert.equal(h.state.views.at(-1).stage, 'checking');
+  assert.deepEqual(h.state.fullReads, [false, false, false, true]);
+  assert.equal(h.state.seconds, 901);
+  assert.equal(h.state.stops, 0);
+  assert.equal(h.store.get(sid).pendingDelivery.acknowledged, true);
+  assert.equal(h.adapter.getSyncState(sid).canRecoverReply, true);
+});
+
+test('last-chance full read still requires a confirmed, stable answer and respects per-turn settings', async t => {
+  const h = createBrowser(t, [{ at: 0, callback: (_, __, s) => { s.settings.replyTimeoutMinutes = 20; } }, { at: 60 },
+    { at: 61, text: 'late' }, { at: 62, text: 'late' }, { at: 63, text: 'late' }, { at: 66, text: 'late' }], { settings: { replyTimeoutMinutes: 1 } });
+  assert.equal((await h.run()).text, 'late');
+  assert.equal(h.state.views[2].stage, 'checking');
+  assert.ok(h.state.fullReads.slice(2).every(Boolean));
+  assert.equal(h.state.stops, 0);
+});
+
+test('tool idle time restarts after generation and can exceed the general inactivity window', async t => {
+  const h = createBrowser(t, [{ at: 0 }, { at: 90, busy: true }, { at: 120 }, { at: 239 }, { at: 240 }, { at: 241 }],
+    { tool: true, settings: { replyTimeoutMinutes: 1, postToolTimeoutMinutes: 2 } });
+  const out = await h.run();
+  assert.equal(out.reason.failure.code, 'CDP_TIMEOUT');
+  assert.equal(h.state.seconds, 241);
+  assert.deepEqual(h.state.fullReads, [false, false, false, false, false, true]);
+  assert.equal(h.state.stops, 0);
+  assert.equal(h.state.sends, 1);
+});
+
+test('a stop during CDP evaluation is scoped to this wait, preserves the page and discards the in-flight frame', async t => {
+  const results = [];
+  const h = createBrowser(t, [{ at: 0, text: 'candidate' }, { at: 1, text: 'candidate', callback(view, adapter) {
+    results.push(adapter.stopWaiting('other', view.id), adapter.stopWaiting(sid, 'stale'),
+      adapter.stopWaiting(sid, view.id), adapter.stopWaiting(sid, view.id));
+  } }]);
+  const out = await h.run();
+  assert.equal(out.reason.kind, 'aborted');
+  assert.equal(out.text, '');
+  assert.deepEqual(results.map(r => r.status), ['stale_confirmation', 'stale_confirmation', 'wait_stopped', 'stale_confirmation']);
+  assert.equal(h.state.stops, 0);
+  assert.equal(h.adapter.getSyncState(sid).canRecoverReply, true);
+});
+
+test('the first frame after a tool must be consecutive, grow from the same container and survive a recycled frame', async t => {
+  const h = createBrowser(t, [{ at: 0, text: 'old', containerId: 'old' }, { at: 1, text: 'old' },
+    { at: 2, recycledText: true, text: 'old' }, { at: 3, text: 'old' }, { at: 4, text: 'real' },
+    { at: 5, text: 'real text' }, { at: 6, text: 'real text' }, { at: 8, text: 'real text' }], { tool: true });
+  const out = await h.run();
+  assert.equal(out.text, 'real text');
+  assert.equal(out.reason.kind, 'stop');
+});
+
+test('an immediate local stop retains the submission proof before the first reply poll completes', async t => {
+  const h = createBrowser(t, [{ at: 0, callback: (view, adapter) => adapter.stopWaiting(sid, view.id) }]);
+  assert.equal((await h.run()).reason.kind, 'aborted');
+  assert.equal(h.adapter.getSyncState(sid).canRecoverReply, true);
+  assert.equal(h.store.get(sid).pendingDelivery.containerId, 'u2');
+  assert.equal(h.state.stops, 0);
+});
+
+test('native cancellation still stops the confirmed web generation and cannot publish an in-flight reply', async t => {
+  const controller = new AbortController();
+  const h = createBrowser(t, [{ at: 0, busy: true, text: 'pending' },
+    { at: 1, busy: true, text: 'pending reply', callback: () => controller.abort() }]);
+  const out = await h.run(controller.signal);
+  assert.equal(out.reason.kind, 'aborted');
+  assert.equal(out.text, '');
+  assert.equal(h.state.stops, 1);
+  assert.equal(h.adapter.getSyncState(sid).canRecoverReply, false);
+});
+
+test('unchanged pre-tool text cannot finish a turn or renew the default ten-minute wait', async t => {
+  const old = 'I will check';
+  const h = createBrowser(t, [{ at: 0, text: old, busy: true }, { at: 1, text: old, busy: true },
+    { at: 2, text: 'discard me', callback: (_, adapter) => adapter.recordExternalToolCall(sid, {
+      name: 'read', arguments: {}, execResult: { isError: false, content: [] },
+    }) }, { at: 3, text: old }, { at: 600, text: old }, { at: 603, text: old }, { at: 604, text: old }]);
+  const out = await h.run();
+  assert.equal(out.reason.failure?.code, 'CDP_TIMEOUT');
+  assert.deepEqual(out.blocks, [old]);
+  assert.equal(h.state.seconds, 604);
+  assert.equal(h.state.stops, 0);
+  assert.notEqual(h.state.views.at(-1).id, h.state.views[0].id);
+  assert.equal(h.state.fullReads.at(-1), true);
+  h.state.history = [{ containerId: 'u2', userText: h.state.submitted, assistantText: old }];
+  const intent = { mode: 'recover_reply', syncToken: h.adapter.getSyncState(sid).syncToken };
+  assert.equal((await h.adapter.syncSessionFromWeb(sid, intent)).status, 'reply_pending');
+  assert.equal(h.state.writes.length, 0);
+  assert.equal(JSON.stringify(h.store.get(sid)).includes(old), false);
+});
+
+async function timedOutBrowser(t) {
+  const h = createBrowser(t, [{ at: 0 }, { at: 900 }, { at: 901 }], { stableMs: 1 });
+  commitCompletedDshTurn(h.store, sid, { chatUrl: href, tabId: 'tab', containerId: 'u1',
+    latestUserText: 'old', finalText: 'old response', webTurnIdx: 0, deliveryId: 'old-send', dshPairCount: 0 });
+  const out = await h.run();
+  assert.equal(out.reason.failure?.code, 'CDP_TIMEOUT');
+  const binding = h.store.get(sid);
+  assert.equal(binding.pendingDelivery.userMessageId, user.id);
+  h.state.history = [{ containerId: 'u1', userText: 'old', assistantText: 'old response' },
+    { containerId: 'u2', userText: h.state.submitted, assistantText: 'now complete', userAttachmentCount: 0 }];
+  const syncToken = h.adapter.getSyncState(sid).syncToken;
+  const recover = (opts = {}) => h.adapter.syncSessionFromWeb(sid, { mode: 'recover_reply', syncToken, ...opts });
+  return { ...h, binding, recover };
+}
+
+test('recovery appends only one assistant message, flushes, and commits exactly the acknowledged attempt', async t => {
+  const { adapter, recover, store, binding, state } = await timedOutBrowser(t);
+  assert.equal((await adapter.syncSessionFromWeb(sid, { mode: 'auto_pull' })).status, 'delivery_unknown');
+  assert.equal((await recover({ syncToken: undefined })).status, 'stale_confirmation');
+  assert.equal(state.historyReads, 0);
+  const results = await Promise.all([recover(), recover()]);
+  assert.deepEqual(results.map(r => r.status), ['reply_recovered', 'stale_confirmation'], JSON.stringify(results));
+  assert.equal(state.historyReads, 2);
+  assert.equal(state.sends, 1);
+  assert.equal(state.writes.length, 1);
+  assert.deepEqual(state.writes[0].map(e => e[0]), ['step/start', 'assistant/message', 'step/end']);
+  assert.equal(state.messages[1].content[0].text, 'now complete');
+  const after = store.get(sid);
+  assert.equal(after.pendingDelivery, undefined);
+  assert.equal(after.syncLedger.entries.at(-1).deliveryId, binding.pendingDelivery.id);
+  assert.equal(after.syncLedger.entries.at(-1).userMessageId, user.id);
+  assert.equal(after.syncLedger.entries.at(-1).assistantMessageIds[0], state.messages[1].id);
+  assert.equal(after.syncLedger.watermark.webTurnCount, 2);
+  assert.equal(after.syncLedger.watermark.dshTurnCount, 1);
+  assert.deepEqual(after.contextReceipt, binding.contextReceipt);
+  assert.equal(adapter.getSyncState(sid).syncStatus, 'in_sync');
+  assert.equal(JSON.stringify(after).includes('now complete'), false);
+});
+
+test('failed disk flush is retryable without duplicating the recovered assistant message', async t => {
+  const { recover, store, state } = await timedOutBrowser(t);
+  state.flush = () => { throw Error('mock disk failure'); };
+  assert.equal((await recover()).status, 'unavailable');
+  assert.ok(store.get(sid).pendingDelivery);
+  state.flush = undefined;
+  assert.equal((await recover()).status, 'reply_recovered');
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.sends, 1);
+});
+
+test('a later local question, an existing answer or a revised web anchor produces only a scoped preview', async t => {
+  const { recover, store, binding, state, adapter } = await timedOutBrowser(t);
+  for (const local of [{ ...user, id: 'later' }, { id: 'model', role: 'assistant', content: [{ type: 'text', text: 'other' }] }, null]) {
+    if (local) state.messages.push(local);
+    else state.history[0].assistantText = 'edited elsewhere';
+    const result = await recover();
+    assert.equal(result.status, 'reply_preview');
+    assert.equal(result.replyText, 'now complete');
+    if (local) state.messages.pop();
+  }
+  assert.deepEqual(store.get(sid), binding);
+  assert.equal(state.writes.length, 0);
+  assert.equal(state.sends, 1);
+  assert.equal(JSON.stringify(adapter.getSyncState(sid)).includes('now complete'), false);
+});
+
+test('recovery rejects an unverified, moving, stopped, recycled, busy or displaced web answer', async t => {
+  const { recover, store, state, binding } = await timedOutBrowser(t);
+  const history = state.history;
+  for (const patch of [{ containerId: 'wrong' }, { userText: 'different' }, { assistantText: '' }, { terminal: 'stopped' },
+    { terminal: 'failed' }, { recycledText: true }, { userAttachmentCount: 1 }]) {
+    state.history = [history[0], { ...history[1], ...patch }];
+    const res = await recover();
+    assert.equal(res.status, 'reply_pending');
+    assert.ok(!res.replyText);
+  }
+  state.history = [...history, history[1]];
+  assert.equal((await recover()).status, 'reply_pending');
+  state.history = history;
+  state.running = true;
+  assert.equal((await recover()).status, 'busy');
+  state.running = false;
+  state.generating = true;
+  assert.equal((await recover()).status, 'reply_pending');
+  state.generating = false;
+  state.location = 'https://gemini.google.com/app/other';
+  assert.equal((await recover()).status, 'tab_navigated');
+  state.location = href;
+  state.historyReads = 0;
+  state.beforeHistory = i => { if (i === 2) state.history[1].assistantText += ' changing'; };
+  assert.equal((await recover()).status, 'reply_pending');
+  assert.deepEqual(store.get(sid), binding);
+  state.beforeHistory = () => store.set(sid, { pendingDelivery: { ...binding.pendingDelivery, id: 'new-delivery' } });
+  assert.equal((await recover()).status, 'stale_confirmation');
+  assert.equal(state.writes.length, 0);
+  assert.equal(state.sends, 1);
+});

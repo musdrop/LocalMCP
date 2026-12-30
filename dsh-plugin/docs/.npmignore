@@ -1,0 +1,5 @@
+# Only public documentation belongs in the gateway's bundled plugin.
+*
+!DETAIL.md
+!DETAIL.zh.md
+!SYNC-V2.md

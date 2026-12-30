@@ -1,10 +1,13 @@
 // Gemini Web host: native DSH synchronization, model adapter and session tool bridge.
-import crypto from 'node:crypto';
 import path from 'node:path';
 
 import { createBridgeRuntime } from './bridge/session-pool.js';
-import { hashText, isSyntheticSystemUserMessage, normalizeForHash } from './sync/envelope.js';
-import { commitPulledWebTurns } from './sync/ledger.js';
+import { createWebTurnWriter } from './host/web-turn-writer.js';
+import { createChromeProfileManager } from './host/chrome-profile.js';
+import { clearInterruptedImports } from './host/import-turn.js';
+import { createAdmissionGate, startActiveSync } from './host/admission.js';
+import { watchModelSelections } from './host/model-selection.js';
+import { effortName } from './cdp/model-picker.js';
 import { BRIDGE_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from './rpc-contract.js';
 import {
   DEFAULT_DEDICATED_CDP_URL,
@@ -17,317 +20,32 @@ import {
   resolveDedicatedChromeProfileDir,
 } from './gemini-cdp-llm.js';
 import { createAuxiliaryModelRouter } from './llm/router.js';
+import { DEFAULT_WAIT_MINUTES, validWaitMinutes, waitSettings } from './llm/reply-wait.js';
 
-export { createBridgeRuntime };
+export { createBridgeRuntime, createWebTurnWriter };
 export { BRIDGE_VERSION } from './mcp-server.js';
 export const name = PACKAGE_NAME;
 export const inject = ['agents', 'tools'];
 
-export function createWebTurnWriter(ctx, {
-  geminiBindingStore,
-  activeAgentSteps = new Map(),
-  hasActiveTurn = () => false,
-} = {}) {
-  const writeLocks = new Map();
-  const deferredWebTurns = new Map();
-  const deferredMeta = new Map();
-  const flushTimers = new Map();
-  let disposed = false;
+function mapUiWebModels(rawModels) {
+  if (!Array.isArray(rawModels)) return [];
+  return rawModels.map((m) => {
+    const selected = Boolean(m && m.selected);
+    const effort = selected && effortName(m.reasoningEffort) ? m.reasoningEffort : undefined;
+    const item = {
+      label: m && m.label,
+      selected,
+      description: (m && m.description) || '',
+    };
+    if (effort) item.reasoningEffort = effort;
+    return item;
+  });
+}
 
-  function getLiveSession(sessionId) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) return null;
-    try {
-      const sessionsSvc = typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions;
-      if (sessionsSvc && typeof sessionsSvc.get === 'function') {
-        const s = sessionsSvc.get(sid);
-        if (s) return s;
-      }
-    } catch (_) { /* fallback below */ }
-    try {
-      const agent = ctx.agents && typeof ctx.agents.get === 'function' ? ctx.agents.get(sid) : null;
-      return (agent && agent.session) || null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function extractTextFromDshMessage(msg) {
-    if (!msg) return '';
-    if (typeof msg.content === 'string') return msg.content.trim();
-    if (!Array.isArray(msg.content)) return '';
-    return msg.content
-      .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text.trim())
-      .filter(Boolean)
-      .join('\n')
-      .trim();
-  }
-
-  function getDshConversationTurns(sessionId) {
-    const session = getLiveSession(sessionId);
-    if (!session || typeof session.deriveMessages !== 'function') return [];
-    let messages = [];
-    try {
-      messages = session.deriveMessages() || [];
-    } catch (_) {
-      return [];
-    }
-    const pairs = [];
-    let pendingUser = null;
-    for (const m of messages) {
-      if (!m) continue;
-      if (m.role === 'user') {
-        const text = extractTextFromDshMessage(m);
-        if (!text || isSyntheticSystemUserMessage(text)) continue;
-        if (pendingUser !== null) {
-          pairs.push({ index: pairs.length, userText: pendingUser, assistantText: '' });
-        }
-        pendingUser = text;
-      } else if (m.role === 'assistant') {
-        const text = extractTextFromDshMessage(m);
-        if (!text) continue;
-        if (pendingUser !== null) {
-          pairs.push({ index: pairs.length, userText: pendingUser, assistantText: text });
-          pendingUser = null;
-        } else if (pairs.length > 0) {
-          pairs[pairs.length - 1].assistantText = `${pairs[pairs.length - 1].assistantText}\n\n${text}`.trim();
-        }
-      }
-    }
-    return pairs;
-  }
-
-  function readTurnBoundary(session) {
-    try {
-      return session && typeof ctx.agents?.turnBoundaryOf === 'function' ? ctx.agents.turnBoundaryOf(session) : {};
-    } catch (err) {
-      // A failed projection is not evidence of a closed turn.
-      ctx.logger?.warn?.(`[gemini] Cannot verify turn boundary for ${session.id}: ${err.message}`);
-      return null;
-    }
-  }
-
-  function isSessionTurnOpen(sessionId, b = readTurnBoundary(getLiveSession(sessionId))) {
-    const sid = String(sessionId || '').trim();
-    return !b || b.openTurnStartSeq != null || b.lastStepBoundary?.kind === 'start'
-      || (activeAgentSteps.get(sid) || 0) > 0 || hasActiveTurn(sid) || ctx.agents?.get?.(sid)?.status === 'running';
-  }
-
-  function enqueue(sid, turns) {
-    const pending = deferredWebTurns.get(sid) || new Map();
-    const before = pending.size;
-    for (const t of turns) {
-      const user = t.userHash || hashText(normalizeForHash(t.userText));
-      const assistant = t.assistantHash || hashText(normalizeForHash(t.assistantText));
-      const key = `${user}:${assistant}`;
-      if (!pending.has(key)) pending.set(key, t);
-    }
-    deferredWebTurns.set(sid, pending);
-    return pending.size - before;
-  }
-
-  function recordDeferredMeta(sid, meta) {
-    if (!meta || !meta.rec) return;
-    const prevMeta = deferredMeta.get(sid);
-    if (prevMeta && prevMeta.rec) {
-      const seen = new Set();
-      const mergedNewWebTurns = [];
-      for (const t of [...(prevMeta.rec.newWebTurns || []), ...(meta.rec.newWebTurns || [])]) {
-        const key = `${t.userHash || ''}:${t.assistantHash || ''}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          mergedNewWebTurns.push(t);
-        }
-      }
-      deferredMeta.set(sid, {
-        rec: {
-          ...meta.rec,
-          newWebTurns: mergedNewWebTurns,
-          webTurnCount: Math.max(prevMeta.rec.webTurnCount || 0, meta.rec.webTurnCount || 0),
-          dshTurnCount: Math.max(prevMeta.rec.dshTurnCount || 0, meta.rec.dshTurnCount || 0),
-        },
-        mode: meta.mode || prevMeta.mode || 'pull_before_push',
-        chatUrl: meta.chatUrl || prevMeta.chatUrl || '',
-        binding: meta.binding || prevMeta.binding || null,
-      });
-    } else {
-      deferredMeta.set(sid, {
-        rec: meta.rec,
-        mode: meta.mode || 'pull_before_push',
-        chatUrl: meta.chatUrl || '',
-        binding: meta.binding || null,
-      });
-    }
-  }
-
-  function advanceDeferredWatermark(sid, nextDshTurnCount, turns) {
-    // pull_before_push already committed the web entries. Only advance DSH counters.
-    const binding = geminiBindingStore?.get(sid);
-    const ledger = binding?.syncLedger;
-    if (!ledger) return;
-    const dshTurnCount = Math.max(ledger.watermark?.dshTurnCount || 0, nextDshTurnCount);
-    const addedMessages = turns.reduce((n, t) => n + Number(Boolean(t.userText)) + Number(Boolean(t.assistantText)), 0);
-    geminiBindingStore.set(sid, {
-      syncLedger: { ...ledger, watermark: { ...ledger.watermark, dshTurnCount } },
-      ...(Number.isInteger(binding.lastSyncedCount) ? { lastSyncedCount: binding.lastSyncedCount + addedMessages } : {}),
-    });
-  }
-
-  function buildTurnEvents(turns, lastTurn) {
-    const events = [];
-    for (const t of turns) {
-      lastTurn += 1;
-      events.push(['turn/start', { turn: lastTurn }]);
-      if (t.userText) {
-        events.push([
-          'user/message',
-          {
-            id: `websync_u_${crypto.randomBytes(6).toString('hex')}`,
-            role: 'user',
-            source: { kind: 'user' },
-            content: [{ type: 'text', text: t.userText }],
-          },
-          { surfaceOp: 'append' },
-        ]);
-      }
-      if (t.assistantText) {
-        events.push(['step/start', { turn: lastTurn, step: 1 }]);
-        events.push([
-          'assistant/message',
-          {
-            turn: lastTurn,
-            step: 1,
-            message: {
-              id: `websync_a_${crypto.randomBytes(6).toString('hex')}`,
-              role: 'assistant',
-              source: { kind: 'model', provider: GEMINI_CDP_PROVIDER_ID, model: 'gemini-web-sync' },
-              content: [{ type: 'text', text: t.assistantText }],
-            },
-            stream: [],
-          },
-          { surfaceOp: 'append' },
-        ]);
-        events.push(['step/end', { turn: lastTurn, step: 1 }]);
-      }
-      events.push(['turn/end', { turn: lastTurn, reason: { kind: 'completed' } }]);
-    }
-    return events;
-  }
-
-  async function appendWebTurnsToDshSession(sessionId, webTurns, meta = {}) {
-    const sid = String(sessionId || '').trim();
-    const lock = writeLocks.get(sid) || { tail: Promise.resolve() };
-    writeLocks.set(sid, lock);
-    const write = lock.tail.then(async () => {
-      if (disposed || writeLocks.get(sid) !== lock) throw new Error('DSH 会话已关闭。');
-      // Read the pending queue under the same lock as normal pulls. Two idle signals
-      // cannot consume the same batch, and a failed append leaves the queue intact.
-      const queued = meta?.flushDeferred ? deferredWebTurns.get(sid) : null;
-      const turns = queued ? [...queued.values()] : (Array.isArray(webTurns) ? webTurns : []).filter((t) => t && (t.userText || t.assistantText));
-      if (!turns.length) {
-        if (meta?.flushDeferred) deferredMeta.delete(sid);
-        return { appendedCount: 0, nextDshTurnCount: getDshConversationTurns(sid).length };
-      }
-      const session = getLiveSession(sid);
-      if (typeof session?.append !== 'function') throw new Error('未找到可写入的 DSH 会话。');
-      // Session.append is synchronous. Commit all complete turns in one batch: no
-      // awaits or partial pull commits between the final boundary check and append.
-      const boundary = readTurnBoundary(session);
-      if (isSessionTurnOpen(sid, boundary)) {
-        const result = { appendedCount: 0, nextDshTurnCount: getDshConversationTurns(sid).length };
-        if (meta?.deferIfOpen) {
-          const deferredCount = enqueue(sid, turns);
-          recordDeferredMeta(sid, meta);
-          return { ...result, deferredCount };
-        }
-        return { ...result, deferredCount: 0, skippedBusy: true };
-      }
-      const lastTurn = Number.isInteger(boundary.lastTurn) ? boundary.lastTurn : getDshConversationTurns(sid).length;
-      session.append(buildTurnEvents(turns, lastTurn));
-      const nextDshTurnCount = getDshConversationTurns(sid).length;
-      if (queued) {
-        const metaRec = deferredMeta.get(sid);
-        deferredWebTurns.delete(sid);
-        deferredMeta.delete(sid);
-        if (metaRec && metaRec.rec && geminiBindingStore) {
-          const curBinding = geminiBindingStore.get(sid) || metaRec.binding;
-          const prevWm = curBinding?.syncLedger?.watermark || {};
-          const mergedWebTurnCount = Math.max(prevWm.webTurnCount || 0, metaRec.rec.webTurnCount || 0);
-          const mergedDshTurnCount = Math.max(prevWm.dshTurnCount || 0, nextDshTurnCount || 0);
-          commitPulledWebTurns(
-            geminiBindingStore,
-            sid,
-            curBinding,
-            { ...metaRec.rec, webTurnCount: mergedWebTurnCount },
-            {
-              mode: metaRec.mode || 'pull_before_push',
-              shouldPull: true,
-              pulledCount: turns.length,
-              nextDshTurnCount: mergedDshTurnCount,
-            },
-          );
-        } else {
-          advanceDeferredWatermark(sid, nextDshTurnCount, turns);
-        }
-      }
-      try {
-        const sessionsSvc = typeof ctx.get === 'function' ? ctx.get('sessions') : ctx.sessions;
-        await sessionsSvc?.flush?.(session);
-      } catch (err) {
-        ctx.logger?.warn?.(`[gemini] Session ${sid} was appended but flush failed: ${err.message}`);
-      }
-      return { appendedCount: turns.length, nextDshTurnCount };
-    });
-    // A rejected write must not poison later writes for the same session.
-    const tail = write.catch(() => {});
-    lock.tail = tail;
-    try {
-      return await write;
-    } finally {
-      if (lock.tail === tail && writeLocks.get(sid) === lock) writeLocks.delete(sid);
-    }
-  }
-
-  async function flushDeferredWebTurns(sid) {
-    if (!deferredWebTurns.has(sid) || isSessionTurnOpen(sid)) {
-      return { appendedCount: 0, nextDshTurnCount: getDshConversationTurns(sid).length };
-    }
-    return appendWebTurnsToDshSession(sid, [], { deferIfOpen: false, flushDeferred: true });
-  }
-
-  function scheduleFlushDeferredWebTurns(sid) {
-    if (disposed || !deferredWebTurns.has(sid) || flushTimers.has(sid)) return;
-    // turn-stopping runs before turn/end. If still busy, the next idle event retries.
-    const timer = setTimeout(() => {
-      flushTimers.delete(sid);
-      flushDeferredWebTurns(sid).catch((err) => ctx.logger?.warn?.(`[gemini] Deferred write for ${sid} failed: ${err.message}`));
-    }, 10);
-    timer.unref?.();
-    flushTimers.set(sid, timer);
-  }
-
-  function clearSession(sid) {
-    clearTimeout(flushTimers.get(sid));
-    flushTimers.delete(sid);
-    deferredWebTurns.delete(sid);
-    deferredMeta.delete(sid);
-    writeLocks.delete(sid);
-  }
-
-  function dispose() {
-    disposed = true;
-    for (const timer of flushTimers.values()) clearTimeout(timer);
-    flushTimers.clear();
-    deferredWebTurns.clear();
-    deferredMeta.clear();
-    writeLocks.clear();
-  }
-
-  return {
-    isSessionTurnOpen, getDshConversationTurns, appendWebTurnsToDshSession,
-    flushDeferredWebTurns, scheduleFlushDeferredWebTurns, clearSession, dispose,
-  };
+function formatModelSelectionStatusZh(model) {
+  if (!model || !model.selected) return '';
+  const effort = effortName(model.reasoningEffort);
+  return effort ? `（当前网页已选中 · ${effort}推理强度）` : '（当前网页已选中）';
 }
 
 export function apply(ctx, config = {}) {
@@ -368,6 +86,7 @@ export function apply(ctx, config = {}) {
     if (summary && summary.sessionId) scheduleAutoPull(summary.sessionId, 1500);
   });
   ctx.on('agent/created', (payload) => {
+    clearInterruptedImports(payload.agent);
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
     if (sid) scheduleAutoPull(sid, 1200);
   });
@@ -412,7 +131,11 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/pre-step', async (payload, next) => {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
     const isTargetCdp = payload && payload.modelSelection && payload.modelSelection.provider === GEMINI_CDP_PROVIDER_ID;
-    if (sid && isTargetCdp) markStepActive(sid, payload.signal);
+    if (sid && !await gate.admit(payload)) return { kind: 'enter', messages: [] };
+    if (sid && isTargetCdp) {
+      await geminiAdapter.recheckSelectionForStep(sid, payload.modelSelection, payload.signal);
+      markStepActive(sid, payload.signal);
+    }
     return next();
   });
   ctx.on('agent/request-finish', async (payload, next) => {
@@ -426,6 +149,10 @@ export function apply(ctx, config = {}) {
     ? path.resolve(config.geminiBindingsFile)
     : (runtime.stateFile ? path.join(path.dirname(runtime.stateFile), 'localmcp-gemini-cdp-bindings.json') : undefined);
   const geminiBindingStore = createGeminiBindingStore({ stateFile: geminiBindingsFile });
+  const chromeProfile = createChromeProfileManager({
+    store: geminiBindingStore, defaultProfile: config.chromeProfileDir, logger: ctx.logger,
+    isBusy: () => geminiAdapter.isBrowserBusy(), onChange: resetBrowserSource,
+  });
   // Tool exposure is driven by Gemini Web chat bindings: attach the persistent binding store
   // to the session pool so active/dormant rows and MCP tools derive from it automatically.
   runtime.setBindingStore(geminiBindingStore);
@@ -459,6 +186,7 @@ export function apply(ctx, config = {}) {
     const saved = geminiBindingStore.getMeta('runtimeSettings');
     const obj = (saved && typeof saved === 'object' && !Array.isArray(saved)) ? saved : {};
     return {
+      ...waitSettings(obj, config),
       cdpUrl: (typeof obj.cdpUrl === 'string' && obj.cdpUrl.trim())
         || (typeof config.cdpUrl === 'string' && config.cdpUrl.trim())
         || (typeof process.env.LOCALMCP_CDP_URL === 'string' && process.env.LOCALMCP_CDP_URL.trim())
@@ -470,10 +198,7 @@ export function apply(ctx, config = {}) {
         || (typeof config.chromeBin === 'string' && config.chromeBin.trim())
         || (typeof process.env.LOCALMCP_CHROME_BIN === 'string' && process.env.LOCALMCP_CHROME_BIN.trim())
         || '',
-      chromeProfileDir: (typeof obj.chromeProfileDir === 'string' && obj.chromeProfileDir.trim())
-        || (typeof config.chromeProfileDir === 'string' && config.chromeProfileDir.trim())
-        || (typeof process.env.LOCALMCP_CHROME_PROFILE_DIR === 'string' && process.env.LOCALMCP_CHROME_PROFILE_DIR.trim())
-        || '',
+      chromeProfileDir: chromeProfile.setting(),
       port: runtime.port,
     };
   }
@@ -494,7 +219,7 @@ export function apply(ctx, config = {}) {
     activeAgentSteps,
     hasActiveTurn: (sid) => geminiAdapter.hasActiveTurn(sid),
   });
-  const { getDshConversationTurns, isSessionTurnOpen, appendWebTurnsToDshSession, scheduleFlushDeferredWebTurns } = writer;
+  const { getDshConversationTurns, isSessionTurnOpen, appendWebTurnsToDshSession } = writer;
   ctx.effect(() => writer.dispose, 'gemini: web-turn-writer');
   const geminiAdapter = createGeminiCdpLlmAdapter({
     cdpUrl: config.cdpUrl,
@@ -503,11 +228,23 @@ export function apply(ctx, config = {}) {
     bindingStore: geminiBindingStore,
     getAuxiliaryRouting: getAuxRoutingConfig,
     getRuntimeSettings,
-    onModelsUpdated: emitModelsUpdated,
+    onModelsUpdated: (models, verifiedAccount, meta) => {
+      if (verifiedAccount) modelChecks.reconcile(models, verifiedAccount, meta);
+      emitModelsUpdated();
+    },
+    onSelectionResult: (sid, selection, result) => modelChecks.record(sid, selection, result),
     onBindingCommitted: () => { runtime.refreshPool(); },
+    flushSession: async sid => {
+      const service = ctx.get?.('sessions') || ctx.sessions;
+      const session = service?.get(sid);
+      if (!session) throw new Error('会话已关闭。');
+      await service.flush(session);
+      if (service.get(sid) !== session) throw new Error('会话实例已改变。');
+    },
     getDshConversationTurns,
     isSessionBusy: isSessionTurnOpen,
     onWebTurnsPulled: appendWebTurnsToDshSession,
+    onReplyRecovered: writer.appendRecoveredReply,
     resolveAttachmentPath: (kind, ref) => {
       if (!ref) return '';
       try {
@@ -534,9 +271,32 @@ export function apply(ctx, config = {}) {
     },
     routeAuxiliary: routeAuxiliaryToApiModel,
   });
+  const modelChecks = watchModelSelections(ctx, geminiAdapter);
 
-  // When a bound session is entered again (agent created / session became visible), quietly pull
-  // web-only conversation updates once. Diverged or busy sessions are left for explicit user action.
+  const gate = createAdmissionGate({ bindingStore: geminiBindingStore, adapter: geminiAdapter,
+    getAgent: sid => ctx.agents.get(sid), logger: ctx.logger });
+  function clearSessionSync(sid) {
+    modelChecks.clear(sid);
+    writer.clearSession(sid);
+    gate.clear(sid);
+    geminiAdapter.clearSyncState(sid);
+  }
+  const synchronize = async (sid, options) => {
+    const result = await geminiAdapter.syncSessionFromWeb(sid, options);
+    if (result.status === 'rebound_fresh') gate.clear(sid);
+    else if (result.status !== 'delivery_cleared' && options.mode !== 'recover_reply') gate.resume(sid, result, { manual: options.mode !== 'auto_pull' });
+    return result;
+  };
+  ctx.effect(() => {
+    const poller = startActiveSync({
+      listActive: () => runtime.buildBridgeState().exposedSessions.map(s => s.sessionId),
+      isLive: sid => !!ctx.agents.get(sid) && !isSessionTurnOpen(sid) && !!geminiBindingStore.get(sid)?.chatUrl,
+      sync: (sid, signal) => synchronize(sid, { mode: 'auto_pull', signal }),
+    });
+    return () => { poller.dispose(); gate.dispose(); };
+  }, 'gemini: active binding reconciliation');
+
+  // Also check immediately on entering a live session, without waiting a full poll interval.
   const autoPullTimers = new Map();
   const autoPullAttemptAt = new Map();
   function scheduleAutoPull(sessionId, delayMs = 1500) {
@@ -554,8 +314,8 @@ export function apply(ctx, config = {}) {
       autoPullTimers.delete(sid);
       let current = null;
       try { current = geminiBindingStore.get(sid); } catch (_) { current = null; }
-      if (!current || !current.chatUrl || geminiAdapter.hasActiveTurn(sid)) return;
-      Promise.resolve(geminiAdapter.syncSessionFromWeb(sid, { mode: 'auto_pull' }))
+      if (!current?.chatUrl || !ctx.agents.get(sid) || isSessionTurnOpen(sid)) return;
+      Promise.resolve(synchronize(sid, { mode: 'auto_pull' }))
         .then((res) => {
           if (res && res.pulledCount > 0) {
             runtime.refreshPool();
@@ -580,36 +340,35 @@ export function apply(ctx, config = {}) {
   //    (awaiting the live resultPromise) with zero double execution and zero duplicate prompts.
   runtime.setToolStartedListener(({ sessionId, toolName, args, resultPromise }) => {
     if (!geminiAdapter.hasActiveTurn(sessionId)) return;
-    geminiAdapter.recordExternalToolCall(sessionId, {
+    return geminiAdapter.recordExternalToolCall(sessionId, {
       name: toolName,
       arguments: args,
       resultPromise,
     });
   });
   runtime.setImageReadListener((imageMeta) => {
-    if (!imageMeta || !imageMeta.sessionId || !geminiAdapter.hasActiveTurn(imageMeta.sessionId)) {
-      return { queued: false, position: 0 };
-    }
-    return geminiAdapter.queueTurnImageDelivery(imageMeta.sessionId, {
-      ...imageMeta,
-      path: imageMeta.path,
-    });
+    if (!imageMeta?.replayId) return { queued: false, position: 0 };
+    return geminiAdapter.queueTurnImageDelivery(imageMeta.sessionId, imageMeta);
   });
-  ctx.on('agent/turn-stopping', (payload) => {
+  ctx.on('agent/turn-stopping', async (payload) => {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
     if (sid) {
       clearStepActive(sid);
-      geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-      scheduleFlushDeferredWebTurns(sid);
+      await geminiAdapter.confirmSessionDelivery(sid).catch(err => ctx.logger?.warn?.(`[gemini] ${sid}: ${err.message}`));
+      await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       runtime.releaseProvisionalSession(sid);
     }
   });
   ctx.on('agent/status', ({ agent, status }) => {
     if (agent?.id && status === 'idle') {
+      // The coordinator still owns the lock. Only its successful commit may
+      // release parked input. Recovery must never wake a queued question.
+      if (writer.isImporting(agent)) return;
       const sid = String(agent.id);
       clearStepActive(sid);
       geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-      scheduleFlushDeferredWebTurns(sid);
+      modelChecks.idle(sid);
+      gate.idle(agent).catch(err => ctx.logger?.warn?.(err.message));
       runtime.releaseProvisionalSession(sid);
     }
   });
@@ -621,12 +380,18 @@ export function apply(ctx, config = {}) {
     }
   });
   ctx.on('agent/disposed', ({ agent }) => {
-    runtime.handleAgentDisposed(agent);
     if (agent && agent.id) {
-      clearStepActive(String(agent.id));
-      writer.clearSession(String(agent.id));
-      geminiAdapter.disposeActiveTurn(agent.id).catch(() => {});
-      runtime.releaseProvisionalSession(String(agent.id));
+      const sid = String(agent.id);
+      gate.detach(sid, agent);
+      const live = ctx.agents.get(sid);
+      if (live && live !== agent) return;
+      runtime.handleAgentDisposed(agent);
+      clearStepActive(sid);
+      modelChecks.clear(sid);
+      writer.clearSession(sid);
+      geminiAdapter.clearSyncState(sid);
+      geminiAdapter.disposeActiveTurn(sid).catch(() => {});
+      runtime.releaseProvisionalSession(sid);
     }
   });
   ctx.on('workspace/session-deleted', (req) => {
@@ -635,7 +400,7 @@ export function apply(ctx, config = {}) {
       const sid = String(rawId || '').trim();
       if (!sid) continue;
       clearStepActive(sid);
-      writer.clearSession(sid);
+      clearSessionSync(sid);
       geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       geminiBindingStore.delete(sid);
       try { runtime.removeSession(sid); } catch (_) { /* ignore */ }
@@ -691,7 +456,7 @@ export function apply(ctx, config = {}) {
           if (!sid) {
             return { kind: 'error', text: '无法确定当前 DSH 会话。' };
           }
-          writer.clearSession(sid);
+          clearSessionSync(sid);
           await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
           const removed = geminiBindingStore.delete(sid);
           runtime.refreshPool();
@@ -705,7 +470,7 @@ export function apply(ctx, config = {}) {
         if (sub === 'clear') {
           return {
             kind: 'success',
-            text: '工具暴露已自动跟随网页对话绑定，无需手动清空。如需断开，请点击「新网页对话」或运行 /gemini unbind 解除对应会话的绑定。',
+            text: '工具随网页对话绑定自动接入。如需断开，请点击「新开网页对话」或运行 /gemini unbind 解除当前会话的绑定。',
           };
         }
         if (sub === 'token') {
@@ -746,7 +511,7 @@ export function apply(ctx, config = {}) {
           if (extra.toLowerCase() === 'unbind') {
             const sid = agent && agent.id ? String(agent.id) : '';
             if (sid) {
-              writer.clearSession(sid);
+              clearSessionSync(sid);
               await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
             }
             const removed = geminiBindingStore.delete(agent && agent.id);
@@ -760,7 +525,7 @@ export function apply(ctx, config = {}) {
           }
           if (extra.toLowerCase() === 'sync') {
             try {
-              const res = await geminiAdapter.syncSessionFromWeb(agent && agent.id, { mode: 'pull' });
+              const res = await synchronize(agent && agent.id, { mode: 'pull' });
               if (res.status === 'pulled' || (res.ok && res.pulledCount > 0)) {
                 return {
                   kind: 'success',
@@ -771,7 +536,7 @@ export function apply(ctx, config = {}) {
                 const div = res.divergence || {};
                 return {
                   kind: 'error',
-                  text: `检测到双向分叉：网页端新增 ${div.webAheadCount ?? res.webAheadCount ?? 0} 轮，DSH 端新增 ${div.dshAheadCount ?? res.dshAheadCount ?? 0} 轮。请在插件设置面板中选择合并或重新绑定。`,
+                  text: `检测到双向分叉。网页端新增 ${div.webAheadCount ?? res.webAheadCount ?? 0} 轮，DSH 端新增 ${div.dshAheadCount ?? res.dshAheadCount ?? 0} 轮。请点击当前会话右上角的 Gemini 四芒星，核对后选择「追加网页分叉」或「另起新绑定」。`,
                 };
               }
               if (res.status === 'busy' || res.status === 'web_busy') {
@@ -826,15 +591,17 @@ export function apply(ctx, config = {}) {
           }
           if (extra.toLowerCase() === 'models' || extra.toLowerCase() === 'refresh') {
             try {
-              const models = await geminiAdapter.refreshWebModels();
-              emitModelsUpdated();
+              const { models, verified } = await refreshModelCatalog(false, agent?.id || '');
+              if (!verified && models.length) {
+                return { kind: 'error', text: '暂时无法核实 Gemini 网页的模型和推理等级。保留上次读取的列表，请在网页空闲后刷新重试。' };
+              }
               if (!models || models.length === 0) {
                 return {
                   kind: 'success',
                   text: '未读取到网页模型列表，请确认已在 Chrome 打开 https://gemini.google.com/app 且已登录。仍可选择「Gemini Web (跟随网页)」。',
                 };
               }
-              const lines = models.map((m, idx) => `  ${idx + 1}. ${m.label}${m.selected ? '（当前网页已选中）' : ''}${m.description ? ` — ${m.description}` : ''}`);
+              const lines = models.map((m, idx) => `  ${idx + 1}. ${m.label}${formatModelSelectionStatusZh(m)}${m.description ? ` — ${m.description}` : ''}`);
               return {
                 kind: 'success',
                 text: [
@@ -853,10 +620,7 @@ export function apply(ctx, config = {}) {
             const rt = getRuntimeSettings();
             const res = await listGeminiTabs({ cdpUrl: (extra && extra !== 'status') ? extra : (rt.cdpUrl || undefined) });
             const binding = agent ? geminiBindingStore.get(agent.id) : null;
-            const cachedModels = geminiBindingStore.getMeta('discoveredWebModels');
-            const modelNames = Array.isArray(cachedModels && cachedModels.models)
-              ? cachedModels.models.map((m) => m.label).filter(Boolean)
-              : [];
+            const modelNames = geminiAdapter.currentModels().map(m => m.label).filter(Boolean);
             const bindLine = binding && binding.chatUrl
               ? `当前会话已绑定 Gemini 对话：${binding.chatUrl}（输入 /gemini cdp unbind 可解绑重开）`
               : '当前会话尚未绑定网页对话（在模型选择器选中 Gemini Web 发消息时会自动创建并绑定）。';
@@ -923,15 +687,30 @@ export function apply(ctx, config = {}) {
   let lastAutoModelRefreshAt = 0;
   let autoModelRefreshInFlight = null;
 
-  function maybeAutoRefreshWebModels(browserInfo, models) {
-    if (!browserInfo || !browserInfo.connected || browserInfo.needsLogin || models.length > 0) return;
+  function resetBrowserSource() {
+    modelChecks.clearAll();
+    geminiAdapter.resetModelSource();
+    lastAutoModelRefreshAt = 0;
+    cachedBrowserProbeAt = 0;
+  }
+  ctx.effect(() => {
+    void chromeProfile.start();
+    return chromeProfile.dispose;
+  }, 'gemini: dedicated Chrome profile');
+
+  async function refreshModelCatalog(background = false, sessionId = '') {
+    lastAutoModelRefreshAt = Date.now();
+    const result = await geminiAdapter.refreshModelCatalog({ background, sessionId });
+    if (result.verified) modelChecks.reconcile(result.models, result.account, result.meta);
+    return result;
+  }
+
+  function maybeAutoRefreshWebModels(browserInfo) {
+    if (!browserInfo?.connected || browserInfo.needsLogin || browserInfo.activeTurnSessionIds?.length) return;
     if (autoModelRefreshInFlight) return;
     const now = Date.now();
     if ((now - lastAutoModelRefreshAt) < AUTO_MODEL_REFRESH_INTERVAL_MS) return;
-    lastAutoModelRefreshAt = now;
-    autoModelRefreshInFlight = Promise.resolve()
-      .then(() => geminiAdapter.refreshWebModels())
-      .then(() => emitModelsUpdated())
+    autoModelRefreshInFlight = refreshModelCatalog(true)
       .catch(() => {})
       .finally(() => {
         autoModelRefreshInFlight = null;
@@ -963,14 +742,8 @@ export function apply(ctx, config = {}) {
 
   async function buildUiStateAsync({ forceProbe = false } = {}) {
     const base = runtime.buildBridgeState();
-    const cachedModels = geminiBindingStore.getMeta('discoveredWebModels');
-    const models = Array.isArray(cachedModels && cachedModels.models)
-      ? cachedModels.models.map((m) => ({
-          label: m.label,
-          selected: Boolean(m.selected),
-          description: m.description || '',
-        }))
-      : [];
+    const exposureBySession = runtime.getExposureStates(base);
+    const models = mapUiWebModels(geminiAdapter.currentModels());
     const bindings = {};
     for (const b of geminiBindingStore.list()) {
       if (b && b.sessionId) {
@@ -984,6 +757,9 @@ export function apply(ctx, config = {}) {
           div.dshAheadCount > 0
         );
         bindings[b.sessionId] = {
+          ...geminiAdapter.getSyncState(b.sessionId, b),
+          webModel: mapUiWebModels(geminiAdapter.currentModels({ sessionId: b.sessionId, binding: b })).find(m => m.selected) || null,
+          queuedInput: gate.queued(b.sessionId, b),
           chatUrl: b.chatUrl || '',
           title: b.title || '',
           alias: b.alias || '',
@@ -993,29 +769,35 @@ export function apply(ctx, config = {}) {
           webTurnCount: (ledger && ledger.watermark && ledger.watermark.webTurnCount) || 0,
           dshTurnCount: (ledger && ledger.watermark && ledger.watermark.dshTurnCount) || 0,
           lastSyncedAt: (ledger && ledger.lastSyncedAt) || '',
-          exposure: runtime.getExposureState(b.sessionId),
+          exposure: exposureBySession.get(b.sessionId) || { state: 'none', alias: '', lastActiveAt: null },
         };
       }
     }
-    const runtimeSettings = getRuntimeSettings();
     const browserInfo = await probeBrowserStatusCached(forceProbe);
-    maybeAutoRefreshWebModels(browserInfo, models);
+    maybeAutoRefreshWebModels(browserInfo);
     const auxRouting = getAuxRoutingConfig();
     const llm = typeof ctx.get === 'function' ? ctx.get('llm') : ctx.llm;
     const availableAuxModels = llm ? await listAvailableAuxModels(llm).catch(() => []) : [];
     const autoCandidates = llm ? await resolveAuxiliaryFallbackCandidates(llm, { mode: 'auto' }).catch(() => []) : [];
     const autoTarget = autoCandidates[0] || null;
+    const auxEffectiveTarget = auxRouting.mode === 'auto' ? autoTarget
+      : auxRouting.mode === 'model' && llm ? (await resolveAuxiliaryFallbackCandidates(llm, auxRouting).catch(() => []))[0] || null : null;
+    const runtimeSettings = getRuntimeSettings();
     return {
       ...base,
       cdp: {
         cdpUrl: browserInfo.cdpUrl || runtimeSettings.cdpUrl || DEFAULT_DEDICATED_CDP_URL,
-        profileDir: runtimeSettings.chromeProfileDir || resolveDedicatedChromeProfileDir(),
+        profileDir: chromeProfile.activePath(),
+        profileMigration: chromeProfile.status(),
         browserStatus: browserInfo.status,
         browserInfo,
         modelCount: models.length,
         models,
+        modelChecks: modelChecks.snapshot(),
         bindings,
+        connectorStatus: geminiAdapter.connectorStatus(),
         auxRouting,
+        auxEffectiveTarget,
         availableAuxModels,
         autoAuxTarget: autoTarget ? `${autoTarget.provider} / ${autoTarget.model}` : '',
         runtimeSettings,
@@ -1086,14 +868,14 @@ export function apply(ctx, config = {}) {
         },
       };
     }
-    async refreshCdpModels() {
-      const models = await geminiAdapter.refreshWebModels();
-      emitModelsUpdated();
+    async refreshCdpModels(request) {
+      const { models, verified } = await refreshModelCatalog(false, request?.sessionId || '');
       return {
         ...(await buildUiStateAsync({ forceProbe: true })),
         cdpAction: {
           kind: 'refreshModels',
-          modelCount: Array.isArray(models) ? models.length : 0,
+          modelCount: models.length,
+          verified,
         },
       };
     }
@@ -1112,7 +894,7 @@ export function apply(ctx, config = {}) {
     }
     async unbindCdpSession(request) {
       const sid = request && request.sessionId ? String(request.sessionId) : '';
-      writer.clearSession(sid);
+      clearSessionSync(sid);
       if (sid) await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       const removed = geminiBindingStore.delete(sid);
       if (sid) runtime.removeSession(sid);
@@ -1138,13 +920,20 @@ export function apply(ctx, config = {}) {
     async syncCdpSession(request) {
       const sid = request && request.sessionId ? String(request.sessionId) : '';
       const mode = (request && typeof request.mode === 'string') ? request.mode : 'pull';
-      const syncRes = await geminiAdapter.syncSessionFromWeb(sid, { mode });
+      const guarded = ['merge', 'accept_revision', 'retry_delivery', 'rebind_fresh', 'dsh_wins', 'recover_reply'].includes(mode);
+      const followup = ['arm_followup', 'disarm_followup', 'discard_followup'].includes(mode);
+      if (!guarded && !followup && !['pull', 'pull_only', 'stop_waiting'].includes(mode)) throw new Error('无效的同步操作。');
+      let syncRes;
+      if (followup) syncRes = geminiAdapter.updateFollowup(sid, request.waitId, mode);
+      else if (mode === 'stop_waiting') syncRes = geminiAdapter.stopWaiting(sid, request.waitId);
+      else syncRes = await synchronize(sid, { mode, syncToken: guarded ? (request.syncToken || '') : undefined });
       if (syncRes.status === 'rebound_fresh') writer.clearSession(sid);
       runtime.refreshPool();
       return {
         ...(await buildUiStateAsync({ forceProbe: true })),
         cdpAction: {
           kind: 'sync',
+          mode,
           ...syncRes,
         },
       };
@@ -1154,6 +943,11 @@ export function apply(ctx, config = {}) {
       const prev = geminiBindingStore.getMeta('runtimeSettings');
       const next = (prev && typeof prev === 'object' && !Array.isArray(prev)) ? { ...prev } : {};
 
+      for (const key of Object.keys(DEFAULT_WAIT_MINUTES)) {
+        if (!Object.hasOwn(req, key)) continue;
+        if (!validWaitMinutes(req[key])) throw new Error('回复等待时间必须为 1–1440 之间的整数分钟。');
+        next[key] = req[key];
+      }
       if (Object.prototype.hasOwnProperty.call(req, 'cdpUrl')) {
         next.cdpUrl = validateOptionalLoopbackCdpUrl(req.cdpUrl);
       }
@@ -1163,11 +957,7 @@ export function apply(ctx, config = {}) {
       if (Object.prototype.hasOwnProperty.call(req, 'chromeBin')) {
         next.chromeBin = String(req.chromeBin ?? '').trim();
       }
-      if (Object.prototype.hasOwnProperty.call(req, 'chromeProfileDir')) {
-        next.chromeProfileDir = String(req.chromeProfileDir ?? '').trim();
-      }
-
-      let restartPending = false;
+      let changePort;
       if (Object.prototype.hasOwnProperty.call(req, 'port') && req.port !== undefined && req.port !== null) {
         const nextPort = Number(req.port);
         if (!Number.isInteger(nextPort) || (nextPort !== 0 && (nextPort < 1024 || nextPort > 65535))) {
@@ -1179,19 +969,26 @@ export function apply(ctx, config = {}) {
           if (!entry || !editor || typeof editor.edit !== 'function') {
             throw new Error('当前 DSH 运行环境不支持动态修改桥接端口（configEditor 不可用），请在配置文件中手动修改 port 后重启。');
           }
-          await editor.edit(entry, (cur) => ({ ...(cur && typeof cur === 'object' ? cur : {}), port: nextPort }));
-          restartPending = true;
+          changePort = () => editor.edit(entry, (cur) => ({ ...(cur && typeof cur === 'object' ? cur : {}), port: nextPort }));
         }
       }
 
+      const previous = getRuntimeSettings();
+      // Queue the move before a port edit can restart the plugin. The RPC does
+      // not need to stay connected during a multi-gigabyte transfer.
+      const profileMigration = Object.hasOwn(req, 'chromeProfileDir')
+        ? await chromeProfile.save(req.chromeProfileDir, { background: true, expectedTarget: req.profileMigrationTarget }) : null;
       geminiBindingStore.setMeta('runtimeSettings', next);
+      if (previous.cdpUrl !== getRuntimeSettings().cdpUrl) resetBrowserSource();
       cachedBrowserProbeAt = 0;
+      if (changePort) await changePort();
       return {
         ...(await buildUiStateAsync({ forceProbe: true })),
         cdpAction: {
           kind: 'updateSettings',
           saved: true,
-          restartPending,
+          restartPending: Boolean(changePort),
+          profileMigration: profileMigration ? chromeProfile.status() : null,
         },
       };
     }

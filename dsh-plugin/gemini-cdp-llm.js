@@ -9,6 +9,24 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { createHistoryPort } from './cdp/history.js';
+import { GEMINI_THINKING_LEVELS } from './cdp/dom-selectors.js';
+import { openModelProbe, syncModelPicker } from './cdp/model-picker.js';
+import { createSyncCoordinator } from './sync/coordinator.js';
+import { canRecoverReply, createDeliveryJournal } from './sync/delivery.js';
+import { submitBoundPrompt } from './llm/submit.js';
+import { createReplyText } from './llm/reply-text.js';
+import { createFollowupQueue, imageDrainReady, sameFollowupTarget } from './llm/followups.js';
+import { createResponseReader, computeNextPollIntervalMs, DEFAULT_POLL_INTERVAL_MS } from './llm/response-poll.js';
+import { beginPoll, discardFrame, observeReply, startReplyWait, waitSettings } from './llm/reply-wait.js';
+import {
+  GEMINI_CDP_MODEL_ID,
+  GEMINI_WEB_MODEL_PREFIX,
+  buildWebModelId,
+  createModelCatalog,
+  normalizeAccountIndex,
+  parseWebModelLabel,
+} from './llm/model-catalog.js';
 
 import {
   DEFAULT_CDP_URL,
@@ -64,11 +82,11 @@ import {
 import {
   DEFAULT_MCP_MENTION_NAME,
   GEMINI_CDP_PROVIDER_ID,
+  buildFollowupEnvelope,
   buildGeminiOutboundPrompt,
   collectSyncableMessages,
   escapeXmlTagContent,
   extractMidTurnInjections,
-  findLastGenuineUserIndex,
   formatImageDeliveryManifest,
   formatQueuedInjectionsPrompt,
   isPassiveSnapshotInjection,
@@ -81,6 +99,7 @@ import {
   commitCompletedDshTurn,
   commitPulledWebTurns,
   createGeminiBindingStore,
+  findBindingOwnerByChatId,
   reconcileSyncLedger,
   resolveBindingsFile,
 } from './sync/ledger.js';
@@ -125,6 +144,7 @@ export {
   extractGeminiAccountIndex,
   extractGeminiChatId,
   extractMidTurnInjections,
+  findBindingOwnerByChatId,
   findChromeExecutable,
   formatImageDeliveryManifest,
   formatQueuedInjectionsPrompt,
@@ -150,33 +170,23 @@ export {
   uploadImagesToComposer,
 };
 
-export const GEMINI_CDP_MODEL_ID = 'gemini-web';
-export const GEMINI_WEB_MODEL_PREFIX = 'web:';
-
-export function buildWebModelId(label) {
-  const clean = String(label || '').replace(/\s+/g, ' ').trim();
-  return clean ? `${GEMINI_WEB_MODEL_PREFIX}${clean}` : GEMINI_CDP_MODEL_ID;
-}
-
-export function parseWebModelLabel(modelId) {
-  const raw = String(modelId || '').trim();
-  if (!raw || raw === GEMINI_CDP_MODEL_ID) return '';
-  if (raw.startsWith(GEMINI_WEB_MODEL_PREFIX)) {
-    return raw.slice(GEMINI_WEB_MODEL_PREFIX.length).replace(/\s+/g, ' ').trim();
-  }
-  return '';
-}
+export {
+  GEMINI_CDP_MODEL_ID,
+  GEMINI_WEB_MODEL_PREFIX,
+  buildWebModelId,
+  parseWebModelLabel,
+};
 
 const REPLAY_CACHE_TTL_MS = 300000;
 const DEFAULT_MODEL_DISCOVERY_TTL_MS = 30000;
 const DEFAULT_READY_TIMEOUT_MS = 15000;
-const DEFAULT_POLL_INTERVAL_MS = 250;
-const DEFAULT_STABLE_MS = 1500;
-const DEFAULT_MAX_WAIT_MS = 180000;
+const DEFAULT_STABLE_MS = 2000;
+const HISTORY_WAIT_MS = 180000;
 const DEFAULT_MENTION_TIMEOUT_MS = 1200;
-const DEFAULT_MODEL_MENU_TIMEOUT_MS = 1000;
+const DEFAULT_MODEL_MENU_TIMEOUT_MS = 2200;
 const MAX_INJECTION_DRAIN_COUNT = 6;
 const MAX_PASSIVE_SESSION_INJECTIONS = 4;
+const MAX_TURN_RECONNECTS = 3;
 
 export function createGeminiCdpLlmAdapter({
   cdpUrl,
@@ -186,10 +196,13 @@ export function createGeminiCdpLlmAdapter({
   routeAuxiliary = null,
   getAuxiliaryRouting = null,
   onWebTurnsPulled = null,
+  onReplyRecovered = null,
+  flushSession = null,
   isSessionBusy = null,
   getDshConversationTurns = null,
   resolveAttachmentPath = null,
   onModelsUpdated = null,
+  onSelectionResult = null,
   onBindingCommitted = null,
   getRuntimeSettings = null,
   auxiliaryTabFallback = process.env.LOCALMCP_CDP_AUX_TAB === '1',
@@ -200,11 +213,11 @@ export function createGeminiCdpLlmAdapter({
   readyTimeoutMs = DEFAULT_READY_TIMEOUT_MS,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   stableMs = DEFAULT_STABLE_MS,
-  postToolEmptyGraceMs = Math.max(DEFAULT_STABLE_MS * 6, 45000),
+  postToolEmptyGraceMs,
   mentionTimeoutMs = DEFAULT_MENTION_TIMEOUT_MS,
   modelMenuTimeoutMs = DEFAULT_MODEL_MENU_TIMEOUT_MS,
   modelDiscoveryTtlMs = DEFAULT_MODEL_DISCOVERY_TTL_MS,
-  maxWaitMs = DEFAULT_MAX_WAIT_MS,
+  maxWaitMs,
 } = {}) {
   let sharedBrowserClient = null;
   let browserConnectPromise = null;
@@ -212,27 +225,40 @@ export function createGeminiCdpLlmAdapter({
   let lastObservedNeedsLogin = false;
 
   const activeTurns = new Map();
+  const followups = createFollowupQueue();
+  let lastConnector = null;
   const pendingSessionInjections = new Map();
   const sessionStartLocks = new Map();
   const sessionSyncLocks = new Map();
   let ephemeralQueueTail = Promise.resolve();
   const replayCache = new Map();
 
-  const persistedDiscovery = bindingStore && typeof bindingStore.getMeta === 'function'
-    ? bindingStore.getMeta('discoveredWebModels')
-    : null;
-  let discoveredWebModels = Array.isArray(persistedDiscovery && persistedDiscovery.models)
-    ? persistedDiscovery.models
-    : [];
-  let discoveredModelsAt = 0;
   let activeDiscoveryPromise = null;
+  const activeDiscoveryPromises = new Map();
+  const modelProbes = new Map();
+  const stepAccounts = new WeakMap();
+  const probingTabKeys = new Set();
+  const probingTabQueues = new Map();
+  const modelCatalog = createModelCatalog({
+    bindingStore,
+    getRuntimeSettings: readRuntimeSettings,
+    getActiveTurns: () => activeTurns,
+    onModelsUpdated: (models, verifiedAccount, meta) => notifyModelsUpdated(models, verifiedAccount, meta),
+  });
+  let discoveredWebModels = modelCatalog.getRawModels();
 
   function readRuntimeSettings() {
     const dyn = typeof getRuntimeSettings === 'function' ? (getRuntimeSettings() || {}) : {};
+    const minutes = waitSettings(dyn);
     const fallbackMention = (typeof mcpMentionName === 'string' && mcpMentionName.trim())
       ? mcpMentionName.trim()
       : DEFAULT_MCP_MENTION_NAME;
     return {
+      waitPolicy: {
+        maxWaitMs: maxWaitMs ?? minutes.replyTimeoutMinutes * 60000,
+        postToolEmptyGraceMs: postToolEmptyGraceMs ?? minutes.postToolTimeoutMinutes * 60000,
+        stableMs,
+      },
       cdpUrl: (typeof dyn.cdpUrl === 'string' && dyn.cdpUrl.trim()) ? dyn.cdpUrl.trim() : cdpUrl,
       mcpMentionName: (typeof dyn.mcpMentionName === 'string' && dyn.mcpMentionName.trim())
         ? dyn.mcpMentionName.trim()
@@ -263,29 +289,34 @@ export function createGeminiCdpLlmAdapter({
     }
   }
 
-  async function disposeActiveTurn(sessionId, { clearReplay = true } = {}) {
+  async function disposeActiveTurn(sessionId, { clearReplay = true, external = true } = {}) {
     const sid = String(sessionId || '');
     if (!sid) return;
     const turn = activeTurns.get(sid);
     activeTurns.delete(sid);
-    pendingSessionInjections.delete(sid);
+    if (external && turn) pendingSessionInjections.delete(sid);
     if (clearReplay) {
       clearReplayEntriesForSession(sid, turn && turn.emittedToolCallIds);
     }
     if (turn) {
+      turn.disposed = true;
+      if (external) journal.interrupt(turn);
       const resolvers = turn.wakeResolvers.splice(0, turn.wakeResolvers.length);
       for (const fn of resolvers) {
         try { fn(); } catch (_) { /* ignore */ }
       }
-      if (turn.targetHandle) {
-        try { await turn.targetHandle.release(); } catch (_) { /* ignore */ }
+      const handle = turn.targetHandle;
+      turn.targetHandle = null;
+      await turn.reader?.dispose(turn.client, turn.cdpSessionId);
+      if (handle) {
+        try { await handle.release(); } catch (_) { /* ignore */ }
       }
     }
   }
 
   function waitTurnTick(turn, ms, signal) {
     return new Promise((resolve) => {
-      if ((signal && signal.aborted) || (turn && turn.pendingToolCalls.length > 0)) {
+      if ((signal && signal.aborted) || (turn && (turn.disposed || turn.stoppedWaiting || turn.pendingToolCalls.length > 0))) {
         resolve();
         return;
       }
@@ -302,9 +333,161 @@ export function createGeminiCdpLlmAdapter({
         resolve();
       };
       const timer = setTimeout(finish, ms);
-      if (signal) signal.addEventListener('abort', finish, { once: true });
-      if (turn) turn.wakeResolvers.push(finish);
+    if (signal) signal.addEventListener('abort', finish, { once: true });
+    if (turn) turn.wakeResolvers.push(finish);
     });
+  }
+
+  function isCdpDisconnectError(err) {
+    const msg = String((err && err.message) || err || '');
+    return /CDP connection (?:is )?closed|CDP WebSocket (?:closed|error)|Session with given id not found|Target closed|Inspected target navigated or closed/i.test(msg);
+  }
+
+  function isTabBusyInActiveTurns(tab, excludeSessionId = '') {
+    if (!tab) return false;
+    const tid = String(tab.id || tab.targetId || '');
+    const cid = extractGeminiChatId(tab.url);
+    const exclude = String(excludeSessionId || '');
+    for (const [sid, t] of activeTurns.entries()) {
+      if (!t || t.disposed) continue;
+      if (exclude && sid === exclude) continue;
+      if (tid && t.tab && String(t.tab.id || '') === tid) return true;
+      if (cid) {
+        if (t.expectedChatId && t.expectedChatId === cid) return true;
+        const latestCid = extractGeminiChatId(t.latestHref);
+        if (latestCid && latestCid === cid) return true;
+      }
+    }
+    return false;
+  }
+
+  async function reattachExistingTurnTarget(turn, signal) {
+    if (!turn || turn.disposed || (signal && signal.aborted)) return false;
+    const prevHandle = turn.targetHandle;
+    turn.targetHandle = null;
+    if (prevHandle) {
+      try { await prevHandle.release(); } catch (_) { /* ignore */ }
+    }
+    if (turn.disposed || (signal && signal.aborted)) return false;
+    const rt = readRuntimeSettings();
+    const transport = await resolveCdpTransport({
+      cdpUrl: rt.cdpUrl,
+      chromeBin: rt.chromeBin,
+      profileDir: rt.chromeProfileDir,
+      fetchImpl,
+      WebSocketImpl,
+      devToolsActivePortCandidates,
+      autoLaunchChrome: false,
+      signal,
+    });
+    if (turn.disposed || (signal && signal.aborted)) return false;
+
+    const wantedChatId = turn.expectedChatId
+      || (turn.binding && turn.binding.chatUrl ? extractGeminiChatId(turn.binding.chatUrl) : null)
+      || (turn.latestHref ? extractGeminiChatId(turn.latestHref) : null);
+    const wantedTabId = turn.tab && turn.tab.id ? String(turn.tab.id) : '';
+    const wantedAccountIdx = (turn.binding && turn.binding.chatUrl)
+      ? extractGeminiAccountIndex(turn.binding.chatUrl)
+      : extractGeminiAccountIndex(turn.latestHref);
+
+    const pickExistingTab = (candidates) => {
+      if (!Array.isArray(candidates) || candidates.length === 0) return null;
+      if (wantedChatId) {
+        const byChat = candidates.filter((t) => t && extractGeminiChatId(t.url) === wantedChatId);
+        if (byChat.length === 0) return null;
+        if (wantedTabId) {
+          const exactTab = byChat.find((t) => t.id === wantedTabId || t.targetId === wantedTabId);
+          if (exactTab) return exactTab;
+        }
+        if (wantedAccountIdx) {
+          const exactAccount = byChat.find((t) => extractGeminiAccountIndex(t.url) === wantedAccountIdx);
+          if (exactAccount) return exactAccount;
+        }
+        return byChat[0];
+      }
+      if (wantedTabId) {
+        const byId = candidates.find((t) => t && (t.id === wantedTabId || t.targetId === wantedTabId));
+        if (byId && isGeminiUrl(byId.url)) {
+          const tabChatId = extractGeminiChatId(byId.url);
+          if (tabChatId && turn.sessionId && findBindingOwnerByChatId(bindingStore, tabChatId, turn.sessionId)) {
+            return null;
+          }
+          return byId;
+        }
+      }
+      return null;
+    };
+
+    if (transport.mode === 'http') {
+      const tabs = [];
+      for (const t of Array.isArray(transport.rawTabs) ? transport.rawTabs : []) {
+        if (!t || t.type !== 'page' || !t.webSocketDebuggerUrl) continue;
+        if (!isGeminiUrl(t.url)) continue;
+        try {
+          const wsUrl = assertLoopbackWsUrl(t.webSocketDebuggerUrl);
+          tabs.push({ id: String(t.id || ''), title: String(t.title || ''), url: String(t.url || ''), wsUrl });
+        } catch (_) { /* skip invalid */ }
+      }
+      const tab = pickExistingTab(tabs);
+      if (!tab) return false;
+      const client = await createCdpClient(tab.wsUrl, { WebSocketImpl, signal });
+      const nextHandle = {
+        tab,
+        client,
+        cdpSessionId: undefined,
+        openedExistingChat: true,
+        release: async () => {
+          try { client.close(); } catch (_) { /* ignore */ }
+        },
+      };
+      if (turn.disposed || (signal && signal.aborted)) {
+        try { await nextHandle.release(); } catch (_) { /* ignore */ }
+        return false;
+      }
+      turn.tab = tab;
+      turn.client = client;
+      turn.cdpSessionId = undefined;
+      turn.targetHandle = nextHandle;
+      return true;
+    }
+
+    const browserClient = await getBrowserClient(transport.wsUrl, signal);
+    const targetsRes = await browserClient.send('Target.getTargets', {}, undefined, { signal });
+    const infos = Array.isArray(targetsRes && targetsRes.targetInfos) ? targetsRes.targetInfos : [];
+    const geminiPages = infos
+      .filter((t) => t && t.type === 'page' && isGeminiUrl(t.url))
+      .map((t) => ({
+        id: String(t.targetId || ''),
+        targetId: String(t.targetId || ''),
+        title: String(t.title || ''),
+        url: String(t.url || ''),
+        wsUrl: transport.wsUrl,
+      }));
+    const chosen = pickExistingTab(geminiPages);
+    if (!chosen || !chosen.id) return false;
+    const attached = await browserClient.send('Target.attachToTarget', { targetId: chosen.id, flatten: true }, undefined, { signal });
+    const cdpSessionId = attached && attached.sessionId ? String(attached.sessionId) : undefined;
+    if (!cdpSessionId) return false;
+    const nextHandle = {
+      tab: chosen,
+      client: browserClient,
+      cdpSessionId,
+      openedExistingChat: true,
+      release: async () => {
+        try {
+          await browserClient.send('Target.detachFromTarget', { sessionId: cdpSessionId });
+        } catch (_) { /* ignore */ }
+      },
+    };
+    if (turn.disposed || (signal && signal.aborted)) {
+      try { await nextHandle.release(); } catch (_) { /* ignore */ }
+      return false;
+    }
+    turn.tab = chosen;
+    turn.client = browserClient;
+    turn.cdpSessionId = cdpSessionId;
+    turn.targetHandle = nextHandle;
+    return true;
   }
 
   async function getBrowserClient(wsUrl, signal) {
@@ -334,7 +517,7 @@ export function createGeminiCdpLlmAdapter({
     return connectPromise;
   }
 
-  async function acquireTargetSession(binding, signal) {
+  async function acquireTargetSession(binding, signal, { existingOnly = false } = {}) {
     const rt = readRuntimeSettings();
     const transport = await resolveCdpTransport({
       cdpUrl: rt.cdpUrl,
@@ -343,6 +526,7 @@ export function createGeminiCdpLlmAdapter({
       fetchImpl,
       WebSocketImpl,
       devToolsActivePortCandidates,
+      ...(existingOnly ? { autoLaunchChrome: false } : {}),
       signal,
     });
 
@@ -357,6 +541,7 @@ export function createGeminiCdpLlmAdapter({
         } catch (_) { /* skip invalid non-loopback tab entry */ }
       }
       let tab = selectMatchingGeminiTab(tabs, binding);
+      if (!tab && existingOnly) return null;
       let openedExistingChat = false;
       let createdNewTab = false;
       if (!tab) {
@@ -391,6 +576,7 @@ export function createGeminiCdpLlmAdapter({
     const geminiPages = infos.filter((t) => t && t.type === 'page' && isGeminiUrl(t.url));
 
     const chosen = selectMatchingGeminiTab(geminiPages, binding);
+    if (!chosen && existingOnly) return null;
     let openedExistingChat = false;
     let createdNewTarget = false;
 
@@ -432,51 +618,115 @@ export function createGeminiCdpLlmAdapter({
     };
   }
 
-  function normalizeDiscoveredModels(rawOptions) {
-    if (!Array.isArray(rawOptions)) return [];
-    const seen = new Set();
-    const out = [];
-    for (const item of rawOptions) {
-      const label = String((item && item.label) || '').replace(/\s+/g, ' ').trim();
-      if (!label) continue;
-      const key = label.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        label,
-        description: String((item && item.description) || '').replace(/\s+/g, ' ').trim().slice(0, 140),
-        selected: Boolean(item && item.selected),
-        ...(item && item.modeId ? { modeId: String(item.modeId).trim() } : {}),
-      });
-    }
-    return out;
+  function tabLockKeys(tab) {
+    const keys = [];
+    const tid = String(tab?.id || tab?.targetId || '').trim();
+    if (tid) keys.push(`id:${tid}`);
+    const cid = extractGeminiChatId(tab?.url || tab?.href || '');
+    if (cid) keys.push(`chat:${cid}`);
+    return keys;
   }
 
-  function notifyModelsUpdated(models) {
+  function isTabBeingProbed(tab) {
+    return tabLockKeys(tab).some(k => probingTabKeys.has(k));
+  }
+
+  async function acquireTabProbeLease(tab, signal) {
+    const keys = tabLockKeys(tab);
+    if (!keys.length) return () => {};
+    while (keys.some(k => probingTabQueues.has(k))) {
+      signal?.throwIfAborted();
+      const waits = keys.map(k => probingTabQueues.get(k)).filter(Boolean);
+      await Promise.race(waits).catch(() => {});
+    }
+    signal?.throwIfAborted();
+    let releaseFn;
+    const promise = new Promise((resolve) => { releaseFn = resolve; });
+    for (const k of keys) {
+      probingTabQueues.set(k, promise);
+      probingTabKeys.add(k);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const k of keys) {
+        if (probingTabQueues.get(k) === promise) probingTabQueues.delete(k);
+        probingTabKeys.delete(k);
+      }
+      releaseFn();
+    };
+  }
+
+  function syncDiscoveredWebModelsRef() {
+    discoveredWebModels = modelCatalog.getRawModels();
+    return discoveredWebModels;
+  }
+
+  function currentModels(accountOrOptions) {
+    if (accountOrOptions && typeof accountOrOptions === 'object') {
+      const sid = accountOrOptions.sessionId ? String(accountOrOptions.sessionId) : '';
+      const explicitAccount = accountOrOptions.account;
+      const binding = sid ? (accountOrOptions.binding ?? bindingStore.get(sid)) : null;
+      const account = (explicitAccount !== undefined && explicitAccount !== null && String(explicitAccount).trim() !== '')
+        ? normalizeAccountIndex(explicitAccount)
+        : (binding?.chatUrl ? normalizeAccountIndex(binding.chatUrl) : modelCatalog.activeAccount);
+      if (sid) {
+        const chatId = binding?.chatUrl ? (extractGeminiChatId(binding.chatUrl) || '') : '';
+        const tabId = binding?.tabId ? String(binding.tabId) : '';
+        return modelCatalog.getModels(account, { chatId, tabId, strictTab: true });
+      }
+      return modelCatalog.getModels(account);
+    }
+    return modelCatalog.getModels(accountOrOptions);
+  }
+
+  function resolveRequestedAccount({ account, sessionId } = {}) {
+    if (account !== undefined && account !== null && String(account).trim() !== '') {
+      return normalizeAccountIndex(account);
+    }
+    if (sessionId) {
+      const binding = bindingStore.get(sessionId);
+      if (binding?.chatUrl) return normalizeAccountIndex(binding.chatUrl);
+    }
+    return modelCatalog.activeAccount;
+  }
+
+  function notifyModelsUpdated(models, verifiedAccount, meta) {
     if (typeof onModelsUpdated === 'function') {
       try {
-        onModelsUpdated(models);
+        onModelsUpdated(models, verifiedAccount, meta);
       } catch (_) { /* non-fatal */ }
     }
   }
 
-  function saveDiscoveredModels(options) {
-    const normalized = normalizeDiscoveredModels(options);
-    if (normalized.length === 0) return discoveredWebModels;
-    discoveredWebModels = normalized;
-    discoveredModelsAt = Date.now();
-    lastObservedNeedsLogin = false;
-    if (bindingStore && typeof bindingStore.setMeta === 'function') {
-      bindingStore.setMeta('discoveredWebModels', {
-        models: normalized,
-        updatedAt: new Date().toISOString(),
-      });
-    }
-    notifyModelsUpdated(discoveredWebModels);
-    return discoveredWebModels;
+  function checkPicker(client, cdpSessionId, {
+    temporary, pageUrl, setActiveAccount = false,
+    sessionId = '', tabId = '', isOwn = undefined,
+    ...settings
+  }) {
+    const account = normalizeAccountIndex(pageUrl || modelCatalog.activeAccount);
+    const chatId = pageUrl ? (extractGeminiChatId(pageUrl) || '') : '';
+    const token = modelCatalog.beginProbe(account);
+    return syncModelPicker(client, cdpSessionId, {
+      ...settings, timeoutMs: modelMenuTimeoutMs, pollIntervalMs,
+      onSnapshot(options, current, meta) {
+        if (settings.signal?.aborted) return;
+        modelCatalog.saveSnapshot(token, options, current, {
+          temporary,
+          complete: meta?.complete !== false,
+          setActiveAccount,
+          chatId,
+          tabId: tabId ? String(tabId) : '',
+          sessionId: sessionId ? String(sessionId) : '',
+          isOwn,
+        });
+        syncDiscoveredWebModelsRef();
+      },
+    });
   }
 
-  function modelInfo(provider = GEMINI_CDP_PROVIDER_ID, id = GEMINI_CDP_MODEL_ID) {
+  function modelInfo(provider = GEMINI_CDP_PROVIDER_ID, id = GEMINI_CDP_MODEL_ID, account) {
     const webLabel = parseWebModelLabel(id);
     if (!webLabel) {
       return {
@@ -488,7 +738,8 @@ export function createGeminiCdpLlmAdapter({
         badge: { text: { zh: '自动跟随', en: 'Auto' }, tone: 'neutral' },
       };
     }
-    const found = discoveredWebModels.find((m) => m.label.toLowerCase() === webLabel.toLowerCase());
+    const list = account !== undefined ? modelCatalog.getRawModels(account) : discoveredWebModels;
+    const found = list.find((m) => m.label.toLowerCase() === webLabel.toLowerCase());
     return {
       provider,
       id: buildWebModelId(found ? found.label : webLabel),
@@ -501,7 +752,41 @@ export function createGeminiCdpLlmAdapter({
     };
   }
 
-  async function acquireExistingGeminiPageForInspection({ signal, allowBrowserConnect = false } = {}) {
+  function orderInspectionCandidates(tabs, { binding = null, targetAccount = null } = {}) {
+    const eligible = [];
+    for (const tab of Array.isArray(tabs) ? tabs : []) {
+      if (!tab || isTabBusyInActiveTurns(tab) || isTabBeingProbed(tab)) continue;
+      const tabAccount = extractGeminiAccountIndex(tab.url) || '0';
+      if (targetAccount !== null && tabAccount !== targetAccount) continue;
+      eligible.push(tab);
+    }
+    if (!eligible.length) return [];
+
+    const activeAccount = modelCatalog.activeAccount;
+    const own = binding ? selectMatchingGeminiTab(eligible, binding) : null;
+    const seen = new Set();
+    const ordered = [];
+    const push = (tab, isOwn = false) => {
+      const key = String(tab.id || tab.targetId || tab.url || '');
+      if (key && seen.has(key)) return;
+      if (key) seen.add(key);
+      ordered.push({ tab, isOwn });
+    };
+
+    if (own) push(own, true);
+    for (const tab of eligible) {
+      if ((extractGeminiAccountIndex(tab.url) || '0') === activeAccount) push(tab, false);
+    }
+    for (const tab of eligible) push(tab, false);
+    return ordered;
+  }
+
+  async function listGeminiInspectionCandidates({
+    signal,
+    allowBrowserConnect = false,
+    binding = null,
+    targetAccount = null,
+  } = {}) {
     const rt = readRuntimeSettings();
     const transport = await resolveCdpTransport({
       cdpUrl: rt.cdpUrl,
@@ -523,14 +808,20 @@ export function createGeminiCdpLlmAdapter({
           tabs.push({ id: String(t.id || ''), title: String(t.title || ''), url: String(t.url || ''), wsUrl });
         } catch (_) { /* skip invalid */ }
       }
-      const tab = tabs[0];
-      if (!tab) return null;
-      const client = await createCdpClient(tab.wsUrl, { WebSocketImpl, signal });
+      const candidates = orderInspectionCandidates(tabs, { binding, targetAccount });
       return {
-        client,
-        cdpSessionId: undefined,
-        release: async () => {
-          try { client.close(); } catch (_) { /* ignore */ }
+        candidates,
+        async openCandidate(candidate) {
+          const client = await createCdpClient(candidate.tab.wsUrl, { WebSocketImpl, signal });
+          return {
+            tab: candidate.tab,
+            client,
+            cdpSessionId: undefined,
+            isOwn: candidate.isOwn,
+            release: async () => {
+              try { client.close(); } catch (_) { /* ignore */ }
+            },
+          };
         },
       };
     }
@@ -540,189 +831,287 @@ export function createGeminiCdpLlmAdapter({
     } else if (allowBrowserConnect) {
       browserClient = await getBrowserClient(transport.wsUrl, signal);
     } else {
-      return null;
+      return { candidates: [], openCandidate: async () => null };
     }
     const targetsRes = await browserClient.send('Target.getTargets', {}, undefined, { signal });
     const infos = Array.isArray(targetsRes && targetsRes.targetInfos) ? targetsRes.targetInfos : [];
-    const page = infos.find((t) => t && t.type === 'page' && isGeminiUrl(t.url));
-    if (!page) return null;
-    const attached = await browserClient.send('Target.attachToTarget', { targetId: String(page.targetId), flatten: true }, undefined, { signal });
-    const cdpSessionId = attached && attached.sessionId ? String(attached.sessionId) : undefined;
-    if (!cdpSessionId) return null;
+    const pages = infos
+      .filter((t) => t && t.type === 'page' && isGeminiUrl(t.url))
+      .map((t) => ({ id: String(t.targetId || ''), targetId: String(t.targetId || ''), title: String(t.title || ''), url: String(t.url || '') }));
+    const candidates = orderInspectionCandidates(pages, { binding, targetAccount });
     return {
-      client: browserClient,
-      cdpSessionId,
-      release: async () => {
-        try {
-          await browserClient.send('Target.detachFromTarget', { sessionId: cdpSessionId });
-        } catch (_) { /* ignore */ }
+      candidates,
+      async openCandidate(candidate) {
+        const attached = await browserClient.send('Target.attachToTarget', { targetId: String(candidate.tab.targetId), flatten: true }, undefined, { signal });
+        const cdpSessionId = attached && attached.sessionId ? String(attached.sessionId) : undefined;
+        if (!cdpSessionId) return null;
+        return {
+          tab: candidate.tab,
+          client: browserClient,
+          cdpSessionId,
+          isOwn: candidate.isOwn,
+          release: async () => {
+            try {
+              await browserClient.send('Target.detachFromTarget', { sessionId: cdpSessionId });
+            } catch (_) { /* ignore */ }
+          },
+        };
       },
     };
   }
 
-  async function probeModelMenuOnPage(client, cdpSessionId, signal) {
-    let menuOpened = false;
+  async function probeModelMenuOnPage(client, cdpSessionId, signal, {
+    background = false,
+    page,
+    setActiveAccount = false,
+    targetAccount = null,
+    isOwn = undefined,
+    sessionId = '',
+    tabId = '',
+    binding = null,
+  } = {}) {
     try {
-      const openRes = await evalJson(client, buildOpenModelMenuScript(), cdpSessionId);
-      if (!openRes || !openRes.found) {
-        const loginState = await evalJson(client, buildCheckLoginStateScript(), cdpSessionId).catch(() => null);
-        if (loginState && loginState.needsLogin) {
-          lastObservedNeedsLogin = true;
-        } else if (loginState && loginState.ready) {
-          lastObservedNeedsLogin = false;
-        }
-        return discoveredWebModels;
+      page ??= await evalJson(client, buildReadyAndBaselineScript({ probe: true }), cdpSessionId, { signal, timeoutMs: 2500 });
+      if (page?.needsLogin) return { verified: false, complete: false, needsLogin: true, account: '' };
+      if (!page?.ready || page.busy || page.hasDraft || page.editing || (background && !page.hidden)) {
+        return { verified: false, complete: false, account: '' };
       }
-      lastObservedNeedsLogin = false;
-      menuOpened = Boolean(openRes.openedMenu);
-      const deadline = Date.now() + modelMenuTimeoutMs;
-      while (Date.now() < deadline) {
-        if (signal && signal.aborted) break;
-        await sleep(Math.min(100, pollIntervalMs), signal);
-        const readRes = await evalJson(client, buildReadModelMenuOptionsScript(), cdpSessionId);
-        if (readRes && Array.isArray(readRes.options) && readRes.options.length > 0) {
-          return saveDiscoveredModels(readRes.options);
+      const pageAccount = extractGeminiAccountIndex(page.href) || '0';
+      if (targetAccount !== null && pageAccount !== targetAccount) {
+        return { verified: false, complete: false, account: pageAccount };
+      }
+      if (background && modelCatalog.hasModels(modelCatalog.activeAccount) && pageAccount !== modelCatalog.activeAccount) {
+        return { verified: false, complete: false, account: pageAccount };
+      }
+      const expectedChatId = extractGeminiChatId(page.href);
+      if (!expectedChatId && !isGeminiBlankAppUrl(page.href)) {
+        return { verified: false, complete: false, account: pageAccount };
+      }
+      if (isOwn && binding?.chatUrl) {
+        const boundChatId = extractGeminiChatId(binding.chatUrl);
+        if (boundChatId && expectedChatId !== boundChatId) {
+          return { verified: false, complete: false, account: pageAccount };
+        }
+        const boundAccount = extractGeminiAccountIndex(binding.chatUrl) || '0';
+        if (pageAccount !== boundAccount) {
+          return { verified: false, complete: false, account: pageAccount };
         }
       }
-      return discoveredWebModels;
+      const snapshot = await checkPicker(client, cdpSessionId, {
+        signal,
+        inspectOnly: true,
+        expectedChatId,
+        pageUrl: page.href,
+        setActiveAccount,
+        sessionId,
+        tabId,
+        isOwn,
+      });
+      const verified = Array.isArray(snapshot.efforts);
+      const complete = snapshot.complete !== false;
+      const meta = {
+        account: pageAccount,
+        activeAccount: modelCatalog.activeAccount,
+        complete,
+        ...(expectedChatId ? { chatId: expectedChatId } : {}),
+        ...(tabId ? { tabId: String(tabId) } : {}),
+        ...(sessionId ? { sessionId: String(sessionId) } : {}),
+        ...(isOwn !== undefined ? { isOwn: Boolean(isOwn) } : {}),
+        temporary: false,
+        tabOnly: Boolean(sessionId && (expectedChatId || tabId)),
+      };
+      return { verified, complete, account: pageAccount, meta };
     } catch (_) {
-      return discoveredWebModels;
-    } finally {
-      if (menuOpened) {
-        await client.send('Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          key: 'Escape',
-          code: 'Escape',
-          windowsVirtualKeyCode: 27,
-          nativeVirtualKeyCode: 27,
-        }, cdpSessionId).catch(() => {});
+      const loginState = await evalJson(client, buildCheckLoginStateScript(), cdpSessionId, { signal, timeoutMs: 1000 }).catch(() => null);
+      if (loginState?.needsLogin || loginState?.ready) {
+        return { verified: false, complete: false, needsLogin: Boolean(loginState.needsLogin), account: '' };
       }
+      return { verified: false, complete: false, account: '' };
     }
   }
 
-  async function discoverWebModels({ signal, force = false, allowBrowserConnect = false } = {}) {
-    if (!force && discoveredModelsAt > 0 && (Date.now() - discoveredModelsAt) < modelDiscoveryTtlMs) {
-      return discoveredWebModels;
+  function updateAggregateDiscoveryPromise() {
+    if (!activeDiscoveryPromises.size) {
+      activeDiscoveryPromise = null;
+      return;
     }
-    if (activeTurns.size > 0 && !force) {
-      return discoveredWebModels;
+    activeDiscoveryPromise = Promise.allSettled(Array.from(activeDiscoveryPromises.values()));
+  }
+
+  async function discoverWebModels({
+    signal,
+    force = false,
+    allowBrowserConnect = false,
+    background = false,
+    sessionId = '',
+    account = '',
+  } = {}) {
+    const sid = sessionId ? String(sessionId) : '';
+    const binding = sid ? bindingStore.get(sid) : null;
+    const targetAccount = (account !== undefined && account !== null && String(account).trim() !== '')
+      ? normalizeAccountIndex(account)
+      : (binding?.chatUrl ? normalizeAccountIndex(binding.chatUrl) : (background ? modelCatalog.activeAccount : null));
+    const lookupAccount = targetAccount ?? modelCatalog.activeAccount;
+    const discoveredAt = modelCatalog.getDiscoveredAt(lookupAccount);
+    if (!force && discoveredAt > 0 && (Date.now() - discoveredAt) < modelDiscoveryTtlMs) {
+      return { verified: false, complete: false, account: lookupAccount };
     }
-    if (activeDiscoveryPromise) {
-      return activeDiscoveryPromise;
+    if ((background && modelProbes.size) || (activeTurns.size > 0 && (!force || background))) {
+      return { verified: false, complete: false, account: lookupAccount };
     }
-    activeDiscoveryPromise = (async () => {
-      let handle = null;
+    const discoveryKey = `${background ? 'bg' : 'fg'}:${force ? 'force' : 'auto'}:${targetAccount ?? '*'}:${sid}`;
+    if (activeDiscoveryPromises.has(discoveryKey)) {
+      return activeDiscoveryPromises.get(discoveryKey);
+    }
+    const promise = (async () => {
+      let sawNeedsLogin = false;
       try {
-        handle = await acquireExistingGeminiPageForInspection({ signal, allowBrowserConnect });
-        if (!handle) return discoveredWebModels;
-        return await probeModelMenuOnPage(handle.client, handle.cdpSessionId, signal);
+        const { candidates, openCandidate } = await listGeminiInspectionCandidates({
+          signal,
+          allowBrowserConnect,
+          binding,
+          targetAccount,
+        });
+        for (const candidate of candidates) {
+          if (signal?.aborted) break;
+          if (isTabBusyInActiveTurns(candidate.tab) || isTabBeingProbed(candidate.tab)) continue;
+          let handle = null;
+          let releaseLease = null;
+          try {
+            handle = await openCandidate(candidate);
+            if (!handle) continue;
+            if (isTabBusyInActiveTurns(handle.tab) || isTabBeingProbed(handle.tab)) continue;
+            const keys = tabLockKeys(handle.tab);
+            for (const k of keys) probingTabKeys.add(k);
+            releaseLease = () => { for (const k of keys) probingTabKeys.delete(k); };
+            const res = await probeModelMenuOnPage(handle.client, handle.cdpSessionId, signal, {
+              background,
+              setActiveAccount: !background,
+              targetAccount,
+              isOwn: sid ? Boolean(handle.isOwn) : undefined,
+              sessionId: sid,
+              tabId: handle.tab?.id || '',
+              binding,
+            });
+            if (res.needsLogin) {
+              sawNeedsLogin = true;
+              continue;
+            }
+            if (res.verified) {
+              lastObservedNeedsLogin = false;
+              return { verified: true, complete: res.complete !== false, account: res.account || lookupAccount, meta: res.meta };
+            }
+          } catch (_) {
+            if (signal?.aborted) break;
+          } finally {
+            if (releaseLease) releaseLease();
+            if (handle) await handle.release().catch(() => {});
+          }
+        }
+        if (sawNeedsLogin) lastObservedNeedsLogin = true;
+        return { verified: false, complete: false, account: lookupAccount };
       } catch (_) {
-        return discoveredWebModels;
+        return { verified: false, complete: false, account: lookupAccount };
       } finally {
-        if (handle) await handle.release().catch(() => {});
-        activeDiscoveryPromise = null;
+        activeDiscoveryPromises.delete(discoveryKey);
+        updateAggregateDiscoveryPromise();
       }
     })();
-    return activeDiscoveryPromise;
+    activeDiscoveryPromises.set(discoveryKey, promise);
+    updateAggregateDiscoveryPromise();
+    return promise;
   }
 
-  async function switchGeminiWebModelIfNeeded(client, cdpSessionId, modelId, signal) {
-    const targetLabel = parseWebModelLabel(modelId);
-    if (!targetLabel) {
-      return { switched: false, skipped: true };
+  async function applySelection(target, selection, expectedChatId, signal) {
+    const modelLabel = parseWebModelLabel(selection?.model);
+    if (!modelLabel) {
+      if (selection?.reasoningEffort !== undefined) throw Object.assign(new Error('请先选中具体的 Gemini 网页模型，再选择推理等级。'), {
+        code: 'UNSUPPORTED_REASONING_EFFORT', submitted: false,
+      });
+      return undefined;
     }
-    let targetModeId = '';
-    const cachedMatch = discoveredWebModels.find((m) => m.label.toLowerCase() === targetLabel.toLowerCase());
-    if (cachedMatch && cachedMatch.modeId) targetModeId = cachedMatch.modeId;
     try {
-      const detect = await evalJson(client, buildDetectModelSwitcherScript(targetLabel), cdpSessionId);
-      if (!detect || !detect.found || detect.alreadySelected) {
-        return { switched: false, alreadySelected: Boolean(detect && detect.alreadySelected) };
+      const { verified } = await checkPicker(target.client, target.cdpSessionId, {
+        modelLabel, reasoningEffort: selection?.reasoningEffort, expectedChatId, signal,
+        temporary: !target.sessionId, pageUrl: target.latestHref || target.tab?.url,
+        sessionId: target.sessionId || '', tabId: target.tab?.id || '', isOwn: target.sessionId ? true : undefined,
+      });
+      if (target.sessionId) onSelectionResult?.(target.sessionId, selection, { status: 'ok' });
+      return verified;
+    } catch (error) {
+      if (target.sessionId && error?.status) onSelectionResult?.(target.sessionId, selection, { status: error.status, efforts: error.efforts });
+      throw error;
+    }
+  }
+
+  async function probeSelection(sid, selection, signal, beforeSend) {
+    const modelLabel = parseWebModelLabel(selection.model);
+    if (!modelLabel) return { status: 'ok' };
+    const busy = () => activeTurns.has(sid) || sessionStartLocks.has(sid) || sessionSyncLocks.has(sid) || (!beforeSend && isSessionBusy?.(sid));
+    if (busy()) return { status: 'busy', retryWhenIdle: !beforeSend };
+    const binding = bindingStore.get(sid);
+    if (binding?.pendingDelivery) return { status: 'busy' };
+    const expectedChatId = binding?.chatUrl ? extractGeminiChatId(binding.chatUrl) : null;
+    if (binding?.chatUrl && !expectedChatId) return { status: 'unverified' };
+    let handle;
+    let releaseLease = null;
+    try {
+      if (activeDiscoveryPromise) await activeDiscoveryPromise;
+      signal.throwIfAborted();
+      handle = binding?.chatUrl || binding?.tabId
+        ? await acquireTargetSession(binding, signal, { existingOnly: true })
+        : await openModelProbe({ cdpUrl: readRuntimeSettings().cdpUrl, fetchImpl, WebSocketImpl, devToolsActivePortCandidates, signal });
+      if (!handle) return { status: 'unverified' };
+      if (!handle.temporary) {
+        releaseLease = await acquireTabProbeLease(handle.tab, signal);
       }
-      const menuDeadline = Date.now() + modelMenuTimeoutMs;
-      while (Date.now() < menuDeadline) {
-        if (signal && signal.aborted) break;
-        await sleep(Math.min(100, pollIntervalMs), signal);
-        const readRes = await evalJson(client, buildReadModelMenuOptionsScript(), cdpSessionId).catch(() => null);
-        if (readRes && Array.isArray(readRes.options) && readRes.options.length > 0) {
-          saveDiscoveredModels(readRes.options);
-          const fresh = discoveredWebModels.find((m) => m.label.toLowerCase() === targetLabel.toLowerCase());
-          if (fresh && fresh.modeId) targetModeId = fresh.modeId;
-        }
-        const picked = await evalJson(client, buildClickModelOptionScript(targetLabel, targetModeId), cdpSessionId);
-        if (picked && picked.selected) {
-          await sleep(Math.min(120, pollIntervalMs), signal);
-          return { switched: true, label: picked.text };
-        }
-      }
-      await client.send('Input.dispatchKeyEvent', {
-        type: 'keyDown',
-        key: 'Escape',
-        code: 'Escape',
-        windowsVirtualKeyCode: 27,
-        nativeVirtualKeyCode: 27,
-      }, cdpSessionId).catch(() => {});
-      return { switched: false };
-    } catch (_) {
-      return { switched: false };
+      const { client, cdpSessionId } = handle;
+      const start = performance.now();
+      let page;
+      do {
+        page = await evalJson(client, buildReadyAndBaselineScript({ probe: true }), cdpSessionId, { signal });
+        if (page?.ready || page?.needsLogin || !handle.temporary) break;
+        await sleep(Math.min(pollIntervalMs, 120), signal);
+      } while (performance.now() - start < readyTimeoutMs);
+      if (!page?.ready || (expectedChatId ? extractGeminiChatId(page.href) !== expectedChatId : !isGeminiBlankAppUrl(page.href))) return { status: 'unverified' };
+      const account = extractGeminiAccountIndex(binding?.chatUrl);
+      if (account && account !== extractGeminiAccountIndex(page.href)) return { status: 'unverified' };
+      const latest = bindingStore.get(sid);
+      if (busy() || isTabBusyInActiveTurns(handle.tab) || page.busy || page.hasDraft || page.editing || latest?.pendingDelivery
+          || latest?.chatUrl !== binding?.chatUrl || latest?.tabId !== binding?.tabId) return { status: 'busy' };
+      const { efforts } = await checkPicker(client, cdpSessionId, {
+        signal, modelLabel, reasoningEffort: selection.reasoningEffort, expectedChatId, inspectOnly: true,
+        temporary: handle.temporary, pageUrl: page.href,
+        sessionId: sid, tabId: handle.tab?.id || '', isOwn: handle.temporary ? false : true,
+      });
+      return { status: !efforts ? 'unverified' : efforts.length ? 'ok' : 'no_levels', efforts };
+    } catch (err) {
+      return { status: err?.status || 'unverified', efforts: err?.efforts };
+    } finally {
+      if (releaseLease) releaseLease();
+      if (handle) await handle.release().catch(() => {});
     }
   }
 
   function resetTurnStreamingState(turn, nextBaseline) {
-    turn.baselineCount = Number(nextBaseline.responseCount) || (turn.baselineCount + 1);
+    turn.baselineCount = Number(nextBaseline.responseCount) || 0;
     turn.baselineResponseIds = Array.isArray(nextBaseline.responseIds) ? nextBaseline.responseIds.filter(Boolean) : [];
     turn.baselineTextHeads = Array.isArray(nextBaseline.responseTextHeads) ? nextBaseline.responseTextHeads.filter(Boolean) : [];
-    turn.emittedText = '';
+    turn.baselineThoughtHeads = Array.isArray(nextBaseline.thoughtTextHeads) ? nextBaseline.thoughtTextHeads.filter(Boolean) : [];
+    turn.baselineUserCount = Number(nextBaseline.userQueryCount) || 0;
+    turn.reader ??= createResponseReader({ pollIntervalMs });
+    turn.readerBaseline = { baselineCount: turn.baselineCount, baselineIds: turn.baselineResponseIds,
+      baselineTextHeads: turn.baselineTextHeads, baselineThoughtHeads: turn.baselineThoughtHeads,
+      baselineUserCount: turn.baselineUserCount, baselineLastUserId: nextBaseline.lastUserId };
+    turn.reader.reset(turn.readerBaseline);
     turn.lastText = '';
     turn.emittedThoughts = '';
     turn.lastThoughts = '';
     turn.lastContainerId = '';
-    turn.stableSince = null;
+    turn.wait = null;
+    turn.imageCalls.clear();
     turn.hadToolCalls = false;
     turn.awaitingPostToolText = false;
-    turn.preToolTextSnapshot = '';
-  }
-
-  async function pullWebTurnsBeforePush(sessionId, binding, client, cdpSessionId) {
-    if (!sessionId || !binding || !binding.chatUrl || typeof onWebTurnsPulled !== 'function') return binding;
-    try {
-      const convSnap = await evalJson(client, buildReadConversationTurnsScript(), cdpSessionId);
-      if (!convSnap || convSnap.busy || !Array.isArray(convSnap.turns) || convSnap.turns.length === 0) {
-        return binding;
-      }
-      const dshTurns = typeof getDshConversationTurns === 'function' ? (await getDshConversationTurns(sessionId)) || [] : [];
-      const rec = reconcileSyncLedger({
-        ledger: binding.syncLedger || null,
-        webTurns: convSnap.turns,
-        dshTurns,
-      });
-      if (rec.newWebTurns.length === 0) return binding;
-      const pullRes = await onWebTurnsPulled(sessionId, rec.newWebTurns, {
-        chatUrl: binding.chatUrl,
-        mode: 'pull_before_push',
-        deferIfOpen: true,
-        rec,
-        binding,
-      });
-      if (pullRes?.skippedBusy) return binding;
-      if (pullRes && pullRes.deferredCount > 0 && !(pullRes.appendedCount > 0)) {
-        // Defer ledger commit until flushDeferredWebTurns finishes session.append atomically.
-        return binding;
-      }
-      const pulledCount = (pullRes && Number.isInteger(pullRes.appendedCount)) ? pullRes.appendedCount : rec.newWebTurns.length;
-      const nextDshTurnCount = (pullRes && Number.isInteger(pullRes.nextDshTurnCount))
-        ? pullRes.nextDshTurnCount
-        : (rec.dshTurnCount + pulledCount);
-      const { binding: updated } = commitPulledWebTurns(bindingStore, sessionId, binding, rec, {
-        mode: 'pull_before_push',
-        shouldPull: true,
-        pulledCount,
-        nextDshTurnCount,
-      });
-      return updated || bindingStore.get(sessionId) || binding;
-    } catch (_) {
-      return binding;
-    }
   }
 
   async function* runEphemeralTabAuxiliary(options, msgs, signal) {
@@ -732,7 +1121,7 @@ export function createGeminiCdpLlmAdapter({
     await prevQueue;
     let ephHandle = null;
     let open = false;
-    let emitted = '';
+    const reply = createReplyText();
     let lastText = '';
     try {
       if (signal && signal.aborted) {
@@ -740,7 +1129,7 @@ export function createGeminiCdpLlmAdapter({
         return;
       }
       const rt = readRuntimeSettings();
-      const { promptText } = buildGeminiOutboundPrompt({
+      const { promptText, outboundImages } = buildGeminiOutboundPrompt({
         messages: msgs,
         system: options && options.system,
         binding: null,
@@ -750,6 +1139,7 @@ export function createGeminiCdpLlmAdapter({
         mcpMentionName: '',
         resolveAttachmentPath,
       });
+      if (outboundImages.length) throw new Error('临时辅助请求无法上传图片，已停止发送。');
       const transport = await resolveCdpTransport({
         cdpUrl: rt.cdpUrl,
         chromeBin: rt.chromeBin,
@@ -781,7 +1171,7 @@ export function createGeminiCdpLlmAdapter({
         };
       } else {
         const browserClient = await getBrowserClient(transport.wsUrl, signal);
-        const created = await browserClient.send('Target.createTarget', { url: GEMINI_APP_URL }, undefined, { signal });
+        const created = await browserClient.send('Target.createTarget', { url: GEMINI_APP_URL, background: true }, undefined, { signal });
         const targetId = String((created && created.targetId) || '');
         let cdpSessionId;
         try {
@@ -832,55 +1222,65 @@ export function createGeminiCdpLlmAdapter({
             : '临时 Gemini 辅助标签页输入框未就绪。',
         );
       }
+      if (readyState.busy || readyState.hasDraft || !isGeminiBlankAppUrl(readyState.href)) throw new Error('临时网页状态已变化，已停止发送。');
+      ephHandle.latestHref = readyState.href;
+      const verifiedSelection = await applySelection(ephHandle, options, null, signal);
       const baselineCount = Number(readyState.responseCount) || 0;
       const baselineIds = Array.isArray(readyState.responseIds) ? readyState.responseIds.filter(Boolean) : [];
       const baselineTextHeads = Array.isArray(readyState.responseTextHeads) ? readyState.responseTextHeads.filter(Boolean) : [];
+      const baselineThoughtHeads = Array.isArray(readyState.thoughtTextHeads) ? readyState.thoughtTextHeads.filter(Boolean) : [];
+      const baselineUserCount = Number(readyState.userQueryCount) || 0;
       await insertAndSendToComposer(client, cdpSessionId, promptText, '', signal, {
         pollIntervalMs,
         mentionTimeoutMs,
+        expectedChatId: null,
+        baseline: readyState,
+        verifiedSelection,
+        confirmSubmission: true,
       });
 
-      const deadline = Date.now() + maxWaitMs;
-      let stableSince = null;
+      const wait = startReplyWait(readRuntimeSettings().waitPolicy);
       let completedNormally = false;
-      while (Date.now() < deadline) {
+      while (true) {
         if (signal && signal.aborted) break;
         await sleep(pollIntervalMs, signal);
         if (signal && signal.aborted) break;
-        const snap = await evalJson(client, buildReadResponseScript(baselineCount, baselineIds, baselineTextHeads), cdpSessionId);
-        if (!snap) continue;
-        const nextText = typeof snap.text === 'string' ? snap.text : '';
-        if (nextText && nextText !== lastText) {
-          let delta = computeStreamingTextDelta(emitted, nextText);
-          if (!delta && emitted && !emitted.startsWith(nextText) && !snap.busy) {
-            emitted = '';
-            delta = nextText;
-          }
+        const checking = beginPoll(wait);
+        const snap = await evalJson(
+          client,
+          buildReadResponseScript(baselineCount, baselineIds, baselineTextHeads, baselineThoughtHeads, baselineUserCount,
+            { baselineLastUserId: readyState.lastUserId, finalRead: checking || wait.fullRead }),
+          cdpSessionId,
+        );
+        if (signal?.aborted) break;
+        if (!snap) {
+          discardFrame(wait);
+          if (checking) break;
+          continue;
+        }
+        if (snap.terminal || snap.editing) throw new Error('临时网页回答已停止、生成失败或正在编辑。');
+        const { text: nextText, changed, settled, expired } = observeReply(wait, snap, { lastText, checking });
+        if (expired) break;
+        if (changed) {
+          const delta = reply.observe(nextText);
           if (delta) {
             if (!open) {
               open = true;
               yield { type: 'block-start', index: 0, blockType: 'text' };
             }
-            emitted += delta;
             yield { type: 'text-delta', index: 0, text: delta };
           }
           lastText = nextText;
-          stableSince = null;
-        } else if (snap.hasNew && !snap.busy && lastText) {
-          if (stableSince === null) stableSince = Date.now();
-          else if (Date.now() - stableSince >= stableMs) {
-            completedNormally = true;
-            break;
-          }
-        } else if (snap.busy) {
-          stableSince = null;
+        } else if (settled) {
+          completedNormally = true;
+          break;
         }
       }
 
       if (signal && signal.aborted) {
         await evalJson(client, buildClickStopScript(), cdpSessionId).catch(() => {});
         if (open) {
-          yield { type: 'block-end', index: 0, block: { type: 'text', text: lastText || emitted } };
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: reply.text } };
           open = false;
         }
         yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Aborted.', code: 'ABORTED' } } };
@@ -888,9 +1288,8 @@ export function createGeminiCdpLlmAdapter({
       }
 
       if (!completedNormally) {
-        await evalJson(client, buildClickStopScript(), cdpSessionId).catch(() => {});
         if (open) {
-          yield { type: 'block-end', index: 0, block: { type: 'text', text: lastText || emitted } };
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: reply.text } };
           open = false;
         }
         yield {
@@ -898,8 +1297,9 @@ export function createGeminiCdpLlmAdapter({
           reason: {
             kind: 'error',
             failure: {
-              message: '临时 Gemini 辅助标签页回复超时，已尝试停止生成。',
+              message: '临时 Gemini 辅助标签页回复超时。',
               code: 'CDP_TIMEOUT',
+              retryable: false,
             },
           },
         };
@@ -907,7 +1307,9 @@ export function createGeminiCdpLlmAdapter({
       }
 
       if (open) {
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: lastText || emitted } };
+        const { delta, text } = reply.finish();
+        if (delta) yield { type: 'text-delta', index: 0, text: delta };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
       } else if (lastText) {
         yield { type: 'block-start', index: 0, blockType: 'text' };
         yield { type: 'text-delta', index: 0, text: lastText };
@@ -916,7 +1318,7 @@ export function createGeminiCdpLlmAdapter({
       yield { type: 'finish', reason: { kind: 'stop' } };
     } catch (err) {
       if (open) {
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: lastText || emitted } };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: reply.text } };
       }
       yield {
         type: 'finish',
@@ -934,10 +1336,101 @@ export function createGeminiCdpLlmAdapter({
     }
   }
 
+  const syncStates = new Map();
+  function setSyncState(sid, name, message = '', revisionCount) {
+    if (name === 'unbound' || name === 'rebound_fresh') return syncStates.delete(sid);
+    const prior = syncStates.get(sid);
+    if (name === 'restore') {
+      if (prior?.previous) syncStates.set(sid, prior.previous);
+      else syncStates.delete(sid);
+      return;
+    }
+    if (name === 'delivery_cleared' && bindingStore.get(sid)?.reviewedDelivery) name = 'delivery_unmatched';
+    const ui = { tab_not_open: 'unavailable', tab_navigated: 'unavailable', delivery_cleared: 'unknown' };
+    const transient = ['checking', 'importing', 'committing'].includes(name);
+    const view = { syncStatus: ui[name] || name, syncMessage: message,
+      ...(Number.isInteger(revisionCount) ? { revisionCount } : {}) };
+    syncStates.set(sid, { view, previous: transient ? (prior?.previous || prior) : null });
+  }
+  const journal = createDeliveryJournal({ store: bindingStore, readDsh: getDshConversationTurns,
+    flushSession, status: setSyncState, onCommitted: onBindingCommitted });
+
+  // There is no assistant text for DSH to flush for this physical query. Save
+  // its verified web position BEFORE starting a separate image delivery. A
+  // failed upload or an uncertain second click must not orphan the empty turn.
+  function anchorEmptyToolTurn(turn) {
+    const sid = turn.sessionId;
+    const b = bindingStore.get(sid);
+    const pending = b?.pendingDelivery;
+    if (!pending?.acknowledged || pending.checkpoint || pending.id !== turn.deliveryId
+      || !turn.ackUserId || turn.ackUserId !== pending.containerId || turn.webUserHash !== pending.userHash
+      || extractGeminiChatId(b.chatUrl) !== turn.expectedChatId) throw new Error('无法确认工具调用对应的网页提问。');
+    if (!journal.commit(sid, {
+      chatUrl: b.chatUrl, title: b.title, tabId: turn.tab.id, deliveryId: pending.id,
+      completion: 'tool_only', containerId: pending.containerId, userHash: pending.userHash,
+      userMessageId: pending.userMessageId, webTurnIdx: turn.baselineUserCount,
+      dshPairCount: b.syncLedger?.watermark?.dshTurnCount || 0, syncedCount: b.lastSyncedCount || 0,
+      contextReceipt: b.contextReceipt, extraEntries: turn.drainedSubTurns,
+    })) throw new Error('工具调用的网页提问已变化。');
+    turn.binding = bindingStore.get(sid);
+    turn.drainedSubTurns = [];
+    turn.deliveryId = '';
+  }
+
+  const coordinator = createSyncCoordinator({
+    store: bindingStore, status: setSyncState, locks: sessionSyncLocks, recover: journal.recover,
+    readWeb: createHistoryPort({ acquire: acquireTargetSession, occupied: isTabBusyInActiveTurns, pollIntervalMs, maxWaitMs: maxWaitMs ?? HISTORY_WAIT_MS }),
+    writeReply: onReplyRecovered, stableMs, commitReply: journal.commit,
+    readDsh: getDshConversationTurns || (() => []), writeDsh: onWebTurnsPulled,
+    busy: (sid, inspect) => activeTurns.has(sid) || sessionStartLocks.has(sid) || (!inspect && isSessionBusy?.(sid)),
+  });
+
   const adapter = {
     bindingStore,
+    syncSessionFromWeb: coordinator.sync,
+    clearSyncState(sid) { syncStates.delete(sid); coordinator.clear(sid); pendingSessionInjections.delete(sid); followups.clear(sid); },
+    connectorStatus() {
+      const rt = readRuntimeSettings();
+      return lastConnector && lastConnector.name === rt.mcpMentionName && lastConnector.url === rt.cdpUrl
+        ? lastConnector.status : 'unknown';
+    },
+    updateFollowup(sid, id, mode) {
+      return followups.update(sid, bindingStore.get(sid), id, mode,
+        activeTurns.has(sid) || sessionStartLocks.has(sid) || sessionSyncLocks.has(sid) || isSessionBusy?.(sid));
+    },
+    async confirmSessionDelivery(sid) {
+      if (!bindingStore.get(sid)?.pendingDelivery?.checkpoint) return false;
+      try { return await journal.recover(sid); }
+      finally { if (bindingStore.get(sid)?.pendingDelivery) setSyncState(sid, 'delivery_unknown'); }
+    },
+    getSyncState(sid, binding = bindingStore.get(sid)) {
+      const followup = followups.view(sid, binding);
+      const state = binding && syncStates.get(sid)?.view;
+      const pending = binding?.pendingDelivery;
+      const fallback = pending ? (pending.interrupted ? 'interrupted' : 'delivery_unknown')
+        : binding?.reviewedDelivery ? 'delivery_unmatched'
+        : binding?.syncLedger?.diverged ? 'diverged' : 'in_sync';
+      const syncToken = coordinator.token(sid, binding);
+      const turn = activeTurns.get(sid);
+      if (pending && (!turn || turn.stoppedWaiting)) return { ...followup, syncToken, syncStatus: fallback, syncMessage: state?.syncMessage || '', canRecoverReply: canRecoverReply(binding) };
+      const wait = turn?.wait;
+      return { ...followup, syncToken, revisionCount: binding?.syncLedger?.revisions?.length || 0, syncStatus: fallback, ...state,
+        ...(wait && !turn.stoppedWaiting ? { responseWait: { id: wait.id, startedAt: wait.startedAt, stage: wait.stage } } : {}) };
+    },
+    stopWaiting(sid, waitId) {
+      const turn = activeTurns.get(sid);
+      if (!waitId || turn?.wait?.id !== waitId || turn.stoppedWaiting || turn.disposed || turn.pendingToolCalls.length) {
+        return { ok: false, status: 'stale_confirmation', message: '等待状态已变化，请刷新后再试。' };
+      }
+      turn.stoppedWaiting = true;
+      for (const wake of turn.wakeResolvers.splice(0)) wake();
+      return { ok: true, status: 'wait_stopped' };
+    },
     hasActiveTurn(sessionId) {
       return Boolean(sessionId && activeTurns.has(String(sessionId)));
+    },
+    isBrowserBusy() {
+      return Boolean(activeTurns.size || sessionStartLocks.size || sessionSyncLocks.size || modelProbes.size);
     },
     getPendingImageCounts() {
       const counts = Object.create(null);
@@ -962,7 +1455,7 @@ export function createGeminiCdpLlmAdapter({
     recordExternalToolCall(sessionId, { name, arguments: argsObj, execResult, resultPromise } = {}) {
       const sid = String(sessionId || '');
       const turn = activeTurns.get(sid);
-      if (!turn || !name || (!execResult && !resultPromise)) return null;
+      if (!turn || turn.stoppedWaiting || turn.disposed || !name || (!execResult && !resultPromise)) return null;
       const callId = `lmcp_echo_${crypto.randomBytes(6).toString('hex')}`;
       let argumentsJson = '{}';
       try {
@@ -987,16 +1480,16 @@ export function createGeminiCdpLlmAdapter({
         if (typeof entry.timer.unref === 'function') entry.timer.unref();
       };
       if (resultPromise && typeof resultPromise.then === 'function') {
+        turn.runningTools += 1;
         Promise.resolve(resultPromise)
           .catch(() => {})
-          .finally(schedulePostSettleExpiry);
+          .finally(() => { turn.runningTools -= 1; schedulePostSettleExpiry(); });
       } else {
         schedulePostSettleExpiry();
       }
       replayCache.set(callId, entry);
+      if (name === 'read_image') turn.imageCalls.add(callId);
       turn.pendingToolCalls.push({ callId, name: String(name), argumentsJson });
-      turn.stableSince = null;
-      turn.waitDeadline = Math.max(turn.waitDeadline, Date.now() + maxWaitMs);
       const resolvers = turn.wakeResolvers.splice(0, turn.wakeResolvers.length);
       for (const fn of resolvers) {
         try { fn(); } catch (_) { /* ignore */ }
@@ -1006,7 +1499,11 @@ export function createGeminiCdpLlmAdapter({
     queueTurnImageDelivery(sessionId, imageMeta = {}) {
       const sid = String(sessionId || '');
       const turn = activeTurns.get(sid);
-      if (!turn || !imageMeta) return { queued: false, position: 0 };
+      // A late tool result may arrive after cancellation or after a new
+      // question started in the same session. Only its original turn owns it.
+      if (!turn || turn.stoppedWaiting || turn.disposed || !turn.imageCalls.delete(imageMeta?.replayId)) {
+        return { queued: false, position: 0 };
+      }
       const imgPath = String(imageMeta.path || imageMeta.hostPath || '').trim();
       if (!imgPath) return { queued: false, position: 0 };
       if (!Array.isArray(turn.pendingImages)) turn.pendingImages = [];
@@ -1014,6 +1511,8 @@ export function createGeminiCdpLlmAdapter({
       if (existingIdx >= 0) {
         return { queued: true, position: existingIdx + 1, deduplicated: true };
       }
+      if (turn.wait) turn.wait.imageIdleSince = null;
+      if (!turn.pendingImages.length) turn.reader?.reset({ ...turn.readerBaseline, inspectDraft: true });
       turn.pendingImages.push({
         path: imgPath,
         name: String(imageMeta.name || path.basename(imgPath)).trim(),
@@ -1035,6 +1534,7 @@ export function createGeminiCdpLlmAdapter({
         await disposeActiveTurn(sid, { clearReplay: true });
       }
       pendingSessionInjections.clear();
+      followups.dispose();
       for (const entry of replayCache.values()) {
         if (entry.timer) clearTimeout(entry.timer);
       }
@@ -1065,19 +1565,81 @@ export function createGeminiCdpLlmAdapter({
     imageRequestTarget() {
       return { width: 1024, height: 1024, maxImageBytes: 4 * 1024 * 1024, imageTargetBytes: 1024 * 1024 };
     },
-    async listModels(provider = GEMINI_CDP_PROVIDER_ID, signal) {
-      await discoverWebModels({ signal });
+    async listModels(provider = GEMINI_CDP_PROVIDER_ID, signal, options = {}) {
+      const account = options?.account || options?.sessionId ? resolveRequestedAccount(options) : undefined;
+      await discoverWebModels({ signal, sessionId: options?.sessionId || '', account: options?.account || '' });
+      const list = account !== undefined ? modelCatalog.getRawModels(account) : discoveredWebModels;
       return [
-        modelInfo(provider, GEMINI_CDP_MODEL_ID),
-        ...discoveredWebModels.map((m) => modelInfo(provider, buildWebModelId(m.label))),
+        modelInfo(provider, GEMINI_CDP_MODEL_ID, account),
+        ...list.map((m) => modelInfo(provider, buildWebModelId(m.label), account)),
       ];
     },
-    async refreshWebModels(signal) {
-      const models = await discoverWebModels({ signal, force: true, allowBrowserConnect: true });
-      if (Array.isArray(models) && models.length > 0) {
-        notifyModelsUpdated(models);
+    async probeModelSelection(sid, selection, signal = AbortSignal.timeout(12000), { beforeSend = false } = {}) {
+      const previous = modelProbes.get(sid);
+      const probe = Promise.resolve(previous).catch(() => {}).then(() => probeSelection(sid, selection, signal, beforeSend));
+      modelProbes.set(sid, probe);
+      try { return await probe; }
+      finally { if (modelProbes.get(sid) === probe) modelProbes.delete(sid); }
+    },
+    async recheckSelectionForStep(sid, { model, reasoningEffort }, signal) {
+      // DSH checks declared levels before it calls stream(). Revisit an
+      // expired or unknown explicit choice while we still know the session.
+      const account = resolveRequestedAccount({ sessionId: sid });
+      if (signal) stepAccounts.set(signal, account);
+      const label = parseWebModelLabel(model);
+      if (!label || !GEMINI_THINKING_LEVELS.some(e => e.id === reasoningEffort) || activeTurns.has(sid)) return;
+      if (modelProbes.has(sid)) await modelProbes.get(sid).catch(() => {});
+      signal?.throwIfAborted();
+      if (currentModels(account).find(m => m.label === label)?.reasoningEfforts?.includes(reasoningEffort)) {
+        if (account !== modelCatalog.activeAccount) {
+          modelCatalog.activateAccount(account);
+          syncDiscoveredWebModelsRef();
+        }
+        return;
       }
-      return models;
+      const selection = { model, reasoningEffort };
+      const deadline = AbortSignal.timeout(12000);
+      const result = await adapter.probeModelSelection(sid, selection, signal ? AbortSignal.any([signal, deadline]) : deadline, { beforeSend: true });
+      signal?.throwIfAborted();
+      if (result.status === 'ok' && account !== modelCatalog.activeAccount) {
+        modelCatalog.activateAccount(account);
+        syncDiscoveredWebModelsRef();
+      }
+      onSelectionResult?.(sid, selection, result);
+    },
+    currentModels,
+    getModelCatalogAccount() {
+      return modelCatalog.activeAccount;
+    },
+    resetModelSource() {
+      if (modelCatalog.resetSource()) {
+        syncDiscoveredWebModelsRef();
+      }
+    },
+    async refreshModelCatalog({ signal, background = false, sessionId = '', account = '' } = {}) {
+      const prior = discoveredWebModels;
+      const result = await discoverWebModels({ signal, force: true, allowBrowserConnect: true, background, sessionId, account });
+      const resolvedAccount = result.account || resolveRequestedAccount({ account, sessionId });
+      const models = sessionId ? currentModels({ sessionId, account: resolvedAccount }) : currentModels(resolvedAccount);
+      const meta = result.meta || {
+        account: resolvedAccount,
+        activeAccount: modelCatalog.activeAccount,
+        complete: false,
+        ...(sessionId ? { sessionId: String(sessionId) } : {}),
+        temporary: false,
+        tabOnly: Boolean(sessionId),
+      };
+      // An explicit refresh also invalidates the host's directory on failure.
+      if (!background && prior === discoveredWebModels) {
+        notifyModelsUpdated(models, undefined, { ...meta, complete: false });
+      }
+      return { models, verified: result.verified, complete: result.complete, account: resolvedAccount, meta };
+    },
+    async refreshWebModels(signal, options = {}) {
+      const opts = signal && typeof signal === 'object' && !('aborted' in signal)
+        ? signal
+        : { ...options, signal };
+      return (await this.refreshModelCatalog(opts)).models;
     },
     async focusAnyGeminiTab(signal) {
       const rt = readRuntimeSettings();
@@ -1223,134 +1785,28 @@ export function createGeminiCdpLlmAdapter({
         activeTurnSessionIds: Array.from(activeTurns.keys()),
       };
     },
-    async syncSessionFromWeb(sessionId, { mode = 'pull', signal } = {}) {
-      const sid = String(sessionId || '').trim();
-      if (!sid) return { ok: false, status: 'invalid_session', pulledCount: 0 };
-      const busy = { ok: false, status: 'busy', pulledCount: 0, message: '当前会话有进行中的回复，请等待本轮结束后再同步。' };
-      const isBusy = () => activeTurns.has(sid) || sessionStartLocks.has(sid) || Boolean(isSessionBusy?.(sid));
-      if (isBusy()) return busy;
-      while (sessionSyncLocks.has(sid)) {
-        await sessionSyncLocks.get(sid);
-        if (isBusy()) return busy;
-      }
-      // Always read the binding after the previous sync has committed its watermark.
-      if (mode === 'dsh_wins' || mode === 'rebind_fresh') {
-        bindingStore.delete(sid);
-        return { ok: true, status: 'rebound_fresh', pulledCount: 0, diverged: false };
-      }
-      const unbound = { ok: false, status: 'unbound', pulledCount: 0, message: '当前会话尚未绑定 Gemini 网页对话。' };
-      const binding = bindingStore.get(sid);
-      if (!binding?.chatUrl) return unbound;
-      let releaseSync;
-      const syncPromise = new Promise((r) => { releaseSync = r; });
-      sessionSyncLocks.set(sid, syncPromise);
-      let handle = null;
-      try {
-        const rt = readRuntimeSettings();
-        const transport = await resolveCdpTransport({
-          cdpUrl: rt.cdpUrl,
-          chromeBin: rt.chromeBin,
-          profileDir: rt.chromeProfileDir,
-          fetchImpl,
-          WebSocketImpl,
-          devToolsActivePortCandidates,
-          autoLaunchChrome: false,
-          signal,
-        });
-        if (transport.mode === 'http') {
-          const tabs = [];
-          for (const t of Array.isArray(transport.rawTabs) ? transport.rawTabs : []) {
-            if (!t || t.type !== 'page' || !t.webSocketDebuggerUrl || !isGeminiUrl(t.url)) continue;
-            try {
-              const wsUrl = assertLoopbackWsUrl(t.webSocketDebuggerUrl);
-              tabs.push({ id: String(t.id || ''), title: String(t.title || ''), url: String(t.url || ''), wsUrl });
-            } catch (_) { /* skip invalid */ }
-          }
-          const tab = selectMatchingGeminiTab(tabs, binding);
-          if (!tab) return { ok: false, status: 'tab_not_open', pulledCount: 0, message: '对应的 Gemini 网页标签页当前未打开。' };
-          const client = await createCdpClient(tab.wsUrl, { WebSocketImpl, signal });
-          handle = { client, cdpSessionId: undefined, release: async () => { try { client.close(); } catch (_) {} } };
-        } else {
-          const browserClient = await getBrowserClient(transport.wsUrl, signal);
-          const targetsRes = await browserClient.send('Target.getTargets', {}, undefined, { signal });
-          const infos = Array.isArray(targetsRes && targetsRes.targetInfos) ? targetsRes.targetInfos : [];
-          const chosen = selectMatchingGeminiTab(infos.filter((t) => t && t.type === 'page' && isGeminiUrl(t.url)), binding);
-          if (!chosen) return { ok: false, status: 'tab_not_open', pulledCount: 0, message: '对应的 Gemini 网页标签页当前未打开。' };
-          const attached = await browserClient.send('Target.attachToTarget', { targetId: String(chosen.targetId), flatten: true }, undefined, { signal });
-          const cdpSessionId = attached && attached.sessionId ? String(attached.sessionId) : undefined;
-          handle = {
-            client: browserClient,
-            cdpSessionId,
-            release: async () => {
-              try { if (cdpSessionId) await browserClient.send('Target.detachFromTarget', { sessionId: cdpSessionId }); } catch (_) {}
-            },
-          };
-        }
-
-        const snap = await evalJson(handle.client, buildReadConversationTurnsScript(), handle.cdpSessionId);
-        if (!snap || snap.busy) {
-          return { ok: false, status: 'web_busy', pulledCount: 0, message: 'Gemini 网页端正在生成回复，请完成后再同步。' };
-        }
-        const dshTurns = typeof getDshConversationTurns === 'function' ? (await getDshConversationTurns(sid)) || [] : [];
-        if (isBusy()) return busy;
-        // A deferred write may have advanced the DSH watermark during CDP I/O.
-        const currentBinding = bindingStore.get(sid);
-        if (currentBinding?.chatUrl !== binding.chatUrl) return unbound;
-        const rec = reconcileSyncLedger({
-          ledger: currentBinding.syncLedger || null,
-          webTurns: snap.turns || [],
-          dshTurns,
-        });
-
-        let pulledCount = 0;
-        let nextDshTurnCount = rec.dshTurnCount;
-        const shouldPull = rec.newWebTurns.length > 0 && (mode === 'merge' || mode === 'pull_only' || mode === 'pull' || !rec.diverged);
-        if (shouldPull && typeof onWebTurnsPulled === 'function') {
-          const pullRes = await onWebTurnsPulled(sid, rec.newWebTurns, { chatUrl: binding.chatUrl, mode });
-          if (pullRes?.skippedBusy) return busy;
-          if (bindingStore.get(sid)?.chatUrl !== binding.chatUrl) return unbound;
-          pulledCount = (pullRes && Number.isInteger(pullRes.appendedCount)) ? pullRes.appendedCount : rec.newWebTurns.length;
-          if (pullRes && Number.isInteger(pullRes.nextDshTurnCount)) {
-            nextDshTurnCount = pullRes.nextDshTurnCount;
-          } else {
-            nextDshTurnCount += pulledCount;
-          }
-        }
-
-        const { resolvedDiverged } = commitPulledWebTurns(bindingStore, sid, currentBinding, rec, {
-          mode,
-          shouldPull,
-          pulledCount,
-          nextDshTurnCount,
-        });
-        return {
-          ok: true,
-          status: resolvedDiverged ? 'diverged' : (pulledCount > 0 ? 'pulled' : rec.status),
-          pulledCount,
-          webAheadCount: rec.newWebTurns.length,
-          dshAheadCount: rec.newDshTurns.length,
-          diverged: resolvedDiverged,
-          divergence: resolvedDiverged ? rec.divergence : null,
-          chatUrl: binding.chatUrl,
-        };
-      } finally {
-        if (handle) await handle.release().catch(() => {});
-        if (sessionSyncLocks.get(sid) === syncPromise) sessionSyncLocks.delete(sid);
-        releaseSync();
-      }
-    },
-    async resolveModel(provider = GEMINI_CDP_PROVIDER_ID, model = GEMINI_CDP_MODEL_ID) {
+    async resolveModel(provider = GEMINI_CDP_PROVIDER_ID, model = GEMINI_CDP_MODEL_ID, _signal, options = {}) {
+      const label = parseWebModelLabel(model);
+      const account = options?.account || options?.sessionId ? resolveRequestedAccount(options) : undefined;
+      const observed = label && provider === GEMINI_CDP_PROVIDER_ID && currentModels(account).find(m => m.label === label);
+      const efforts = GEMINI_THINKING_LEVELS.filter(e => Array.isArray(observed?.reasoningEfforts) && observed.reasoningEfforts.includes(e.id))
+        .map(e => observed.effortLanguage === 'en' ? { id: e.id, name: e.id[0].toUpperCase() + e.id.slice(1) } : { ...e });
       return {
-        ...modelInfo(provider, model || GEMINI_CDP_MODEL_ID),
+        ...modelInfo(provider, model || GEMINI_CDP_MODEL_ID, account),
+        // Omitting defaultEffort gives DSH its native provider-default row.
+        // That choice preserves the bound tab's level, even across sessions.
+        ...(efforts.length ? { reasoning: { efforts } } : {}),
         context: { contextWindow: 1000000 },
         defaultMaxTokens: 8192,
       };
     },
-    async prepareCall(provider = GEMINI_CDP_PROVIDER_ID, model = GEMINI_CDP_MODEL_ID, signal) {
-      const resolved = await this.resolveModel(provider, model, signal);
+    async prepareCall(provider = GEMINI_CDP_PROVIDER_ID, model = GEMINI_CDP_MODEL_ID, signal, options = {}) {
+      const account = stepAccounts.get(signal);
+      const resolved = await this.resolveModel(provider, model, signal,
+        account && !options?.sessionId && !options?.account ? { account } : options);
       return {
         model: resolved,
-        stream: (options) => this.stream(options),
+        stream: (streamOptions) => this.stream(streamOptions),
       };
     },
     async *stream(options) {
@@ -1433,15 +1889,37 @@ export function createGeminiCdpLlmAdapter({
       let stepThoughtsBuffer = '';
       let textBlockOpen = false;
       let textBlockIndex = -1;
-      let stepTextBuffer = '';
+      let reply = createReplyText(isContinuation ? existingActiveTurn.lastText : '');
+
+      function* closeTextBlock() {
+        if (!textBlockOpen) return;
+        const { delta, text } = reply.finish();
+        if (delta) yield { type: 'text-delta', index: textBlockIndex, text: delta };
+        textBlockOpen = false;
+        yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text } };
+      }
 
       try {
         if (isContinuation) {
           turn = existingActiveTurn;
+          if (turn.disposed) {
+            yield {
+              type: 'finish',
+              reason: { kind: 'aborted', failure: { message: 'Turn disposed.', code: 'ABORTED' } },
+            };
+            return;
+          }
+          turn.signal = signal;
+          // Tool approval/execution may legitimately take longer than one
+          // response window; a continuation starts a fresh inactivity budget.
+          turn.wait = startReplyWait(turn.waitPolicy, true);
+          if (turn.phase === 'tools') journal.advance(turn, 'generating');
           const { active: newActiveInj, passive: newPassiveInj } = extractMidTurnInjections(
             msgs,
             turn.lastObservedMsgCount,
             turn.seenInjectionHashes,
+            turn.seenInjectionIds,
+            resolveAttachmentPath,
           );
           turn.lastObservedMsgCount = msgs.length;
           if (newActiveInj.length > 0) {
@@ -1450,6 +1928,11 @@ export function createGeminiCdpLlmAdapter({
           if (newPassiveInj.length > 0 && sessionId) {
             const prevPassive = pendingSessionInjections.get(sessionId) || [];
             pendingSessionInjections.set(sessionId, [...prevPassive, ...newPassiveInj].slice(-MAX_PASSIVE_SESSION_INJECTIONS));
+          }
+          const isOpen = turn.client && typeof turn.client.isOpen === 'function' ? turn.client.isOpen() : true;
+          if (!isOpen && !turn.disposed && (Number(turn.reconnectCount) || 0) < MAX_TURN_RECONNECTS) {
+            turn.reconnectCount = (Number(turn.reconnectCount) || 0) + 1;
+            await reattachExistingTurnTarget(turn, signal).catch(() => false);
           }
         } else {
           while (sessionStartLocks.has(sessionId)) {
@@ -1478,9 +1961,7 @@ export function createGeminiCdpLlmAdapter({
             resolveLock();
           };
 
-          if (sessionId && activeTurns.has(sessionId)) {
-            await disposeActiveTurn(sessionId, { clearReplay: true });
-          }
+          if (sessionId && activeTurns.has(sessionId)) throw new Error('当前会话仍有未完成的回复。');
 
           let sessionAlias = '';
           let sessionMeta = null;
@@ -1500,22 +1981,11 @@ export function createGeminiCdpLlmAdapter({
           const queuedPassive = sessionId && pendingSessionInjections.has(sessionId)
             ? pendingSessionInjections.get(sessionId)
             : [];
-          if (sessionId) pendingSessionInjections.delete(sessionId);
-          const { promptText, mentionName, outboundImages, systemHash } = buildGeminiOutboundPrompt({
-            messages: msgs,
-            system: options && options.system,
-            binding,
-            sessionId,
-            sessionAlias,
-            sessionMeta,
-            mcpMentionName: rt.mcpMentionName,
-            queuedPassiveInjections: queuedPassive,
-            resolveAttachmentPath,
-          });
-          const syncableInit = collectSyncableMessages(msgs);
-          const initUserIdx = findLastGenuineUserIndex(syncableInit);
-          const initUserText = initUserIdx >= 0 ? syncableInit[initUserIdx].text : '';
+          if (binding?.pendingDelivery) throw new Error('上次投递结果未确认，请先核对网页。');
+          if (binding?.chatUrl && !isGeminiChatUrl(binding.chatUrl)) throw new Error('原绑定没有有效的网页对话标识，请检查后重新绑定。');
 
+          if (activeDiscoveryPromise) await activeDiscoveryPromise;
+          if (modelProbes.has(sessionId)) await modelProbes.get(sessionId).catch(() => {});
           const targetHandle = await acquireTargetSession(binding, signal);
           const { tab, client, cdpSessionId } = targetHandle;
           turn = {
@@ -1531,29 +2001,36 @@ export function createGeminiCdpLlmAdapter({
             baselineCount: 0,
             baselineResponseIds: [],
             baselineTextHeads: [],
-            emittedText: '',
+            baselineThoughtHeads: [],
+            baselineUserCount: 0,
             lastText: '',
             emittedThoughts: '',
             lastThoughts: '',
             lastContainerId: '',
             latestHref: tab.url,
             latestTitle: tab.title,
-            stableSince: null,
-            waitDeadline: Date.now() + maxWaitMs,
-            systemHash: systemHash || (binding && binding.lastSystemHash) || '',
+            expectedChatId: (binding && binding.chatUrl) ? extractGeminiChatId(binding.chatUrl) : null,
+            wait: null,
+            waitPolicy: rt.waitPolicy,
+            onConnectorStatus: status => { lastConnector = { status, name: rt.mcpMentionName, url: rt.cdpUrl }; },
+            systemHash: binding?.lastSystemHash || '',
+            runningTools: 0,
             pendingToolCalls: [],
             emittedToolCallIds: new Set(),
             lastObservedMsgCount: msgs.length,
             seenInjectionHashes: new Set(),
+            seenInjectionIds: new Set(msgs.map(m => m.id).filter(Boolean)),
             pendingInjections: [],
             pendingImages: [],
+            imageCalls: new Set(),
             injectionDrainCount: 0,
             drainedSubTurns: [],
-            currentTurnUserText: initUserText,
             wakeResolvers: [],
             hadToolCalls: false,
             awaitingPostToolText: false,
-            preToolTextSnapshot: '',
+            stoppedWaiting: false,
+            disposed: false,
+            reconnectCount: 0,
           };
           if (sessionId) activeTurns.set(sessionId, turn);
 
@@ -1562,8 +2039,8 @@ export function createGeminiCdpLlmAdapter({
           let settledHistoryChecks = 0;
           let prevHistCount = -1;
           while (Date.now() < readyDeadline) {
-            if (signal && signal.aborted) break;
-            readyState = await evalJson(client, buildReadyAndBaselineScript(), cdpSessionId);
+            if (turn.disposed || (signal && signal.aborted)) break;
+            readyState = await evalJson(client, buildReadyAndBaselineScript({ probe: true }), cdpSessionId);
             if (readyState && readyState.ready && !readyState.busy) {
               lastObservedNeedsLogin = false;
               if (!targetHandle.openedExistingChat) break;
@@ -1580,10 +2057,10 @@ export function createGeminiCdpLlmAdapter({
             await sleep(pollIntervalMs, signal);
           }
 
-          if (signal && signal.aborted) {
+          if (turn.disposed || (signal && signal.aborted)) {
             yield {
               type: 'finish',
-              reason: { kind: 'aborted', failure: { message: 'Aborted before sending prompt.', code: 'ABORTED' } },
+              reason: { kind: 'aborted', failure: { message: turn.disposed ? 'Turn disposed.' : 'Aborted before sending prompt.', code: 'ABORTED' } },
             };
             return;
           }
@@ -1598,47 +2075,70 @@ export function createGeminiCdpLlmAdapter({
             throw new Error('对应的 Gemini 网页标签页正在生成回复，请等待完成后重试。');
           }
 
-          turn.baselineCount = Number(readyState.responseCount) || 0;
-          turn.baselineResponseIds = Array.isArray(readyState.responseIds) ? readyState.responseIds.filter(Boolean) : [];
-          turn.baselineTextHeads = Array.isArray(readyState.responseTextHeads) ? readyState.responseTextHeads.filter(Boolean) : [];
           turn.latestHref = readyState.href || tab.url;
           turn.latestTitle = readyState.title || tab.title;
 
-          if (turn.baselineCount > 0) {
-            turn.binding = await pullWebTurnsBeforePush(sessionId, binding, client, cdpSessionId);
+          // Pre-send URL lock & cross-session uniqueness guard:
+          // Never send a message into a tab that navigated to another chat or belongs to another DSH session.
+          const readyChatId = extractGeminiChatId(turn.latestHref);
+          if (turn.expectedChatId && readyChatId !== turn.expectedChatId) {
+            throw new Error(
+              `检测到目标 Gemini 标签页当前位于其他对话（${turn.latestHref || '未知页面'}），而非本会话绑定的对话（${binding && binding.chatUrl ? binding.chatUrl : turn.expectedChatId}）。已拒绝发送以防止跨对话串线，请切回原对话或点击「新开网页对话」后重试。`,
+            );
           }
-
-          const switchRes = await switchGeminiWebModelIfNeeded(client, cdpSessionId, options && options.model, signal);
-          if (switchRes && switchRes.skipped && discoveredWebModels.length === 0) {
-            await probeModelMenuOnPage(client, cdpSessionId, signal);
-          }
-
-          const effectiveMention = mentionName || (turn.baselineCount === 0 && isGeminiBlankAppUrl(turn.latestHref) && rt.mcpMentionName ? rt.mcpMentionName : '');
-          let uploadCleanup = null;
-          let finalPromptText = promptText;
-          try {
-            if (Array.isArray(outboundImages) && outboundImages.length > 0) {
-              const upRes = await uploadImagesToComposer(client, cdpSessionId, outboundImages, signal, {
-                pollIntervalMs,
-              });
-              uploadCleanup = upRes.cleanup;
-              if (!upRes.uploaded) {
-                const fallbackManifest = formatImageDeliveryManifest(upRes.items, {
-                  source: 'user-attachment',
-                  delivery: 'path-only',
-                  nonUser: false,
-                });
-                finalPromptText = finalPromptText.replace(/<dsh-image-manifest\b[^>]*>[\s\S]*?<\/dsh-image-manifest>/u, fallbackManifest);
-              }
+          if (!turn.expectedChatId && readyChatId) {
+            const existingOwner = findBindingOwnerByChatId(bindingStore, readyChatId, sessionId);
+            if (existingOwner) {
+              throw new Error(
+                `检测到当前 Gemini 网页对话（${turn.latestHref}）已被另一个 DSH 会话（${existingOwner.alias || existingOwner.sessionId}）绑定，已拒绝发送以防止跨对话串线。`,
+              );
             }
-            await insertAndSendToComposer(client, cdpSessionId, finalPromptText, effectiveMention, signal, {
-              pollIntervalMs,
-              mentionTimeoutMs,
-            });
-          } finally {
-            if (typeof uploadCleanup === 'function') uploadCleanup();
+            throw new Error('新标签页已离开空白对话，未发送消息。');
           }
-          turn.waitDeadline = Date.now() + maxWaitMs;
+
+          if (readyState.hasDraft) throw new Error('网页存在未发送草稿，已暂停发送。');
+          turn.selection = { model: options?.model, reasoningEffort: options?.reasoningEffort };
+          turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal);
+          if (!parseWebModelLabel(options?.model) && discoveredWebModels.length === 0) {
+            await probeModelMenuOnPage(client, cdpSessionId, signal, { page: readyState });
+          }
+          // Check the full history *after* model selection: a rerender can
+          // change old replies without changing the last container or count.
+          if (binding?.chatUrl && onWebTurnsPulled) {
+            const check = await coordinator.sync(sessionId, { mode: 'before_send', target: targetHandle, signal });
+            if (!['in_sync', 'dsh_ahead'].includes(check.status)) throw new Error(check.message || '同步尚未完成，已暂停发送。');
+          }
+          const outbound = buildGeminiOutboundPrompt({
+            messages: msgs, system: options?.system, binding, sessionId, sessionAlias, sessionMeta,
+            mcpMentionName: rt.mcpMentionName, queuedPassiveInjections: queuedPassive, resolveAttachmentPath,
+          });
+          const { promptText, mentionName, outboundImages, systemHash, contextReceipt, retryId, retryImages, supplement } = followups.attach(sessionId, binding, outbound);
+          turn.contextReceipt = contextReceipt;
+          turn.systemHash = systemHash;
+          turn.mentionName = mentionName;
+
+          // Model switches can re-render the page. Do not silently accept a new tail.
+          const preSendBaseline = await evalJson(client, buildReadyAndBaselineScript(), cdpSessionId);
+          if (!preSendBaseline?.ready || preSendBaseline.busy || preSendBaseline.hasDraft || turn.disposed
+            || extractGeminiChatId(preSendBaseline.href) !== turn.expectedChatId
+            || preSendBaseline.lastUserId !== readyState.lastUserId || preSendBaseline.responseCount !== readyState.responseCount
+            || preSendBaseline.userQueryCount !== readyState.userQueryCount || preSendBaseline.lastUserText !== readyState.lastUserText) {
+            if (!turn.disposed && binding?.chatUrl && onWebTurnsPulled) coordinator.holdAfterAdmission(sessionId, binding.chatUrl);
+            throw new Error('发送前网页内容已变化，请重新同步。');
+          }
+          resetTurnStreamingState(turn, preSendBaseline);
+
+          try {
+            await submitBoundPrompt(turn, preSendBaseline, journal, {
+              promptText, images: outboundImages, retryImages, supplement, pollIntervalMs, mentionTimeoutMs,
+            });
+            followups.attempted(sessionId, retryId, true);
+          } catch (error) {
+            followups.attempted(sessionId, retryId, false, turn.deliveryId);
+            throw error;
+          }
+          if (sessionId) pendingSessionInjections.delete(sessionId);
+          turn.wait = startReplyWait(turn.waitPolicy);
           // Hold sessionStartLocks until after insertAndSendToComposer finishes so concurrent starts cannot interleave typing.
           if (releaseStartLock) {
             releaseStartLock();
@@ -1648,17 +2148,28 @@ export function createGeminiCdpLlmAdapter({
 
         let consecutiveEvalErrors = 0;
         let completedNormally = false;
-        while (Date.now() < turn.waitDeadline) {
-          if (signal && signal.aborted) {
-            await evalJson(turn.client, buildClickStopScript(), turn.cdpSessionId).catch(() => {});
+        while (true) {
+          if (turn.disposed || turn.stoppedWaiting) {
             if (reasoningBlockOpen) {
               yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
               reasoningBlockOpen = false;
             }
-            if (textBlockOpen) {
-              yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: stepTextBuffer } };
-              textBlockOpen = false;
+            yield* closeTextBlock();
+            yield {
+              type: 'finish',
+              reason: { kind: 'aborted', failure: { message: turn.stoppedWaiting ? '已停止等待，Gemini 网页仍可继续生成。' : 'Turn disposed.', code: 'ABORTED' } },
+            };
+            return;
+          }
+          if (signal && signal.aborted) {
+            if (turn.expectedChatId && turn.phase !== 'sending') {
+              await evalJson(turn.client, buildClickStopScript(turn.expectedChatId), turn.cdpSessionId).catch(() => {});
             }
+            if (reasoningBlockOpen) {
+              yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
+              reasoningBlockOpen = false;
+            }
+            yield* closeTextBlock();
             yield {
               type: 'finish',
               reason: { kind: 'aborted', failure: { message: 'Aborted by user.', code: 'ABORTED' } },
@@ -1667,20 +2178,17 @@ export function createGeminiCdpLlmAdapter({
           }
 
           if (turn.pendingToolCalls.length > 0) {
+            turn.wait = null;
+            if (turn.phase === 'generating') journal.advance(turn, 'tools');
             if (reasoningBlockOpen) {
               yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
               reasoningBlockOpen = false;
               stepThoughtsBuffer = '';
             }
-            if (textBlockOpen) {
-              yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: stepTextBuffer } };
-              textBlockOpen = false;
-              stepTextBuffer = '';
-            }
+            yield* closeTextBlock();
             const batch = turn.pendingToolCalls.splice(0, turn.pendingToolCalls.length);
             turn.hadToolCalls = true;
             turn.awaitingPostToolText = true;
-            turn.preToolTextSnapshot = turn.lastText || '';
             for (const tc of batch) {
               if (turn.emittedToolCallIds) turn.emittedToolCallIds.add(tc.callId);
               const idx = nextBlockIndex++;
@@ -1703,32 +2211,110 @@ export function createGeminiCdpLlmAdapter({
             return;
           }
 
-          await waitTurnTick(turn, pollIntervalMs, signal);
-          if ((signal && signal.aborted) || turn.pendingToolCalls.length > 0) continue;
+          const wait = turn.wait;
+          const interval = computeNextPollIntervalMs({ stage: wait.stage, hasCandidate: !!wait.firstFrame,
+            stableSince: turn.pendingImages.length ? wait.imageIdleSince : wait.stableSince,
+            stableMs: wait.policy.stableMs, hasPendingImages: turn.pendingImages.length > 0,
+            lastProgressAt: wait.lastProgressAt, deadline: wait.deadline, now: Date.now() }, { pollIntervalMs });
+          await waitTurnTick(turn, interval, signal);
+          if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) continue;
 
+          const checking = beginPoll(turn.wait);
           let snap;
           try {
-            snap = await evalJson(turn.client, buildReadResponseScript(turn.baselineCount, turn.baselineResponseIds, turn.baselineTextHeads), turn.cdpSessionId);
+            snap = await turn.reader.read(turn.client, turn.cdpSessionId, { finalRead: checking || turn.wait.fullRead });
             consecutiveEvalErrors = 0;
           } catch (evalErr) {
+            discardFrame(turn.wait);
+            if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) {
+              continue;
+            }
             consecutiveEvalErrors += 1;
             const clientOpen = turn.client && typeof turn.client.isOpen === 'function' ? turn.client.isOpen() : true;
-            if (!clientOpen || consecutiveEvalErrors >= 3) {
+            if (!clientOpen || isCdpDisconnectError(evalErr)) {
+              const reconnectCount = Number(turn.reconnectCount) || 0;
+              if (reconnectCount < MAX_TURN_RECONNECTS) {
+                turn.reconnectCount = reconnectCount + 1;
+                await sleep(Math.min(300, pollIntervalMs), signal);
+                const reattached = await reattachExistingTurnTarget(turn, signal).catch(() => false);
+                if (reattached) {
+                  consecutiveEvalErrors = 0;
+                  continue;
+                }
+              }
+              throw evalErr;
+            }
+            if (consecutiveEvalErrors >= 3) {
               throw evalErr;
             }
             continue;
           }
-          if (!snap) continue;
+          if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) continue;
+          if (!snap) {
+            discardFrame(turn.wait);
+            if (checking) break;
+            continue;
+          }
+          // Mid-turn tab navigation circuit breaker:
+          // If the user switched the monitored Chrome tab to another Gemini chat (or a chat owned by
+          // another DSH session) while this turn was waiting, immediately abort without reading that
+          // chat's DOM, without clicking Stop on the page, and without overwriting this session's binding.
+          if (snap.href) {
+            const snapChatId = extractGeminiChatId(snap.href);
+            let navigatedAway = false;
+            let conflictOwner = null;
+            if (turn.expectedChatId) {
+              if (snapChatId !== turn.expectedChatId) {
+                navigatedAway = true;
+              }
+            } else if (snapChatId) {
+              conflictOwner = findBindingOwnerByChatId(bindingStore, snapChatId, sessionId);
+              if (conflictOwner) {
+                navigatedAway = true;
+              }
+            }
+            if (navigatedAway) {
+              if (reasoningBlockOpen) {
+                yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
+                reasoningBlockOpen = false;
+              }
+              yield* closeTextBlock();
+              const ownerHint = conflictOwner ? `（属于会话 ${conflictOwner.alias || conflictOwner.sessionId}）` : '';
+              yield {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: {
+                    code: 'CDP_TAB_NAVIGATED',
+                    message: `检测到监听中的 Gemini 网页标签页已切换至其他对话（${snap.href}${ownerHint}），已立即中止读取并保留原会话绑定，避免串入其他对话内容。请切回原对话后重试。`,
+                    retryable: false,
+                  },
+                },
+              };
+              return;
+            }
+          }
           if (snap.href) turn.latestHref = snap.href;
           if (snap.title) turn.latestTitle = snap.title;
-          if (snap.containerId) turn.lastContainerId = String(snap.containerId).trim();
-
-          if (snap.pageError && !turn.lastText && !turn.hadToolCalls && !snap.busy) {
+          if (snap.pageError && !snap.terminal && !turn.lastText && !turn.hadToolCalls && !snap.busy) {
             throw new Error(`Gemini 网页端返回错误提示：${snap.pageError}`);
           }
+          if (snap.editing) throw new Error('网页正在修改历史提问，已暂停接收。');
+          if (!journal.observe(turn, snap)) {
+            discardFrame(turn.wait);
+            if (checking) break;
+            continue;
+          }
+          if (snap.terminal === 'stopped' || snap.terminal === 'failed') {
+            turn.webStopped = snap.terminal === 'stopped';
+            throw new Error(turn.webStopped ? '网页已停止生成，请核对该轮记录。' : 'Gemini 网页生成失败，请核对该轮记录。');
+          }
+          if (snap.hasNew && snap.containerId) turn.lastContainerId = String(snap.containerId).trim();
 
           const nextThoughts = typeof snap.thoughts === 'string' ? snap.thoughts : '';
-          if (nextThoughts && nextThoughts !== turn.lastThoughts && !textBlockOpen) {
+          const thinking = Boolean(nextThoughts && nextThoughts !== turn.lastThoughts && !textBlockOpen);
+          const frame = observeReply(turn.wait, snap, { lastText: turn.lastText, afterTool: turn.awaitingPostToolText, thinking, checking });
+          if (thinking) {
             const thoughtDelta = computeStreamingTextDelta(turn.emittedThoughts, nextThoughts);
             if (thoughtDelta) {
               if (!reasoningBlockOpen) {
@@ -1742,19 +2328,20 @@ export function createGeminiCdpLlmAdapter({
               yield { type: 'reasoning-delta', index: reasoningBlockIndex, text: thoughtDelta };
             }
             turn.lastThoughts = nextThoughts;
-            turn.stableSince = null;
           }
 
-          const nextText = typeof snap.text === 'string' ? snap.text : '';
-          if (nextText && nextText !== turn.lastText) {
-            if (turn.awaitingPostToolText && nextText !== turn.preToolTextSnapshot) {
-              turn.awaitingPostToolText = false;
-            }
-            let delta = computeStreamingTextDelta(turn.emittedText, nextText);
-            if (!delta && turn.emittedText && !turn.emittedText.startsWith(nextText) && (!textBlockOpen || !snap.busy)) {
-              turn.emittedText = '';
-              delta = nextText;
-            }
+          const nextText = frame.text;
+          const wantsImages = turn.pendingImages.length > 0;
+          if (wantsImages && !snap.busy && snap.hasDraft) {
+            throw Object.assign(new Error('网页存在未发送草稿，已暂停补发图片。'), { code: 'DRAFT_EXISTS', submitted: false });
+          }
+          const imageReady = wantsImages && imageDrainReady(turn, snap, frame, thinking);
+          if (checking && Date.now() >= wait.deadline && (wantsImages && !imageReady || turn.runningTools)
+            && !turn.wait.firstFrame && !frame.changed && !snap.busy && !thinking) break;
+          if (frame.changed) {
+            turn.awaitingPostToolText = false;
+            turn.lastText = nextText;
+            const delta = reply.observe(nextText);
             if (delta) {
               if (reasoningBlockOpen) {
                 yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
@@ -1764,124 +2351,127 @@ export function createGeminiCdpLlmAdapter({
               if (!textBlockOpen) {
                 textBlockOpen = true;
                 textBlockIndex = nextBlockIndex++;
-                stepTextBuffer = '';
                 yield { type: 'block-start', index: textBlockIndex, blockType: 'text' };
               }
-              turn.emittedText += delta;
-              stepTextBuffer += delta;
               yield { type: 'text-delta', index: textBlockIndex, text: delta };
             }
-            turn.lastText = nextText;
-            turn.stableSince = null;
-          } else if (snap.hasNew && !snap.busy && (turn.lastText || turn.hadToolCalls) && turn.pendingToolCalls.length === 0) {
-            const requiredStableMs = (!turn.awaitingPostToolText && turn.lastText) ? stableMs : postToolEmptyGraceMs;
-            if (turn.stableSince === null) {
-              turn.stableSince = Date.now();
-            } else if (Date.now() - turn.stableSince >= requiredStableMs) {
+          } else if (frame.settled || frame.expired || imageReady) {
+            if ((wantsImages && !imageReady) || turn.runningTools) {
+              if (frame.expired) break;
+              if (turn.runningTools) wait.stableSince = null;
+              continue;
+            }
+            if (imageReady || (!wantsImages && (frame.settled || (turn.awaitingPostToolText && snap.hasNew && !snap.recycledText)))) {
               const hasQueuedInjections = Boolean(turn.pendingInjections && turn.pendingInjections.length > 0);
               const hasQueuedImages = Boolean(turn.pendingImages && turn.pendingImages.length > 0);
-              if ((hasQueuedInjections || hasQueuedImages) && turn.injectionDrainCount < MAX_INJECTION_DRAIN_COUNT) {
-                // Verify page readiness BEFORE splicing queued injections/images so nothing is ever lost.
-                const nextBaseline = await evalJson(turn.client, buildReadyAndBaselineScript(), turn.cdpSessionId);
-                if (nextBaseline && nextBaseline.ready && !nextBaseline.busy) {
-                  const queuedBatch = hasQueuedInjections ? turn.pendingInjections.splice(0, turn.pendingInjections.length) : [];
-                  const queuedImages = hasQueuedImages ? turn.pendingImages.splice(0, turn.pendingImages.length) : [];
+              if (hasQueuedInjections || hasQueuedImages) {
+                if (turn.injectionDrainCount >= MAX_INJECTION_DRAIN_COUNT) throw new Error('本轮补发次数已达上限，仍有未处理内容。');
+                // Keep this batch until the web page acknowledges the new query.
+                let nextBaseline = null;
+                try {
+                  nextBaseline = await evalJson(turn.client, buildReadyAndBaselineScript(), turn.cdpSessionId);
+                } catch (drainErr) {
+                  if (
+                    !turn.disposed &&
+                    !(signal && signal.aborted) &&
+                    isCdpDisconnectError(drainErr) &&
+                    (Number(turn.reconnectCount) || 0) < MAX_TURN_RECONNECTS
+                  ) {
+                    turn.reconnectCount = (Number(turn.reconnectCount) || 0) + 1;
+                    const reattached = await reattachExistingTurnTarget(turn, signal).catch(() => false);
+                    if (reattached) {
+                      nextBaseline = await evalJson(turn.client, buildReadyAndBaselineScript(), turn.cdpSessionId).catch(() => null);
+                    } else {
+                      throw drainErr;
+                    }
+                  } else {
+                    throw drainErr;
+                  }
+                }
+                if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) continue;
+                if (!sameFollowupTarget(turn, nextBaseline) || nextBaseline.hasDraft || nextBaseline.editing) {
+                  throw new Error('补发前会话状态已改变，已暂停。');
+                }
+                if (nextBaseline.busy) {
+                  discardFrame(turn.wait);
+                  continue;
+                }
+                if (!nextBaseline.ready) throw new Error('网页输入框尚未就绪，已暂停补发。');
+                if (!turn.runningTools) {
+                  turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal);
+                  if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length || turn.runningTools) continue;
+                  const queuedBatch = turn.pendingInjections.slice();
+                  const queuedImages = turn.pendingImages.slice();
                   const passiveBatch = sessionId && pendingSessionInjections.has(sessionId)
                     ? pendingSessionInjections.get(sessionId)
                     : [];
-                  if (sessionId) pendingSessionInjections.delete(sessionId);
-                  const injectionText = formatQueuedInjectionsPrompt([...passiveBatch, ...queuedBatch]);
-                  if (injectionText || queuedImages.length > 0) {
+                  const { promptText: injectionText, contextReceipt } = buildFollowupEnvelope(turn.contextReceipt, [...passiveBatch, ...queuedBatch]);
+                  const userImages = queuedBatch.filter(item => item.isHumanUser).flatMap(item => item.images || []);
+                  if (injectionText || queuedImages.length > 0 || userImages.length > 0) {
                     if (reasoningBlockOpen) {
                       yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
                       reasoningBlockOpen = false;
                       stepThoughtsBuffer = '';
                     }
-                    if (textBlockOpen) {
-                      const settledText = turn.lastText || turn.emittedText;
-                      const tailDelta = settledText ? computeStreamingTextDelta(turn.emittedText, settledText) : '';
-                      if (tailDelta) {
-                        turn.emittedText += tailDelta;
-                        stepTextBuffer += tailDelta;
-                        yield { type: 'text-delta', index: textBlockIndex, text: tailDelta };
-                      }
-                      const finalBlockText = (settledText && turn.emittedText === stepTextBuffer) ? settledText : stepTextBuffer;
-                      yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: finalBlockText } };
-                      textBlockOpen = false;
-                      stepTextBuffer = '';
-                    }
-                    if (!Array.isArray(turn.drainedSubTurns)) turn.drainedSubTurns = [];
-                    turn.drainedSubTurns.push({
+                    yield* closeTextBlock();
+                    if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length || turn.runningTools) continue;
+                    reply = createReplyText();
+                    if (!turn.lastText && imageReady) anchorEmptyToolTurn(turn);
+                    else turn.drainedSubTurns.push({
                       origin: 'dsh',
-                      userText: turn.currentTurnUserText || '',
-                      assistantText: turn.lastText || turn.emittedText || '',
-                      webTurnIdx: turn.baselineCount,
-                      containerId: turn.lastContainerId || '',
+                      userHash: turn.webUserHash,
+                      userMessageId: turn.contextReceipt.targetMessageIds.at(-1),
+                      assistantText: turn.lastText,
+                      webTurnIdx: turn.baselineUserCount,
+                      containerId: turn.lastContainerId || turn.ackUserId,
+                      deliveryId: turn.deliveryId,
                     });
+                    turn.previousDelivery = bindingStore.get(sessionId)?.pendingDelivery;
                     resetTurnStreamingState(turn, nextBaseline);
                     turn.injectionDrainCount += 1;
-                    let drainUploadCleanup = null;
-                    let followupPrompt = injectionText;
-                    try {
-                      let imageManifest = '';
-                      if (queuedImages.length > 0) {
-                        const upRes = await uploadImagesToComposer(turn.client, turn.cdpSessionId, queuedImages, signal, {
-                          pollIntervalMs,
-                        });
-                        drainUploadCleanup = upRes.cleanup;
-                        imageManifest = formatImageDeliveryManifest(upRes.items, {
-                          source: 'read_image',
-                          delivery: upRes.uploaded ? 'cdp-native-upload' : 'path-only',
-                          nonUser: true,
-                        });
-                      }
-                      followupPrompt = [injectionText, imageManifest].filter(Boolean).join('\n\n');
-                      turn.currentTurnUserText = followupPrompt;
-                      await insertAndSendToComposer(turn.client, turn.cdpSessionId, followupPrompt, '', signal, {
-                        pollIntervalMs,
-                        mentionTimeoutMs,
-                      });
-                    } finally {
-                      if (typeof drainUploadCleanup === 'function') drainUploadCleanup();
-                    }
-                    turn.waitDeadline = Date.now() + maxWaitMs;
+                    turn.contextReceipt = contextReceipt;
+                    await submitBoundPrompt(turn, nextBaseline, journal, {
+                      promptText: injectionText, images: userImages, toolImages: queuedImages, followup: true, pollIntervalMs, mentionTimeoutMs,
+                    });
+                    turn.previousDelivery = null;
+                    turn.pendingInjections.splice(0, queuedBatch.length);
+                    turn.pendingImages.splice(0, queuedImages.length);
+                    if (sessionId) pendingSessionInjections.delete(sessionId);
+                    turn.wait = startReplyWait(turn.waitPolicy);
                     continue;
                   }
                 }
               }
-              completedNormally = true;
-              break;
             }
-          } else if (snap.busy) {
-            turn.stableSince = null;
+            completedNormally = frame.settled;
+            break;
           }
         }
 
+        turn.wait = null;
         if (!completedNormally) {
-          await evalJson(turn.client, buildClickStopScript(), turn.cdpSessionId).catch(() => {});
+          turn.timedOut = true;
           if (reasoningBlockOpen) {
             yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
             reasoningBlockOpen = false;
           }
-          if (textBlockOpen) {
-            yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: stepTextBuffer } };
-            textBlockOpen = false;
-          }
+          yield* closeTextBlock();
           yield {
             type: 'finish',
             reason: {
               kind: 'error',
               failure: {
-                message: '等待 Gemini 网页端回复超时，已尝试停止生成。',
+                message: canRecoverReply(bindingStore.get(sessionId)) ? '等待 Gemini 回复超时，网页已保留。稍后可在会话面板找回回复。' : '等待 Gemini 回复超时，网页已保留。请先核对原提问，勿重复发送。',
                 code: 'CDP_TIMEOUT',
+                retryable: false,
               },
             },
           };
           return;
         }
 
-        const finalText = turn.lastText || turn.emittedText;
-        if (!finalText && !turn.hadToolCalls) {
+        const finalText = turn.lastText;
+        if (!finalText) {
           throw new Error('等待 Gemini 网页端回复超时，未捕获到新回复内容。');
         }
 
@@ -1889,67 +2479,60 @@ export function createGeminiCdpLlmAdapter({
           yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
           reasoningBlockOpen = false;
         }
-        if (textBlockOpen) {
-          const tailDelta = finalText ? computeStreamingTextDelta(turn.emittedText, finalText) : '';
-          if (tailDelta) {
-            turn.emittedText += tailDelta;
-            stepTextBuffer += tailDelta;
-            yield { type: 'text-delta', index: textBlockIndex, text: tailDelta };
-          }
-          const finalBlockText = (finalText && turn.emittedText === stepTextBuffer) ? finalText : stepTextBuffer;
-          yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: finalBlockText } };
-          textBlockOpen = false;
-        } else if (finalText && (!turn.emittedText || (finalText !== turn.emittedText && !turn.emittedText.startsWith(finalText)))) {
-          textBlockIndex = nextBlockIndex++;
-          yield { type: 'block-start', index: textBlockIndex, blockType: 'text' };
-          turn.emittedText = finalText;
-          yield { type: 'text-delta', index: textBlockIndex, text: finalText };
-          yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: finalText } };
-        }
+        yield* closeTextBlock();
 
         if (sessionId) {
-          const nextChatUrl = isGeminiChatUrl(turn.latestHref)
-            ? turn.latestHref
-            : (turn.binding && turn.binding.chatUrl) || (isGeminiUrl(turn.latestHref) ? turn.latestHref : GEMINI_APP_URL);
+          const nextChatUrl = bindingStore.get(sessionId)?.chatUrl;
+          if (!turn.expectedChatId || extractGeminiChatId(nextChatUrl) !== turn.expectedChatId) throw new Error('会话绑定已变化。');
           const syncableList = collectSyncableMessages(msgs);
           const syncedCount = syncableList.length + (finalText ? 1 : 0);
-          const latestUserIdx = findLastGenuineUserIndex(syncableList);
-          const latestUserText = (turn.drainedSubTurns && turn.drainedSubTurns.length > 0 && turn.currentTurnUserText)
-            ? turn.currentTurnUserText
-            : (latestUserIdx >= 0 ? syncableList[latestUserIdx].text : '');
           const dshPairCount = typeof getDshConversationTurns === 'function'
             ? ((await Promise.resolve(getDshConversationTurns(sessionId)).catch(() => [])) || []).length + (finalText ? 1 : 0)
             : Math.ceil(syncedCount / 2);
-          const committed = commitCompletedDshTurn(bindingStore, sessionId, {
+          journal.finish(turn, {
+            previousAssistantId: msgs.findLast(m => m.role === 'assistant')?.id,
+            // A tool continuation may only occupy the last block. Never
+            // accept a discarded preview as evidence for the final message.
+            streamedTexts: reply.text ? [reply.text] : [],
             binding: turn.binding,
             chatUrl: nextChatUrl,
             tabId: turn.tab.id,
             title: turn.latestTitle,
             alias: turn.sessionAlias || (turn.binding && turn.binding.alias) || '',
             systemHash: turn.systemHash,
-            latestUserText,
             finalText: finalText || '',
-            webTurnIdx: turn.baselineCount,
-            containerId: turn.lastContainerId || '',
+            webTurnIdx: turn.baselineUserCount,
+            containerId: turn.lastContainerId || turn.ackUserId || '',
             extraEntries: turn.drainedSubTurns || [],
             dshPairCount,
             syncedCount,
           });
-          if (typeof onBindingCommitted === 'function') {
-            try { onBindingCommitted(sessionId, committed); } catch (_) { /* non-fatal host callback */ }
-          }
         }
 
         yield { type: 'finish', reason: { kind: 'stop' } };
       } catch (err) {
+        if (err?.code === 'WEB_TURN_CHANGED' && turn?.binding?.chatUrl && onWebTurnsPulled) {
+          coordinator.holdAfterAdmission(sessionId, turn.binding.chatUrl);
+        }
         if (sharedBrowserClient && !sharedBrowserClient.isOpen()) {
           sharedBrowserClient = null;
         }
         if (reasoningBlockOpen) {
           yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
         }
-        if (textBlockOpen) {
-          yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text: stepTextBuffer } };
+        yield* closeTextBlock();
+        if ((turn && turn.disposed) || (signal && signal.aborted)) {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'aborted',
+              failure: {
+                message: (turn && turn.disposed) ? 'Turn disposed.' : 'Aborted.',
+                code: 'ABORTED',
+              },
+            },
+          };
+          return;
         }
         yield {
           type: 'finish',
@@ -1957,7 +2540,8 @@ export function createGeminiCdpLlmAdapter({
             kind: 'error',
             failure: {
               message: (err && err.message) || String(err),
-              code: 'CDP_ERROR',
+              code: err?.code || 'CDP_ERROR',
+              ...(err?.submitted === false || err?.code === 'SUBMIT_UNCONFIRMED' ? { retryable: false } : {}),
             },
           },
         };
@@ -1967,10 +2551,18 @@ export function createGeminiCdpLlmAdapter({
           releaseStartLock = null;
         }
         if (ownsTurnForCleanup && turn) {
-          if (sessionId && activeTurns.get(sessionId) === turn) {
-            await disposeActiveTurn(sessionId, { clearReplay: true });
-          } else if (turn.targetHandle) {
-            try { await turn.targetHandle.release(); } catch (_) { /* ignore */ }
+          try {
+            if (!turn.disposed && !signal?.aborted && !turn.stoppedWaiting && (turn.pendingImages.length || turn.pendingInjections.length)) {
+              followups.retain(turn, bindingStore.get(sessionId));
+            }
+            journal.interrupt(turn);
+          } finally {
+            if (sessionId && activeTurns.get(sessionId) === turn) {
+              await disposeActiveTurn(sessionId, { clearReplay: true, external: false });
+            } else if (turn.targetHandle) {
+              await turn.reader?.dispose(turn.client, turn.cdpSessionId);
+              try { await turn.targetHandle.release(); } catch (_) { /* ignore */ }
+            }
           }
         }
       }

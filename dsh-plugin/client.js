@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
       ['rotateToken', false],
       ['clearRecentCalls', false],
       ['launchCdpBrowser', false],
-      ['refreshCdpModels', false],
+      ['refreshCdpModels', true],
       ['focusCdpTab', true],
       ['unbindCdpSession', true],
       ['setAuxRouting', true],
@@ -66,7 +66,7 @@ window.__ModuleLoader__.load({
         mcpListenFailed: 'MCP 监听失败 :{port}',
         mcpStatusOnline: '监听中 :{port} · {count} 工具',
         mcpStatusOffline: '未就绪',
-        mcpStatusShort: '工具桥接 :{port} · {count} 工具',
+        mcpStatusShort: '工具桥接正常 · {count} 工具',
         mcpStatusErrorShort: '桥接异常 :{port}',
         browserBusyBound: '网页生成中…',
         browserBusy: '浏览器忙碌中…',
@@ -89,10 +89,21 @@ window.__ModuleLoader__.load({
         newWebChat: '新开网页对话',
         newWebChatTip: '断开当前网页链接，下次在 DSH 发消息时自动创建全新的 Gemini 网页对话',
         webModelCurrent: '网页当前',
-        webModelsCount: '已发现 {count} 个模型 · 网页 {turns} 轮',
+        reasoningEffortLow: '低推理强度',
+        reasoningEffortMedium: '中推理强度',
+        reasoningEffortHigh: '高推理强度',
+        modelCheckChecking: '正在核对当前模型与推理强度…',
+        modelCheckModelMissing: '所选模型在 Gemini 网页端已不可用，请重新选择可用模型',
+        modelCheckEffortMissing: '所选推理强度在 Gemini 网页端已不可用，请重选或改用默认',
+        modelCheckLevelsRemoved: '该模型已无可选推理等级。请先选「跟随网页」，再切回该模型以恢复默认设置。',
+        modelCheckEffortMissingAvailable: '所选推理强度已不可用，请改选{efforts}，或使用默认值',
+        modelCheckBusy: '网页端正忙或有草稿，暂未核对当前选择，发送前会复核',
+        modelCheckUnverified: '暂未确认网页端是否支持当前选择，可刷新模型后重试',
+        modelCheckNoLevels: '该模型当前没有可选推理强度，可直接使用',
+        webModelsCount: '网页 {turns} 轮',
         notBoundDesc: '选 Gemini Web 模型发消息后自动 1:1 绑定 · 已发现 {count} 个模型',
         notBoundTitle: '当前会话尚未绑定网页对话',
-        blankOnboarding: '启动独立浏览器并登录 Gemini 后即可直接发送',
+        blankOnboarding: '启动独立浏览器并登录 Gemini，完成 @{name} 连接器配置后即可发送',
         divergeAlertCompact: '检测到 DSH 与网页端对话分叉',
         divergeActionBtn: '处理分叉',
         divergeBody: 'DSH 与网页端同时产生了新对话，请选择合并方式：',
@@ -122,7 +133,7 @@ window.__ModuleLoader__.load({
         headerBusyStatus: '网页生成中',
         boundNativeHint: '当前使用其他模型，但网页对话仍保持关联，Gemini 网页端仍可调用本会话工具。',
         dockBoundNativeStatus: '{title} · 网页对话仍关联',
-        autoExposureHint: '工具暴露自动跟随网页对话绑定：用 Gemini Web 发第一条消息即接入，切换其他模型不断开；删除会话或点「新网页对话」自动移出。',
+        autoExposureHint: '用 Gemini Web 发出第一条消息后，工具随网页绑定自动接入。切换模型会保留绑定，删除会话或点「新开网页对话」会移出工具。',
         dormantCountHint: '另有 {count} 个休眠会话，仍可由网页端按历史绑定别名自动唤醒；超过 30 天无活动会自动解绑。',
         activeSessionsTitle: '活跃会话（{count}）',
         configSessionsTitle: '活跃的已绑定会话（{count}）',
@@ -158,6 +169,7 @@ window.__ModuleLoader__.load({
         syncDiverged: '检测到两端分叉，请选择处理方式',
         syncUpToDate: '两端对话已是最新',
         modelsSynced: '已同步 {count} 个网页模型至 DSH 模型选择器',
+        modelsUnverified: '暂时无法核实网页模型和推理等级，保留上次读取的列表。请在网页空闲后重试。',
         modelsNone: '未检测到网页模型，请确认已在浏览器登录 Gemini',
         launchNeedsLogin: '浏览器已打开，请在窗口中登录 Google / Gemini',
         launchAlreadyRunning: '已切到独立调试浏览器',
@@ -167,6 +179,12 @@ window.__ModuleLoader__.load({
         unbindDone: '已断开绑定，下次发消息将新开网页对话',
         settingsSaved: '配置已保存并生效',
         settingsSavedRestart: '配置已保存，插件正在应用新端口…',
+        settingsSavedProfilePending: '已排队迁移，退出专用浏览器后开始',
+        settingsSavedProfileMoving: '配置目录正在迁移中',
+        settingsSavedProfileFailed: '迁移失败，已保留原目录',
+        settingsSavedProfileMoved: '配置目录已迁移完成',
+        settingsSavedProfileMovedSaved: '配置目录已迁移（跳过 {size} 缓存）',
+        settingsSavedProfileCleanup: '已迁移，旧目录待清理',
         auxUpdatedAuto: '后台任务：自动选其他 API 模型',
         auxUpdatedModel: '后台任务：已切换为指定模型',
         auxUpdatedModelTarget: '后台任务已锁定：{provider} / {model}',
@@ -181,7 +199,7 @@ window.__ModuleLoader__.load({
         copyFailed: '复制失败',
         copyTokenFailed: '复制 Token 失败',
         rotatedToken: '已轮换 Token，请同步更新公网网关上游配置',
-        bridgeConnectorHint: '通过公网渠道以 LocalMCP 名称接入 Gemini 连接器即可调用本机工具',
+        bridgeConnectorHint: '每次主会话发送都必须关联同名连接器（如 LocalMCP），请先通过公网 HTTPS 将下方地址与 Token 加入 Gemini 连接器',
         auxTitle: '后台任务分流',
         auxDesc: '处理标题、Timeline、摘要等请求；与 DSH 设置 → 模型 → 辅助模型协同工作。',
         auxAria: '后台任务分流策略',
@@ -193,7 +211,7 @@ window.__ModuleLoader__.load({
         auxOff: '关闭（安静跳过）',
         mcpTitle: '会话工具桥接 MCP',
         advancedTitle: '高级设置',
-        advancedDesc: '仅在自定义调试端口、MCP 监听端口、连接器名称或浏览器路径时修改。',
+        advancedDesc: '可调整等待时间、连接器和浏览器参数。两项等待时间均填 1 到 1440 之间的整数分钟，从下一轮生效。',
         advCdpUrl: 'CDP 调试地址',
         advCdpUrlHint: '留空使用插件默认地址',
         advMentionName: '连接器 @ 名称',
@@ -203,8 +221,54 @@ window.__ModuleLoader__.load({
         advChromeBin: 'Chrome 可执行路径',
         advChromeBinHint: '留空自动探测系统 Chrome',
         advProfileDir: '浏览器配置目录',
-        advProfileDirHint: '留空使用独立默认配置目录',
+        advProfileDirHint: '须为本机绝对路径，且目标为空或不存在。留空恢复默认，修改后自动迁移。',
+        advProfileDirActive: '当前生效',
+        advProfileDirTarget: '目标',
+        advProfileDirSource: '原目录',
+        advProfileDirRemaining: '待清理',
+        advProfileDirDefaultTag: '默认配置目录',
+        advProfileSummaryPending: '待迁移',
+        advProfileSummaryMoving: '迁移中',
+        advProfileSummaryFailed: '迁移失败',
+        advProfileSummaryCleanup: '待清理',
+        advProfileMigrationPending: '退出专用浏览器后自动迁移',
+        advProfileMigrationMoving: '正在迁移，完成后切换',
+        advProfileMigrationMovingLocked: '迁移中暂不可修改路径',
+        advProfileMigrationFailed: '迁移失败，仍使用原目录',
+        advProfileMigrationMoved: '已迁移并生效',
+        advProfileMigrationCleanupPending: '已迁移生效，旧目录待清理',
+        advProfileMigrationSkippedDetail: '已跳过 {size} 可重建缓存',
+        advProfileMigrationErrorLabel: '原因',
+        advProfileMigrationErrorFallbackFailed: '请检查路径权限或磁盘空间后重试，或点击取消。',
+        advProfileMigrationErrorFallbackCleanup: '旧目录未能自动删除，关闭占用程序后手动清理。',
+        advProfileActionRetry: '重试迁移',
+        advProfileActionCancel: '取消迁移',
         advSave: '保存高级设置',
+        advReplyTimeout: '回复超时（分钟）',
+        advReplyTimeoutHint: '默认 15 分钟。网页正在生成或回复有进展时会继续等待。',
+        advPostToolTimeout: '工具后超时（分钟）',
+        advPostToolTimeoutHint: '默认 10 分钟。工具返回后，网页空闲且没有新正文时开始计时。',
+        advTimeoutInvalid: '请输入 1–1440 的整数分钟',
+        waitStageWaiting: '等待回复',
+        waitStageGenerating: '正在生成',
+        waitStageAfterTool: '工具执行后等待',
+        waitStageChecking: '检查回复',
+        waitStopAction: '停止等待',
+        waitStopTip: '仅停止本机接收，网页会保留，可用 DSH 停止按钮终止生成',
+        syncWaitStopped: '已停止本机接收，网页内容保留',
+        syncActionRecoverReply: '找回回复',
+        syncReplyRecovered: '已找回回复',
+        syncReplyPending: '暂无可接收回复',
+        syncReplyPreview: '已找到回复，仅供预览',
+        syncReplyPreviewTitle: '找回的网页回复预览',
+        syncReplyPreviewHint: '本地已有其他消息或无法确认插入位置。以下回复仅供预览。',
+        syncReplyPreviewExpand: '展开预览',
+        syncReplyPreviewCollapse: '收起预览',
+        syncDescRecoverable: '提问已确认送达，可直接找回网页迟到回复，或打开网页查看后再处理。',
+        syncAlertRecoverable: '提问已确认，可找回网页回复',
+        syncErrStaleConfirmation: '状态已变化，请重新查看后再操作',
+        syncErrWaitNotActive: '当前没有可停止的等待',
+        syncErrRecoveryUnavailable: '当前没有可找回的回复',
         modelsCardDescConnected: '已连接调试浏览器 · {count} 个网页模型可用',
         modelsCardDescConnectedCurrent: '已连接调试浏览器 · {count} 个网页模型可用（网页当前：{current}）',
         modelsCardDescNoModels: '已连接调试浏览器 · 点击「刷新模型」获取网页端模型列表',
@@ -216,7 +280,7 @@ window.__ModuleLoader__.load({
         configCard1DescNeedsLogin: '独立调试浏览器已启动，请在浏览器窗口中登录 Google / Gemini 账号，登录完成后点击「刷新模型」。',
         configCard1DescDisconnected: '首次使用请先启动独立调试浏览器并登录 Gemini，之后在任意会话中选择 Gemini Web 模型即可原生对话。',
         configCard2Title: '后台任务分流与工具桥接 MCP',
-        configCard2Desc: '聊天与上下文同步仅需本机 Chrome；只有让 Gemini 网页端调用本机 DSH 工具时才需要发布下方 MCP 凭据。',
+        configCard2Desc: '每次主会话发送都必须在 Gemini 网页端关联 LocalMCP 连接器。完成配置后，聊天、上下文同步与工具调用才能正常工作。',
         badgeChecking: '检查中…',
         badgeConnectedModels: '已连接 · {count} 模型',
         badgeConnected: '已连接',
@@ -224,7 +288,7 @@ window.__ModuleLoader__.load({
         badgeBusy: '生成中',
         badgeDisconnected: '未连接',
         activationTitle: '已启用 Gemini Web Native',
-        activationDesc: '启动独立调试浏览器登录 Gemini 并刷新模型，即可在模型选择器直接选用 Gemini Web。',
+        activationDesc: '启动独立调试浏览器登录 Gemini、刷新模型，并在 Gemini 连接器中配置 LocalMCP 后即可对话。',
         activationOpenSettings: '打开设置',
         activationDismiss: '知道了',
         dockRegionAria: 'DSH 原生 Gemini Web 会话面板',
@@ -233,6 +297,142 @@ window.__ModuleLoader__.load({
         modelsFooterAria: 'Gemini Web 模型设置',
         launchTooltip: '启动独立无弹窗调试浏览器',
         connectedTooltip: '调试浏览器已连接，点击检查或唤起',
+        syncLabelInSync: '已同步',
+        syncLabelChecking: '检查中…',
+        syncLabelWebAhead: '网页有更新',
+        syncLabelDshAhead: '待同步',
+        syncLabelDiverged: '对话分叉',
+        syncLabelHistoryEdited: '记录待核对',
+        syncLabelIncomplete: '记录不完整',
+        syncLabelDeliveryUnmatched: '上次提问待核对',
+        syncLabelWebBusy: '网页正在回复',
+        syncLabelUnavailable: '暂不可用',
+        syncLabelDeliveryUnknown: '投递待确认',
+        syncLabelInterrupted: '已中断',
+        syncLabelDraft: '网页草稿阻塞',
+        syncLabelBusy: '处理中…',
+        syncLabelImporting: '拉取中…',
+        syncLabelSending: '发送中…',
+        syncLabelGenerating: '生成中…',
+        syncLabelCommitting: '写入中…',
+        syncLabelUnknown: '状态未知',
+        headerSyncWebAhead: '网页有新回复',
+        headerSyncHistoryEdited: '网页记录待核对',
+        headerSyncIncomplete: '同步记录不完整',
+        headerSyncUnavailable: '网页对话暂不可用',
+        headerSyncDeliveryUnknown: '投递状态待确认',
+        headerSyncInterrupted: '同步已中断',
+        headerSyncDraft: '网页有未发草稿',
+        headerSyncChecking: '正在检查同步',
+        headerSyncImporting: '正在拉取网页记录',
+        headerSyncSending: '正在发送至网页',
+        headerSyncCommitting: '正在保存同步状态',
+        syncAlertWebAhead: '网页端有新回复可拉取',
+        syncAlertWebAheadCount: '网页端有 {count} 轮新回复可拉取',
+        syncAlertHistoryEdited: '网页记录待核对',
+        syncAlertHistoryEditedCount: '网页记录有 {count} 处不同，待核对',
+        syncAlertIncomplete: '网页记录不完整，请打开确认或重试',
+        syncAlertDeliveryUnmatched: '暂时无法在网页上确认上次提问',
+        syncAlertWebBusy: '网页正在回复，完成后再检查',
+        syncAlertUnavailable: '网页对话暂不可用',
+        syncAlertDeliveryUnknown: '上条消息投递状态待确认，请先检查网页',
+        syncAlertInterrupted: '上次同步或生成已中断',
+        syncAlertDraft: '网页输入框有未发草稿，请先处理后再检查',
+        syncAlertFirstDeliveryUnknown: '首次投递尚未确认，请在独立浏览器核对最近对话',
+        syncActionPull: '拉取',
+        syncActionInspect: '查看',
+        syncActionResolve: '去处理',
+        syncActionReview: '核对',
+        syncActionRecheck: '重新检查',
+        syncActionOpenWeb: '打开网页',
+        syncActionOpenWebCheck: '打开网页检查',
+        syncActionCompareWeb: '打开网页对照',
+        syncActionOpenBrowser: '打开独立浏览器',
+        tabChatAttention: '对话',
+        tabChatAhead: '对话 · 有更新',
+        syncDescWebAhead: '检测到网页端有新增对话，点击拉取可安全追加到当前会话。',
+        syncDescWebAheadCount: '检测到网页端有 {count} 轮新增对话，点击拉取可安全追加到当前会话。',
+        syncDescDshAhead: '当前会话有尚未发送至网页的上下文，下次使用 Gemini Web 发送时会自动同步。',
+        syncDescDraft: '网页有未发送的文字、附件，或正在修改历史提问。请先处理草稿，完成或取消编辑，再点“重新检查”。',
+        syncDescDiverged: 'DSH 与网页端均有新增内容。可保留 DSH 未投递上下文并将网页新增作为分叉追加，或另起新网页绑定。',
+        syncDescDivergedCounts: 'DSH（+{dsh} 轮）与网页端（+{web} 轮）均有新增内容。可保留 DSH 未投递上下文并将网页新增作为分叉追加，或另起新网页绑定。',
+        syncCalloutHistoryEdited: '先核对网页记录',
+        syncCalloutHistoryEditedCount: '先核对网页记录（{count} 处不同）',
+        syncDescHistoryEdited: '网页内容和上次同步时不同。确认后会保留 DSH 原记录并继续。',
+        syncDescHistoryEditedCount: '网页内容和上次同步时有 {count} 处不同。确认后会保留 DSH 原记录并继续。',
+        syncDescIncomplete: '暂时无法确认网页问答是否连续，已暂停自动合并。请核对缺失的提问或回复，等页面显示完整后再检查。',
+        syncDescDeliveryUnmatched: '请核对网页末尾的提问。若提问只短暂出现过，解锁满一分钟后可自动复核。插件不会自动重发上次提问。仍无法匹配时，可保留此会话，另开对话继续。',
+        syncDescWebBusy: '请等 Gemini 在网页上回复完毕后再检查。',
+        syncQueueCheckHint: '检查通过后会继续发送排队中的输入。',
+        syncDescUnavailable: '暂时无法读取或连接对应网页对话。请确认浏览器已启动、已登录且页面仍可访问。',
+        syncDescDeliveryUnknown: '无法确认上条消息是否已送达网页端。为避免重复发送，系统不会自动重发；请先打开网页确认后再解除锁定。',
+        syncDescFirstDeliveryUnknown: '首次投递尚未确认，请在独立浏览器核对最近对话。为避免重复发送，系统不会自动重发；确认后再解除锁定或另起新绑定。',
+        syncDescInterrupted: '上次同步或回复被中断。可重新检查网页状态或打开网页确认后再继续。',
+        firstDeliveryUnconfirmedTitle: '首次投递尚未确认',
+        firstDeliveryUnconfirmedDesc: '请在独立浏览器核对最近对话后再操作，切勿直接重复发送。',
+        syncQueuedInputHint: '排队中的输入会在处理完成后自动发送；解锁或更换绑定不会。',
+        syncQueueReady: '有输入等待发送，请重新检查以继续。',
+        syncQueueResume: '检查并继续发送',
+        syncBtnMerge: '追加网页分叉',
+        syncBtnMergeConfirm: '确认追加分叉？',
+        syncBtnAcceptRevision: '确认更新',
+        syncBtnAcceptRevisionSend: '确认并继续发送',
+        syncBtnAcceptRevisionConfirm: '保留原记录并继续？',
+        syncBtnRetryDelivery: '已检查，解除锁定',
+        syncBtnRetryDeliveryConfirm: '确认已检查网页（不重发）？',
+        syncBtnRebindFresh: '另起新绑定',
+        syncBtnRebindFreshConfirm: '确认另起新网页绑定？',
+        newWebChatConfirm: '确认断开并新开？',
+        syncRevisionAccepted: '网页记录已确认，DSH 原历史已保留',
+        syncDeliveryCleared: '已解除投递锁定（未自动重发消息）',
+        syncMerged: '已将 {count} 轮网页新增作为分叉追加，保留了 DSH 上下文',
+        syncMergedEmpty: '已处理分叉并保留 DSH 上下文',
+        syncBusyNotice: '同步任务正在进行，请稍候再试',
+        syncDshAheadNotice: '当前仅 DSH 有未投递上下文，下次发送会自动带入网页',
+        syncStatusHistoryEdited: '网页记录有变化，请打开网页对照后确认更新',
+        syncStatusDeliveryUnknown: '投递状态待确认，请先打开网页检查',
+        syncStatusIncomplete: '网页记录不完整，请打开网页确认或重试',
+        syncStatusDeliveryUnmatched: '本次检查仍未匹配到上次提问，已保留投递记录。',
+        syncStatusWebBusy: '网页回复尚未结束，请稍后再检查。',
+        syncStatusUnavailable: '网页对话暂不可用，请检查浏览器或登录状态',
+        syncStatusInterrupted: '上次同步或回复已中断，请重新检查',
+        syncStatusDraft: '网页输入框有未发草稿，请先去网页处理后再检查',
+        syncRevBadge: '{count} 处不同',
+        lastSyncedLabel: '同步于 {time}',
+        webTurnsShort: '网页 {turns} 轮',
+        dshTurnsShort: 'DSH {turns} 轮',
+        dismissNotice: '关闭提示',
+        connectorStatusOk: '@{name} 已关联',
+        connectorStatusFailed: '@{name} 上次关联失败',
+        connectorStatusUnknown: '@{name} 待核实',
+        connectorGuideUnknown: '每次主会话发送都必须关联 @{name} 连接器，请确认已在 Gemini 网页端完成首次配置',
+        connectorGuideFailed: '上次主会话未能关联 @{name} 连接器，请检查连接器配置、公网地址和 Token 后重试',
+        connectorOpenSetup: '配置连接器',
+        auxEffectiveFallback: '所选辅助模型（{configured}）已不可用，已自动回退至 {effective}',
+        auxEffectiveUnavailable: '所选辅助模型（{configured}）已不可用，且当前没有可用的自动回退模型',
+        auxModelMissingOption: '{target}（不可用）',
+        followWebLabel: '跟随网页',
+        modelDshSelection: 'DSH 选择',
+        modelWebActual: '网页当前（上次读取）',
+        modelWebUnverified: '未核实',
+        modelWebUnverifiedTag: '待复核',
+        followupTitle: '上次有未发送的补充内容',
+        followupPendingTitle: '补充内容待核对',
+        followupPendingCounts: '共 {inputs} 条输入、{images} 张图片，暂不重发',
+        followupLifetime: '补发清单只保存在内存中。会话释放、解绑或重载插件后会清空。',
+        followupSummaryBoth: '共 {inputs} 条输入与 {images} 张图片未发送，不会自动发送',
+        followupSummaryInputs: '共 {inputs} 条输入未发送，不会自动发送',
+        followupSummaryImages: '共 {images} 张图片未发送，不会自动发送',
+        followupSummaryGeneric: '上次有未发送的补充内容，不会自动发送',
+        followupArmedHint: '已选中，将在你下次发送消息时一并附上',
+        followupVerifyFirstHint: '上次投递结果尚未核实，请先按上方提示核对网页记录后再决定是否补发',
+        followupBtnArm: '下次发送时附上',
+        followupBtnDisarm: '取消附上',
+        followupBtnDiscard: '放弃补发',
+        followupBtnDiscardConfirm: '确认放弃？',
+        followupArmedNotice: '已设为下次发送时附上，不会自动发送',
+        followupDisarmedNotice: '已取消下次发送时附上',
+        followupDiscardedNotice: '已放弃未发送的补发内容',
       },
       en: {
         pluginTitle: 'Gemini Web Native For DSH',
@@ -246,7 +446,7 @@ window.__ModuleLoader__.load({
         mcpListenFailed: 'MCP listen failed :{port}',
         mcpStatusOnline: 'Listening :{port} · {count} tools',
         mcpStatusOffline: 'Not ready',
-        mcpStatusShort: 'Tool bridge :{port} · {count} tools',
+        mcpStatusShort: 'Tool bridge ready · {count} tools',
         mcpStatusErrorShort: 'Bridge error :{port}',
         browserBusyBound: 'Generating on web…',
         browserBusy: 'Browser busy…',
@@ -269,10 +469,21 @@ window.__ModuleLoader__.load({
         newWebChat: 'New web chat',
         newWebChatTip: 'Unbind this web chat; the next DSH message starts a fresh Gemini Web conversation',
         webModelCurrent: 'Web current',
-        webModelsCount: '{count} models discovered · {turns} web turns',
+        reasoningEffortLow: 'Low reasoning',
+        reasoningEffortMedium: 'Medium reasoning',
+        reasoningEffortHigh: 'High reasoning',
+        modelCheckChecking: 'Verifying selected model and reasoning level…',
+        modelCheckModelMissing: 'Selected model is no longer available on Gemini Web — please pick another model',
+        modelCheckEffortMissing: 'Selected reasoning level is no longer available on Gemini Web — re-select or use default',
+        modelCheckLevelsRemoved: 'This model no longer offers reasoning levels. Select Follow web, then switch back to this model to restore the default.',
+        modelCheckEffortMissingAvailable: 'This reasoning level is unavailable. Choose from {efforts} or use the default.',
+        modelCheckBusy: 'Gemini Web is busy or has a draft. We’ll check the selection before sending.',
+        modelCheckUnverified: 'Could not verify this selection on Gemini Web. Please refresh models to retry.',
+        modelCheckNoLevels: 'This model currently has no selectable reasoning levels and can be used as-is',
+        webModelsCount: '{turns} web turns',
         notBoundDesc: 'Select a Gemini Web model and send to bind 1:1 · {count} models discovered',
         notBoundTitle: 'Not bound to a web chat yet',
-        blankOnboarding: 'Launch the dedicated browser and sign in to Gemini to start chatting',
+        blankOnboarding: 'Launch the dedicated browser, sign in to Gemini, and configure the @{name} connector before sending',
         divergeAlertCompact: 'Conversation diverged between DSH and web',
         divergeActionBtn: 'Resolve',
         divergeBody: 'Both DSH and Gemini Web have new turns. Choose how to resolve:',
@@ -302,7 +513,7 @@ window.__ModuleLoader__.load({
         headerBusyStatus: 'Web generating',
         boundNativeHint: 'Another model is selected, but the web chat stays linked and Gemini Web can still use this session’s tools.',
         dockBoundNativeStatus: '{title} · web chat linked',
-        autoExposureHint: 'Tool exposure follows the web chat binding automatically: the first Gemini Web message links it, switching to another model keeps it linked, and deleting the session or starting a new web chat removes it.',
+        autoExposureHint: 'Your first Gemini Web message links the session tools. Switching models keeps them linked. Delete the session or choose “New web chat” to disconnect them.',
         dormantCountHint: '{count} dormant session(s) remain callable by their historical alias and wake automatically when used; sessions with no activity for 30 days are unbound.',
         activeSessionsTitle: 'Active sessions ({count})',
         configSessionsTitle: 'Active bound sessions ({count})',
@@ -338,6 +549,7 @@ window.__ModuleLoader__.load({
         syncDiverged: 'Conversation diverged — choose how to resolve',
         syncUpToDate: 'Already up to date',
         modelsSynced: 'Synced {count} web model(s) to DSH model selector',
+        modelsUnverified: 'Could not verify web models and reasoning levels. Showing the previous list. Retry when Gemini Web is idle.',
         modelsNone: 'No web models detected — sign in to Gemini in Chrome first',
         launchNeedsLogin: 'Browser opened — sign in to Google / Gemini in the window',
         launchAlreadyRunning: 'Switched to dedicated debug browser',
@@ -347,6 +559,12 @@ window.__ModuleLoader__.load({
         unbindDone: 'Unbound — the next message will open a new web chat',
         settingsSaved: 'Settings saved and applied',
         settingsSavedRestart: 'Settings saved — applying new port…',
+        settingsSavedProfilePending: 'Migration queued until browser closes',
+        settingsSavedProfileMoving: 'Profile migration in progress',
+        settingsSavedProfileFailed: 'Migration failed. Original directory kept',
+        settingsSavedProfileMoved: 'Profile directory migrated',
+        settingsSavedProfileMovedSaved: 'Profile migrated (skipped {size} cache)',
+        settingsSavedProfileCleanup: 'Migrated. Old directory pending cleanup',
         auxUpdatedAuto: 'Auxiliary tasks: auto API model',
         auxUpdatedModel: 'Auxiliary tasks: selected model',
         auxUpdatedModelTarget: 'Auxiliary tasks set to {provider} / {model}',
@@ -361,7 +579,7 @@ window.__ModuleLoader__.load({
         copyFailed: 'Copy failed',
         copyTokenFailed: 'Failed to copy token',
         rotatedToken: 'Token rotated — update your public gateway upstream config',
-        bridgeConnectorHint: 'Expose via HTTPS and add to Gemini Connectors as LocalMCP to call session tools',
+        bridgeConnectorHint: 'Every main session turn must link a matching connector (e.g. LocalMCP). Expose the URL and token below over HTTPS and add it to Gemini Connectors first.',
         auxTitle: 'Auxiliary task routing',
         auxDesc: 'Handles title, Timeline, and summary calls alongside DSH Settings → Models → Auxiliary models.',
         auxAria: 'Auxiliary task routing policy',
@@ -373,7 +591,7 @@ window.__ModuleLoader__.load({
         auxOff: 'Off (skip quietly)',
         mcpTitle: 'Session Tool Bridge MCP',
         advancedTitle: 'Advanced settings',
-        advancedDesc: 'Only change these when customizing debug port, MCP port, connector mention name, or Chrome paths.',
+        advancedDesc: 'Adjust wait times, the connector and browser settings. Each timeout takes a whole number of minutes from 1 to 1440 and applies to the next turn.',
         advCdpUrl: 'CDP endpoint URL',
         advCdpUrlHint: 'Leave empty for default',
         advMentionName: 'Connector @ mention',
@@ -383,8 +601,54 @@ window.__ModuleLoader__.load({
         advChromeBin: 'Chrome executable path',
         advChromeBinHint: 'Leave empty to auto-detect',
         advProfileDir: 'Chrome profile directory',
-        advProfileDirHint: 'Leave empty for isolated default profile',
+        advProfileDirHint: 'Must be a local absolute path that is empty or does not exist. Leave empty for default. Changes migrate automatically.',
+        advProfileDirActive: 'Active',
+        advProfileDirTarget: 'Target',
+        advProfileDirSource: 'Previous',
+        advProfileDirRemaining: 'Remaining',
+        advProfileDirDefaultTag: 'Default profile',
+        advProfileSummaryPending: 'Pending',
+        advProfileSummaryMoving: 'Moving',
+        advProfileSummaryFailed: 'Failed',
+        advProfileSummaryCleanup: 'Cleanup pending',
+        advProfileMigrationPending: 'Migrates after the dedicated browser closes',
+        advProfileMigrationMoving: 'Migrating. Switches when done',
+        advProfileMigrationMovingLocked: 'Path locked during migration',
+        advProfileMigrationFailed: 'Migration failed. Active directory unchanged',
+        advProfileMigrationMoved: 'Migrated and active',
+        advProfileMigrationCleanupPending: 'Migrated and active. Old directory pending cleanup',
+        advProfileMigrationSkippedDetail: 'Skipped {size} rebuildable cache',
+        advProfileMigrationErrorLabel: 'Error',
+        advProfileMigrationErrorFallbackFailed: 'Check path permissions or disk space, then retry or cancel.',
+        advProfileMigrationErrorFallbackCleanup: 'Old directory could not be removed. Close apps using it and delete manually.',
+        advProfileActionRetry: 'Retry',
+        advProfileActionCancel: 'Cancel',
         advSave: 'Save settings',
+        advReplyTimeout: 'Reply timeout (minutes)',
+        advReplyTimeoutHint: 'Defaults to 15 minutes. Active generation or new content extends the wait.',
+        advPostToolTimeout: 'Post-tool timeout (minutes)',
+        advPostToolTimeoutHint: 'Defaults to 10 minutes. Starts when the page is idle with no new text after a tool returns.',
+        advTimeoutInvalid: 'Enter an integer from 1 to 1440 minutes',
+        waitStageWaiting: 'Waiting for reply',
+        waitStageGenerating: 'Generating',
+        waitStageAfterTool: 'Waiting after tool',
+        waitStageChecking: 'Checking reply',
+        waitStopAction: 'Stop waiting',
+        waitStopTip: 'Stop waiting locally and keep Gemini running. Use DSH Stop to cancel generation.',
+        syncWaitStopped: 'Stopped waiting locally. The web chat stays open.',
+        syncActionRecoverReply: 'Recover reply',
+        syncReplyRecovered: 'Reply recovered',
+        syncReplyPending: 'No reply ready yet',
+        syncReplyPreview: 'Reply available for preview only',
+        syncReplyPreviewTitle: 'Recovered web reply preview',
+        syncReplyPreviewHint: 'The conversation has moved on or the reply position is uncertain. This preview is read-only.',
+        syncReplyPreviewExpand: 'Show preview',
+        syncReplyPreviewCollapse: 'Hide preview',
+        syncDescRecoverable: 'Prompt delivery is confirmed. Recover a late web reply directly, or check the web chat first.',
+        syncAlertRecoverable: 'Prompt confirmed, late web reply can be recovered',
+        syncErrStaleConfirmation: 'State changed, please refresh and try again',
+        syncErrWaitNotActive: 'No active wait to stop',
+        syncErrRecoveryUnavailable: 'No recoverable reply right now',
         modelsCardDescConnected: 'Debug browser connected · {count} web model(s) available',
         modelsCardDescConnectedCurrent: 'Debug browser connected · {count} web model(s) available (web current: {current})',
         modelsCardDescNoModels: 'Debug browser connected · click Refresh models to fetch web models',
@@ -396,7 +660,7 @@ window.__ModuleLoader__.load({
         configCard1DescNeedsLogin: 'Dedicated debug browser launched. Sign in to Google / Gemini in the window, then click Refresh models.',
         configCard1DescDisconnected: 'Launch the dedicated debug browser and sign in to Gemini first, then pick any Gemini Web model in a session.',
         configCard2Title: 'Auxiliary routing & Tool Bridge MCP',
-        configCard2Desc: 'Chat and context sync only require local Chrome. Publish the MCP credentials below only when letting Gemini Web invoke local DSH tools.',
+        configCard2Desc: 'Every main session turn must link the LocalMCP connector on Gemini Web. Complete connector setup below for chat, sync, and tool calls to work.',
         badgeChecking: 'Checking…',
         badgeConnectedModels: 'Connected · {count} models',
         badgeConnected: 'Connected',
@@ -404,7 +668,7 @@ window.__ModuleLoader__.load({
         badgeBusy: 'Generating',
         badgeDisconnected: 'Disconnected',
         activationTitle: 'Gemini Web Native enabled',
-        activationDesc: 'Launch the dedicated debug browser, sign in to Gemini, and refresh models to use Gemini Web right from the model selector.',
+        activationDesc: 'Launch the dedicated debug browser, sign in to Gemini, refresh models, and add the LocalMCP connector in Gemini before chatting.',
         activationOpenSettings: 'Open settings',
         activationDismiss: 'Got it',
         dockRegionAria: 'Gemini Web Native panel',
@@ -413,6 +677,142 @@ window.__ModuleLoader__.load({
         modelsFooterAria: 'Gemini Web model settings',
         launchTooltip: 'Launch dedicated debug browser window',
         connectedTooltip: 'Debug browser connected — click to focus',
+        syncLabelInSync: 'In sync',
+        syncLabelChecking: 'Checking…',
+        syncLabelWebAhead: 'Web ahead',
+        syncLabelDshAhead: 'DSH ahead',
+        syncLabelDiverged: 'Diverged',
+        syncLabelHistoryEdited: 'Review needed',
+        syncLabelIncomplete: 'Incomplete',
+        syncLabelDeliveryUnmatched: 'Check previous question',
+        syncLabelWebBusy: 'Gemini Web is replying',
+        syncLabelUnavailable: 'Unavailable',
+        syncLabelDeliveryUnknown: 'Delivery unknown',
+        syncLabelInterrupted: 'Interrupted',
+        syncLabelDraft: 'Web draft blocking',
+        syncLabelBusy: 'Busy…',
+        syncLabelImporting: 'Importing…',
+        syncLabelSending: 'Sending…',
+        syncLabelGenerating: 'Generating…',
+        syncLabelCommitting: 'Committing…',
+        syncLabelUnknown: 'Status unknown',
+        headerSyncWebAhead: 'New replies on web',
+        headerSyncHistoryEdited: 'Web record needs review',
+        headerSyncIncomplete: 'Incomplete sync',
+        headerSyncUnavailable: 'Web chat unavailable',
+        headerSyncDeliveryUnknown: 'Delivery unknown',
+        headerSyncInterrupted: 'Sync interrupted',
+        headerSyncDraft: 'Unsent web draft',
+        headerSyncChecking: 'Checking sync',
+        headerSyncImporting: 'Importing web replies',
+        headerSyncSending: 'Sending to web',
+        headerSyncCommitting: 'Saving sync state',
+        syncAlertWebAhead: 'New Gemini Web replies available',
+        syncAlertWebAheadCount: '{count} new Gemini Web turn(s) available',
+        syncAlertHistoryEdited: 'Web record needs review',
+        syncAlertHistoryEditedCount: '{count} differences on the web record',
+        syncAlertIncomplete: 'Web chat record is incomplete',
+        syncAlertDeliveryUnmatched: 'Previous question not yet matched on Gemini Web',
+        syncAlertWebBusy: 'Gemini Web is replying. Recheck when it finishes.',
+        syncAlertUnavailable: 'Web chat is currently unavailable',
+        syncAlertDeliveryUnknown: 'Last delivery is uncertain — check web first',
+        syncAlertInterrupted: 'Previous sync or reply was interrupted',
+        syncAlertDraft: 'Unsent draft on Gemini Web — handle it, then recheck',
+        syncAlertFirstDeliveryUnknown: 'First delivery unconfirmed — check recent chats in dedicated browser',
+        syncActionPull: 'Pull',
+        syncActionInspect: 'Inspect',
+        syncActionResolve: 'Resolve',
+        syncActionReview: 'Review',
+        syncActionRecheck: 'Recheck',
+        syncActionOpenWeb: 'Open web',
+        syncActionOpenWebCheck: 'Check web chat',
+        syncActionCompareWeb: 'Compare on web',
+        syncActionOpenBrowser: 'Open browser',
+        tabChatAttention: 'Chat',
+        tabChatAhead: 'Chat · Updates',
+        syncDescWebAhead: 'New messages were added on Gemini Web. Pull to safely append them here.',
+        syncDescWebAheadCount: '{count} new turn(s) were added on Gemini Web. Pull to safely append them here.',
+        syncDescDshAhead: 'This session has unsynced local turns that will carry over on the next Gemini Web message.',
+        syncDescDraft: 'Gemini Web has unsent text, attachments or an edit in progress. Check the draft and finish or cancel any edits, then select Recheck.',
+        syncDescDiverged: 'Both DSH and Gemini Web have new turns. Append web additions as a fork while keeping DSH context, or start a fresh binding.',
+        syncDescDivergedCounts: 'Both DSH (+{dsh}) and Gemini Web (+{web}) have new turns. Append web additions as a fork while keeping DSH context, or start a fresh binding.',
+        syncCalloutHistoryEdited: 'Review web record first',
+        syncCalloutHistoryEditedCount: 'Review web record first ({count} differences)',
+        syncDescHistoryEdited: 'Web content differs from the last sync. Confirming keeps the original DSH history and continues.',
+        syncDescHistoryEditedCount: 'Web content differs from the last sync in {count} places. Confirming keeps the original DSH history and continues.',
+        syncDescIncomplete: 'The web chat transcript looks incomplete. Automatic merging is paused — recheck or inspect the web chat.',
+        syncDescDeliveryUnmatched: 'Check the last question on the web. If it appeared only briefly, automatic checks can resolve it a minute after unlocking. The previous question won’t be resent automatically. If it stays unmatched, you can keep this session and start another.',
+        syncDescWebBusy: 'Wait for Gemini to finish replying on the web, then recheck.',
+        syncQueueCheckHint: 'A successful check will send the queued input.',
+        syncDescUnavailable: 'The bound web chat is currently unavailable. Verify the browser is running, signed in, and the chat is accessible.',
+        syncDescDeliveryUnknown: 'It is unclear whether the last message reached Gemini Web. It will not be auto-resent — check the web chat first, then unlock.',
+        syncDescFirstDeliveryUnknown: 'First delivery is unconfirmed — check recent chats in the dedicated browser. It will not be auto-resent; verify first, then unlock or start a new binding.',
+        syncDescInterrupted: 'The last sync or reply was interrupted. Recheck sync status or open the web chat before continuing.',
+        firstDeliveryUnconfirmedTitle: 'First delivery unconfirmed',
+        firstDeliveryUnconfirmedDesc: 'Check recent chats in the dedicated browser before retrying — do not send again blindly.',
+        syncQueuedInputHint: 'Queued input pending: it will resume after this is resolved; unlock or new binding will not auto-send.',
+        syncQueueReady: 'Input is waiting. Recheck to continue sending.',
+        syncQueueResume: 'Recheck and send',
+        syncBtnMerge: 'Append web fork',
+        syncBtnMergeConfirm: 'Confirm append fork?',
+        syncBtnAcceptRevision: 'Confirm update',
+        syncBtnAcceptRevisionSend: 'Confirm and send',
+        syncBtnAcceptRevisionConfirm: 'Keep original history and continue?',
+        syncBtnRetryDelivery: 'Checked, unlock',
+        syncBtnRetryDeliveryConfirm: 'Confirm checked (no resend)?',
+        syncBtnRebindFresh: 'New binding',
+        syncBtnRebindFreshConfirm: 'Confirm new binding?',
+        newWebChatConfirm: 'Confirm new chat?',
+        syncRevisionAccepted: 'Web record confirmed; original DSH history kept',
+        syncDeliveryCleared: 'Delivery lock cleared (message was not auto-resent)',
+        syncMerged: 'Appended {count} web turn(s) as a fork; DSH context preserved',
+        syncMergedEmpty: 'Divergence resolved; DSH context preserved',
+        syncBusyNotice: 'Sync is in progress — please wait',
+        syncDshAheadNotice: 'Only DSH has unsynced context; it will be sent on the next turn',
+        syncStatusHistoryEdited: 'Web history changed. Compare on web before confirming the update.',
+        syncStatusDeliveryUnknown: 'Delivery status uncertain — check the web chat first',
+        syncStatusIncomplete: 'Web transcript incomplete — inspect the web chat or retry',
+        syncStatusDeliveryUnmatched: 'The last check found no match. The delivery record is still saved.',
+        syncStatusWebBusy: 'The reply is still in progress. Please check again later.',
+        syncStatusUnavailable: 'Web chat unavailable — check browser connection and sign-in',
+        syncStatusInterrupted: 'Previous sync or reply interrupted — please recheck',
+        syncStatusDraft: 'Unsent draft on Gemini Web — handle it on the web, then recheck',
+        syncRevBadge: '{count} differences',
+        lastSyncedLabel: 'Synced {time}',
+        webTurnsShort: '{turns} web turns',
+        dshTurnsShort: '{turns} DSH turns',
+        dismissNotice: 'Dismiss notice',
+        connectorStatusOk: '@{name} linked',
+        connectorStatusFailed: '@{name} link failed',
+        connectorStatusUnknown: '@{name} unverified',
+        connectorGuideUnknown: 'Every main session turn must link @{name}. Make sure the connector is set up on Gemini Web.',
+        connectorGuideFailed: 'Last main turn failed to link @{name}. Check connector setup, public URL, and token before retrying.',
+        connectorOpenSetup: 'Set up connector',
+        auxEffectiveFallback: 'Selected auxiliary model ({configured}) is unavailable. Falling back to {effective}.',
+        auxEffectiveUnavailable: 'Selected auxiliary model ({configured}) is unavailable, and no fallback model is currently available.',
+        auxModelMissingOption: '{target} (unavailable)',
+        followWebLabel: 'Follow web',
+        modelDshSelection: 'DSH selection',
+        modelWebActual: 'Web current (last read)',
+        modelWebUnverified: 'Unverified',
+        modelWebUnverifiedTag: 'Needs verification',
+        followupTitle: 'Unsent follow-up pending',
+        followupPendingTitle: 'Check follow-up delivery',
+        followupPendingCounts: '{inputs} input(s) and {images} image(s). Resending is paused.',
+        followupLifetime: 'The list is kept in memory until the session is released, the chat is unbound or the plugin reloads.',
+        followupSummaryBoth: '{inputs} input(s) and {images} image(s) were not sent. Will not auto-send.',
+        followupSummaryInputs: '{inputs} input(s) were not sent. Will not auto-send.',
+        followupSummaryImages: '{images} image(s) were not sent. Will not auto-send.',
+        followupSummaryGeneric: 'Previous follow-up content was not sent. Will not auto-send.',
+        followupArmedHint: 'Armed — will be attached on your next send.',
+        followupVerifyFirstHint: 'Previous delivery is unverified. Check the web chat above before attaching this follow-up.',
+        followupBtnArm: 'Attach on next send',
+        followupBtnDisarm: 'Cancel attach',
+        followupBtnDiscard: 'Discard',
+        followupBtnDiscardConfirm: 'Confirm discard?',
+        followupArmedNotice: 'Armed for your next send (will not auto-send)',
+        followupDisarmedNotice: 'Canceled attaching on next send',
+        followupDiscardedNotice: 'Discarded unsent follow-up content',
       },
     };
 
@@ -797,19 +1197,460 @@ window.__ModuleLoader__.load({
       return n < 10 ? `0${n}` : String(n);
     }
 
+    function parseTimestampMs(val) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+      if (typeof val === 'string' && val.trim()) {
+        const parsed = Date.parse(val);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+      return 0;
+    }
+
     function formatLastActive(ts, t) {
-      if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
+      const ms = parseTimestampMs(ts);
+      if (!ms) return '';
       const now = Date.now();
-      const diffSec = Math.max(0, Math.floor((now - ts) / 1000));
+      const diffSec = Math.max(0, Math.floor((now - ms) / 1000));
       if (diffSec < 60) return t('justNow');
       if (diffSec < 3600) return t('minutesAgo', { count: Math.floor(diffSec / 60) });
-      const d = new Date(ts);
+      const d = new Date(ms);
       const cur = new Date(now);
       const hhmm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
       if (d.getFullYear() === cur.getFullYear() && d.getMonth() === cur.getMonth() && d.getDate() === cur.getDate()) {
         return hhmm;
       }
       return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hhmm}`;
+    }
+
+    // ---- Sync V2 status metadata & bilingual message safety ----
+    const SYNC_STATUS_META = Object.freeze({
+      in_sync: { labelKey: 'syncLabelInSync', tone: 'ok', transient: false, attention: false, severity: 0 },
+      draft: { labelKey: 'syncLabelDraft', tone: 'warn', headerKey: 'headerSyncDraft', transient: false, attention: true, severity: 4 },
+      dsh_ahead: { labelKey: 'syncLabelDshAhead', tone: 'accent', transient: false, attention: false, severity: 1 },
+      web_ahead: { labelKey: 'syncLabelWebAhead', tone: 'accent', headerKey: 'headerSyncWebAhead', transient: false, attention: false, severity: 2 },
+      checking: { labelKey: 'syncLabelChecking', tone: 'busy', headerKey: 'headerSyncChecking', transient: true, attention: false, severity: 3 },
+      importing: { labelKey: 'syncLabelImporting', tone: 'busy', headerKey: 'headerSyncImporting', transient: true, attention: false, severity: 3 },
+      sending: { labelKey: 'syncLabelSending', tone: 'busy', headerKey: 'headerSyncSending', transient: true, attention: false, severity: 3 },
+      generating: { labelKey: 'syncLabelGenerating', tone: 'busy', headerKey: 'headerBusyStatus', transient: true, attention: false, severity: 3 },
+      committing: { labelKey: 'syncLabelCommitting', tone: 'busy', headerKey: 'headerSyncCommitting', transient: true, attention: false, severity: 3 },
+      busy: { labelKey: 'syncLabelBusy', tone: 'busy', headerKey: 'headerBusyStatus', transient: true, attention: false, severity: 3 },
+      interrupted: { labelKey: 'syncLabelInterrupted', tone: 'warn', headerKey: 'headerSyncInterrupted', transient: false, attention: true, severity: 4 },
+      incomplete: { labelKey: 'syncLabelIncomplete', tone: 'warn', headerKey: 'headerSyncIncomplete', transient: false, attention: true, severity: 4 },
+      delivery_unmatched: { labelKey: 'syncLabelDeliveryUnmatched', tone: 'warn', headerKey: 'syncAlertDeliveryUnmatched', transient: false, attention: true, severity: 4 },
+      web_busy: { labelKey: 'syncLabelWebBusy', tone: 'warn', headerKey: 'syncLabelWebBusy', transient: false, attention: true, severity: 4 },
+      history_edited: { labelKey: 'syncLabelHistoryEdited', tone: 'warn', headerKey: 'headerSyncHistoryEdited', transient: false, attention: true, severity: 5 },
+      diverged: { labelKey: 'syncLabelDiverged', tone: 'warn', headerKey: 'headerDivergedStatus', transient: false, attention: true, severity: 5 },
+      delivery_unknown: { labelKey: 'syncLabelDeliveryUnknown', tone: 'warn', headerKey: 'headerSyncDeliveryUnknown', transient: false, attention: true, severity: 6 },
+      unavailable: { labelKey: 'syncLabelUnavailable', tone: 'err', headerKey: 'headerSyncUnavailable', transient: false, attention: true, severity: 7 },
+    });
+
+    const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
+    const DEFAULT_REPLY_TIMEOUT_MINUTES = 15;
+    const DEFAULT_POST_TOOL_TIMEOUT_MINUTES = 10;
+    const MIN_TIMEOUT_MINUTES = 1;
+    const MAX_TIMEOUT_MINUTES = 1440;
+    const WAIT_STAGE_LABEL_KEYS = Object.freeze({
+      waiting: 'waitStageWaiting',
+      generating: 'waitStageGenerating',
+      after_tool: 'waitStageAfterTool',
+      checking: 'waitStageChecking',
+    });
+    const SYNC_ERROR_LABEL_KEYS = Object.freeze({
+      stale_confirmation: 'syncErrStaleConfirmation',
+      wait_not_active: 'syncErrWaitNotActive',
+      stale_wait: 'syncErrWaitNotActive',
+      no_active_wait: 'syncErrWaitNotActive',
+      recovery_unavailable: 'syncErrRecoveryUnavailable',
+      cannot_recover: 'syncErrRecoveryUnavailable',
+      reply_not_recoverable: 'syncErrRecoveryUnavailable',
+    });
+
+    function parseTimeoutMinutes(raw) {
+      const str = raw === null || raw === undefined ? '' : String(raw).trim();
+      if (!/^\d+$/.test(str)) return null;
+      const num = Number(str);
+      if (!Number.isInteger(num) || num < MIN_TIMEOUT_MINUTES || num > MAX_TIMEOUT_MINUTES) return null;
+      return num;
+    }
+
+    function resolveTimeoutSetting(rtSettings, key, fallback) {
+      if (!rtSettings || typeof rtSettings !== 'object') return fallback;
+      const parsed = parseTimeoutMinutes(rtSettings[key]);
+      return parsed === null ? fallback : parsed;
+    }
+
+    const PROFILE_MIGRATION_STATUSES = new Set([
+      'pending',
+      'moving',
+      'failed',
+      'moved',
+      'cleanup_pending',
+    ]);
+
+    function normalizeProfileMigration(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      const status = typeof raw.status === 'string' ? raw.status.trim() : '';
+      if (!PROFILE_MIGRATION_STATUSES.has(status)) return null;
+      const from = typeof raw.from === 'string' ? raw.from.trim() : '';
+      const to = typeof raw.to === 'string' ? raw.to.trim() : '';
+      const requested = typeof raw.requested === 'string' ? raw.requested : '';
+      const remaining = typeof raw.remaining === 'string' ? raw.remaining.trim() : '';
+      const error = typeof raw.error === 'string' ? raw.error.trim() : '';
+      const skippedBytesRaw = Number(raw.skippedBytes);
+      const skippedBytes = Number.isFinite(skippedBytesRaw) && skippedBytesRaw > 0
+        ? Math.floor(skippedBytesRaw)
+        : 0;
+      return { status, from, to, requested, remaining, error, skippedBytes };
+    }
+
+    function isProfileMigrationDraftStatus(migration) {
+      return Boolean(
+        migration
+        && (migration.status === 'pending'
+          || migration.status === 'moving'
+          || migration.status === 'failed')
+      );
+    }
+
+    function resolveProfileInputValue(rtSettings, migration) {
+      if (isProfileMigrationDraftStatus(migration)) {
+        return migration.requested;
+      }
+      return String((rtSettings && rtSettings.chromeProfileDir) || '');
+    }
+
+    function formatSkippedBytes(bytes) {
+      const n = Number(bytes);
+      if (!Number.isFinite(n) || n <= 0) return '';
+      if (n < 1024) return `${Math.round(n)} B`;
+      const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+      let value = n / 1024;
+      let idx = 0;
+      while (value >= 1024 && idx < units.length - 1) {
+        value /= 1024;
+        idx += 1;
+      }
+      const rounded = value >= 100 ? Math.round(value) : Math.round(value * 10) / 10;
+      return `${rounded} ${units[idx]}`;
+    }
+
+    function formatProfileMigrationFeedback(migration, t, restartPending) {
+      if (!migration) return null;
+      let result = null;
+      const sizeText = formatSkippedBytes(migration.skippedBytes);
+      switch (migration.status) {
+        case 'pending':
+          result = { msg: t('settingsSavedProfilePending'), tone: 'warn' };
+          break;
+        case 'moving':
+          result = { msg: t('settingsSavedProfileMoving'), tone: 'info' };
+          break;
+        case 'failed':
+          result = { msg: t('settingsSavedProfileFailed'), tone: 'err' };
+          break;
+        case 'moved':
+          result = {
+            msg: sizeText
+              ? t('settingsSavedProfileMovedSaved', { size: sizeText })
+              : t('settingsSavedProfileMoved'),
+            tone: 'info',
+          };
+          break;
+        case 'cleanup_pending':
+          result = {
+            msg: t('settingsSavedProfileCleanup'),
+            tone: 'warn',
+          };
+          break;
+        default:
+          return null;
+      }
+      if (restartPending) {
+        return { msg: `${result.msg.replace(/[.。]$/, '')} · ${t('settingsSavedRestart')}`, tone: result.tone };
+      }
+      return result;
+    }
+
+    function formatProfileMigrationError(rawError, status, activeLang, t) {
+      if (!rawError) return '';
+      const safe = pickLocalizedSyncMessage(rawError, activeLang);
+      if (safe) return safe;
+      if (status === 'cleanup_pending') return t('advProfileMigrationErrorFallbackCleanup');
+      return t('advProfileMigrationErrorFallbackFailed');
+    }
+
+    const REASONING_EFFORT_LABEL_KEYS = {
+      low: 'reasoningEffortLow',
+      medium: 'reasoningEffortMedium',
+      high: 'reasoningEffortHigh',
+    };
+
+    function getSelectedModelReasoningKey(model) {
+      if (!model || !model.selected || typeof model.reasoningEffort !== 'string') return '';
+      return Object.prototype.hasOwnProperty.call(REASONING_EFFORT_LABEL_KEYS, model.reasoningEffort)
+        ? REASONING_EFFORT_LABEL_KEYS[model.reasoningEffort]
+        : '';
+    }
+
+    function formatModelChipSuffix(model, t) {
+      if (!model || !model.selected) return '';
+      const effortKey = getSelectedModelReasoningKey(model);
+      return effortKey
+        ? ` · ${t('webModelCurrent')} · ${t(effortKey)}`
+        : ` · ${t('webModelCurrent')}`;
+    }
+
+    function normalizeConnectorStatus(raw) {
+      if (raw === 'ok' || raw === 'failed' || raw === 'unknown') return raw;
+      return 'unknown';
+    }
+
+    function normalizeAuxTarget(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      const provider = typeof raw.provider === 'string' ? raw.provider.trim() : '';
+      const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+      if (!provider || !model) return null;
+      return { provider, model };
+    }
+
+    function resolveAuxModelState(auxRouting, availableAuxModels, auxEffectiveTarget, autoAuxTarget) {
+      const mode = (auxRouting && typeof auxRouting.mode === 'string' && auxRouting.mode) ? auxRouting.mode : 'auto';
+      const configured = (auxRouting && typeof auxRouting.provider === 'string' && auxRouting.provider.trim()
+        && typeof auxRouting.model === 'string' && auxRouting.model.trim())
+        ? { provider: auxRouting.provider.trim(), model: auxRouting.model.trim() }
+        : null;
+      const list = Array.isArray(availableAuxModels) ? availableAuxModels : [];
+      const configuredInList = Boolean(
+        configured && list.some((m) => m && m.provider === configured.provider && m.model === configured.model)
+      );
+      const effective = normalizeAuxTarget(auxEffectiveTarget);
+      const configuredLabel = configured ? `${configured.provider} / ${configured.model}` : '';
+      const effectiveLabel = effective ? `${effective.provider} / ${effective.model}` : '';
+      const autoLabel = effectiveLabel || (typeof autoAuxTarget === 'string' ? autoAuxTarget.trim() : '');
+      const isMissing = Boolean(mode === 'model' && configured && !configuredInList);
+      const isFallback = Boolean(
+        isMissing || (
+          mode === 'model'
+          && configured
+          && effective
+          && (effective.provider !== configured.provider || effective.model !== configured.model)
+        )
+      );
+      return {
+        mode,
+        configured,
+        configuredLabel,
+        configuredKey: configured ? `${configured.provider}::${configured.model}` : '',
+        configuredInList,
+        effective,
+        effectiveLabel,
+        autoLabel,
+        isMissing,
+        isFallback,
+      };
+    }
+
+    function findUniqueSelectedWebModel(models) {
+      if (!Array.isArray(models)) return null;
+      const selected = models.filter((m) => m && m.selected === true);
+      return selected.length === 1 ? selected[0] : null;
+    }
+
+    function normalizeFailedFollowup(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+      if (!id) return null;
+      const imageCount = Number.isFinite(Number(raw.imageCount)) ? Math.max(0, Math.floor(Number(raw.imageCount))) : 0;
+      const inputCount = Number.isFinite(Number(raw.inputCount)) ? Math.max(0, Math.floor(Number(raw.inputCount))) : 0;
+      return { id, imageCount, inputCount, armed: Boolean(raw.armed), blocked: Boolean(raw.blocked) };
+    }
+
+    function getFailedFollowupSummary(followup, t) {
+      if (!followup) return '';
+      if (followup.inputCount > 0 && followup.imageCount > 0) {
+        return t('followupSummaryBoth', { inputs: followup.inputCount, images: followup.imageCount });
+      }
+      if (followup.inputCount > 0) return t('followupSummaryInputs', { inputs: followup.inputCount });
+      if (followup.imageCount > 0) return t('followupSummaryImages', { images: followup.imageCount });
+      return t('followupSummaryGeneric');
+    }
+
+    function getConnectorStatusView(status, mentionName, t) {
+      const name = mentionName || 'LocalMCP';
+      if (status === 'ok') return { badgeCls: 'ok', dotCls: 'ok', text: t('connectorStatusOk', { name }) };
+      if (status === 'failed') return { badgeCls: 'err', dotCls: 'err', text: t('connectorStatusFailed', { name }) };
+      return { badgeCls: 'warn', dotCls: 'warn', text: t('connectorStatusUnknown', { name }) };
+    }
+
+    function normalizeReasoningEffortValue(value) {
+      return typeof value === 'string' ? value.trim() : '';
+    }
+
+    function readModelSelectionProjection(props) {
+      try {
+        if (!props || typeof props.useProjection !== 'function') return null;
+        const ms = props.useProjection('modelSelection');
+        return (ms && typeof ms === 'object') ? ms : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function isGeminiModelFromSelection(ms) {
+      return readActiveSelection(ms)?.provider === GEMINI_PROVIDER_ID;
+    }
+
+    function readActiveSelection(ms) {
+      if (!ms || typeof ms !== 'object') return null;
+      const active = ms.next ?? ms.current ?? ms.lastUsed;
+      if (!active || typeof active !== 'object') return null;
+      const provider = typeof active.provider === 'string' ? active.provider : '';
+      const model = typeof active.model === 'string' ? active.model : '';
+      const reasoningEffort = normalizeReasoningEffortValue(active.reasoningEffort);
+      return { provider, model, reasoningEffort };
+    }
+
+    function resolveMatchingModelCheck(cdpInfo, sessionId, selection) {
+      if (!cdpInfo || !sessionId || !selection) return null;
+      if (selection.provider !== GEMINI_PROVIDER_ID || !selection.model) return null;
+      const checks = cdpInfo.modelChecks;
+      if (!checks || typeof checks !== 'object' || Array.isArray(checks)) return null;
+      if (!Object.prototype.hasOwnProperty.call(checks, sessionId)) return null;
+      const entry = checks[sessionId];
+      if (!entry || typeof entry !== 'object') return null;
+      const entryModel = typeof entry.model === 'string' ? entry.model : '';
+      if (entryModel !== selection.model) return null;
+      const entryEffort = normalizeReasoningEffortValue(entry.reasoningEffort);
+      if (entryEffort !== selection.reasoningEffort) return null;
+      const status = typeof entry.status === 'string' ? entry.status.trim() : '';
+      if (!status || status === 'ok') return null;
+      const rawEfforts = Array.isArray(entry.efforts) ? entry.efforts : [];
+      const efforts = rawEfforts.filter(
+        (lvl) => typeof lvl === 'string' && Object.prototype.hasOwnProperty.call(REASONING_EFFORT_LABEL_KEYS, lvl)
+      );
+      return {
+        model: entryModel,
+        reasoningEffort: entryEffort,
+        status,
+        efforts,
+        levelsRemoved: Array.isArray(entry.efforts) && entry.efforts.length === 0,
+      };
+    }
+
+    function formatModelCheckFeedback(check, t, lang = 'en') {
+      if (!check || !check.status || check.status === 'ok') return null;
+      switch (check.status) {
+        case 'checking':
+          return { status: check.status, text: t('modelCheckChecking'), tone: 'info', isAlert: false, canRefresh: false };
+        case 'model_missing':
+          return { status: check.status, text: t('modelCheckModelMissing'), tone: 'err', isAlert: true, canRefresh: true };
+        case 'effort_missing': {
+          const sep = lang === 'zh' ? '、' : ', ';
+          const effortLabels = check.efforts
+            .map((lvl) => t(REASONING_EFFORT_LABEL_KEYS[lvl]))
+            .filter(Boolean);
+          const text = check.levelsRemoved ? t('modelCheckLevelsRemoved')
+            : effortLabels.length > 0 ? t('modelCheckEffortMissingAvailable', { efforts: effortLabels.join(sep) })
+              : t('modelCheckEffortMissing');
+          return { status: check.status, text, tone: 'err', isAlert: true, canRefresh: true };
+        }
+        case 'busy':
+          return { status: check.status, text: t('modelCheckBusy'), tone: 'warn', isAlert: false, canRefresh: false };
+        case 'unverified':
+          return { status: check.status, text: t('modelCheckUnverified'), tone: 'warn', isAlert: false, canRefresh: true };
+        case 'no_levels':
+          return { status: check.status, text: t('modelCheckNoLevels'), tone: 'info', isAlert: false, canRefresh: false };
+        default:
+          return null;
+      }
+    }
+
+    function normalizeResponseWait(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+      if (!id) return null;
+      const startedAt = Number(raw.startedAt);
+      const stage = typeof raw.stage === 'string' ? raw.stage.trim() : 'waiting';
+      return {
+        id,
+        startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : 0,
+        stage: Object.prototype.hasOwnProperty.call(WAIT_STAGE_LABEL_KEYS, stage) ? stage : 'waiting',
+      };
+    }
+
+    function formatWaitElapsed(startedAt, nowMs = Date.now()) {
+      const start = Number(startedAt);
+      if (!Number.isFinite(start) || start <= 0) return '0:00';
+      const totalSec = Math.max(0, Math.floor((nowMs - start) / 1000));
+      const hours = Math.floor(totalSec / 3600);
+      const mins = Math.floor((totalSec % 3600) / 60);
+      const secs = totalSec % 60;
+      const pad2 = (n) => (n < 10 ? `0${n}` : String(n));
+      if (hours > 0) return `${hours}:${pad2(mins)}:${pad2(secs)}`;
+      return `${mins}:${pad2(secs)}`;
+    }
+
+    function isAnyBindingWaiting(cdpInfo) {
+      if (!cdpInfo || !cdpInfo.bindings || typeof cdpInfo.bindings !== 'object') return false;
+      for (const b of Object.values(cdpInfo.bindings)) {
+        if (b && typeof b === 'object' && normalizeResponseWait(b.responseWait)) return true;
+      }
+      return false;
+    }
+
+    function resolveSyncErrorKey(codeOrMsg) {
+      if (typeof codeOrMsg !== 'string') return '';
+      const trimmed = codeOrMsg.trim();
+      if (!trimmed) return '';
+      if (Object.prototype.hasOwnProperty.call(SYNC_ERROR_LABEL_KEYS, trimmed)) {
+        return SYNC_ERROR_LABEL_KEYS[trimmed];
+      }
+      const lower = trimmed.toLowerCase();
+      if (lower.includes('stale_confirmation')) return 'syncErrStaleConfirmation';
+      if (lower.includes('wait_not_active') || lower.includes('stale_wait') || lower.includes('no_active_wait')) {
+        return 'syncErrWaitNotActive';
+      }
+      if (lower.includes('recovery_unavailable') || lower.includes('cannot_recover') || lower.includes('reply_not_recoverable')) {
+        return 'syncErrRecoveryUnavailable';
+      }
+      return '';
+    }
+
+    function pickLocalizedSyncMessage(rawMsg, lang) {
+      if (typeof rawMsg !== 'string') return '';
+      const trimmed = rawMsg.trim();
+      if (!trimmed) return '';
+      if (lang !== 'zh' && CJK_CHAR_RE.test(trimmed)) return '';
+      return trimmed;
+    }
+
+    function resolveBindingSyncStatus(binding) {
+      if (!binding || typeof binding !== 'object') return '';
+      const raw = typeof binding.syncStatus === 'string' ? binding.syncStatus.trim() : '';
+      if (raw && Object.prototype.hasOwnProperty.call(SYNC_STATUS_META, raw)) return raw;
+      if (binding.diverged) return 'diverged';
+      if (binding.chatUrl) return 'in_sync';
+      if (raw) return 'unknown';
+      return '';
+    }
+
+    function getSyncStatusMeta(syncStatus) {
+      if (syncStatus && Object.prototype.hasOwnProperty.call(SYNC_STATUS_META, syncStatus)) {
+        return SYNC_STATUS_META[syncStatus];
+      }
+      if (syncStatus === 'unknown') {
+        return { labelKey: 'syncLabelUnknown', tone: 'idle', transient: false, attention: false, severity: 0 };
+      }
+      return null;
+    }
+
+    function isAnyBindingSyncTransient(cdpInfo) {
+      if (!cdpInfo || !cdpInfo.bindings || typeof cdpInfo.bindings !== 'object') return false;
+      for (const b of Object.values(cdpInfo.bindings)) {
+        const meta = getSyncStatusMeta(resolveBindingSyncStatus(b));
+        if (meta && meta.transient) return true;
+      }
+      return false;
     }
 
     function isGeminiModelSelected(props) {
@@ -835,7 +1676,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function formatCdpFeedback(res, t, fallbackMsg) {
+    function formatCdpFeedback(res, t, fallbackMsg, lang = 'en') {
       const action = res && res.cdpAction && typeof res.cdpAction === 'object' ? res.cdpAction : null;
       const cdp = res && res.cdp && typeof res.cdp === 'object' ? res.cdp : null;
       if (!action) {
@@ -843,23 +1684,91 @@ window.__ModuleLoader__.load({
       }
       switch (action.kind) {
         case 'sync': {
-          if (action.ok === false) {
-            return { msg: action.message || t('actionFailed'), tone: 'err' };
+          const st = typeof action.status === 'string' ? action.status.trim() : '';
+          const reqMode = typeof action.mode === 'string' ? action.mode.trim() : '';
+          const pulled = Number(action.pulledCount || 0);
+          const safeMsg = pickLocalizedSyncMessage(action.message, lang);
+          const errKey = resolveSyncErrorKey(st)
+            || resolveSyncErrorKey(action.error)
+            || resolveSyncErrorKey(action.code)
+            || (action.ok === false ? resolveSyncErrorKey(action.message) : '');
+          if (errKey && (action.ok === false || errKey === resolveSyncErrorKey(st))) {
+            return { msg: t(errKey), tone: 'err' };
           }
-          if (action.status === 'rebound_fresh') {
+          if (st === 'wait_stopped' && action.ok !== false) {
+            return { msg: t('syncWaitStopped'), tone: 'info' };
+          }
+          if (st === 'reply_recovered' && action.ok !== false) {
+            return { msg: t('syncReplyRecovered'), tone: 'info' };
+          }
+          if (st === 'reply_preview') {
+            return { msg: t('syncReplyPreview'), tone: 'warn' };
+          }
+          if (st === 'reply_pending') {
+            return { msg: t('syncReplyPending'), tone: 'info' };
+          }
+          if (st === 'followup_armed' && action.ok !== false) {
+            return { msg: t('followupArmedNotice'), tone: 'info' };
+          }
+          if (st === 'followup_disarmed' && action.ok !== false) {
+            return { msg: t('followupDisarmedNotice'), tone: 'info' };
+          }
+          if (st === 'followup_discarded' && action.ok !== false) {
+            return { msg: t('followupDiscardedNotice'), tone: 'info' };
+          }
+          if (st === 'rebound_fresh' || st === 'dsh_wins' || (action.ok !== false && (reqMode === 'rebind_fresh' || reqMode === 'dsh_wins'))) {
             return { msg: t('unbindDone'), tone: 'info' };
           }
-          if (action.diverged) {
+          if (st === 'revision_accepted' || st === 'accepted_revision' || (action.ok !== false && reqMode === 'accept_revision')) {
+            return { msg: t('syncRevisionAccepted'), tone: 'info' };
+          }
+          if (st === 'delivery_cleared' || st === 'delivery_reset' || st === 'delivery_retried' || st === 'retry_ready' || (action.ok !== false && reqMode === 'retry_delivery')) {
+            return { msg: t('syncDeliveryCleared'), tone: 'info' };
+          }
+          if (st === 'history_edited') {
+            return { msg: safeMsg || t('syncStatusHistoryEdited'), tone: 'warn' };
+          }
+          if (st === 'delivery_unknown') {
+            return { msg: safeMsg || t('syncStatusDeliveryUnknown'), tone: 'warn' };
+          }
+          if (st === 'incomplete') {
+            return { msg: t('syncStatusIncomplete'), tone: 'warn' };
+          }
+          if (st === 'delivery_unmatched' || st === 'web_busy') {
+            return { msg: t(st === 'web_busy' ? 'syncStatusWebBusy' : 'syncStatusDeliveryUnmatched'), tone: 'warn' };
+          }
+          if (st === 'unavailable') {
+            return { msg: safeMsg || t('syncStatusUnavailable'), tone: 'err' };
+          }
+          if (st === 'interrupted') {
+            return { msg: safeMsg || t('syncStatusInterrupted'), tone: 'warn' };
+          }
+          if (st === 'draft') {
+            return { msg: safeMsg || t('syncStatusDraft'), tone: 'warn' };
+          }
+          if (action.diverged || st === 'diverged') {
             return { msg: t('syncDiverged'), tone: 'warn' };
           }
-          const pulled = Number(action.pulledCount || 0);
+          if (st === 'checking' || st === 'busy' || st === 'importing' || st === 'sending' || st === 'generating' || st === 'committing') {
+            return { msg: safeMsg || t('syncBusyNotice'), tone: 'warn' };
+          }
+          if (action.ok === false) {
+            return { msg: safeMsg || t('actionFailed'), tone: 'err' };
+          }
+          if (st === 'merged' || reqMode === 'merge') {
+            return { msg: pulled > 0 ? t('syncMerged', { count: pulled }) : t('syncMergedEmpty'), tone: 'info' };
+          }
           if (pulled > 0) {
             return { msg: t('syncPulled', { count: pulled }), tone: 'info' };
+          }
+          if (st === 'dsh_ahead') {
+            return { msg: t('syncDshAheadNotice'), tone: 'info' };
           }
           return { msg: t('syncUpToDate'), tone: 'info' };
         }
         case 'refreshModels': {
           const count = Number(action.modelCount || 0);
+          if (action.verified === false && count > 0) return { msg: t('modelsUnverified'), tone: 'warn' };
           if (count > 0) {
             return { msg: t('modelsSynced', { count }), tone: 'info' };
           }
@@ -881,6 +1790,17 @@ window.__ModuleLoader__.load({
           return { msg: t('focusMissing'), tone: 'warn' };
         }
         case 'updateSettings': {
+          const actionMigrationRaw = Object.prototype.hasOwnProperty.call(action, 'profileMigration')
+            ? action.profileMigration
+            : (cdp && cdp.profileMigration);
+          const migrationFeedback = formatProfileMigrationFeedback(
+            normalizeProfileMigration(actionMigrationRaw),
+            t,
+            Boolean(action.restartPending)
+          );
+          if (migrationFeedback) {
+            return migrationFeedback;
+          }
           if (action.restartPending) {
             return { msg: t('settingsSavedRestart'), tone: 'info' };
           }
@@ -925,6 +1845,14 @@ window.__ModuleLoader__.load({
 .lmcp-dock-card.warn-strip {
   border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 42%, var(--dsw-alias-border-l1));
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 9%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-dock-card.err-strip {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-dock-card.info-strip {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 34%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1));
 }
 .lmcp-dock-bar {
   position: relative;
@@ -1069,6 +1997,7 @@ window.__ModuleLoader__.load({
   line-height: 1.5;
   cursor: pointer;
   white-space: nowrap;
+  max-width: 100%;
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 @media (hover: hover) {
@@ -1173,6 +2102,9 @@ window.__ModuleLoader__.load({
   display: flex;
   flex-direction: column;
   gap: 10px;
+  max-height: min(60vh, 480px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .lmcp-section {
   display: flex;
@@ -1318,6 +2250,14 @@ window.__ModuleLoader__.load({
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 16%, transparent);
   color: var(--dsw-alias-state-warn-primary);
 }
+.lmcp-badge.err {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 16%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+.lmcp-badge.busy {
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);
+  color: var(--dsw-alias-brand-primary);
+}
 .lmcp-sess-sub {
   display: flex;
   align-items: center;
@@ -1432,6 +2372,12 @@ window.__ModuleLoader__.load({
 }
 .lmcp-header-dot.warn {
   background: var(--dsw-alias-state-warn-primary);
+}
+.lmcp-header-dot.err {
+  background: var(--dsw-alias-state-error-primary);
+}
+.lmcp-header-dot.accent {
+  background: var(--dsw-alias-brand-primary);
 }
 .lmcp-header-dot.busy {
   background: var(--dsw-alias-brand-primary);
@@ -1556,6 +2502,121 @@ window.__ModuleLoader__.load({
   gap: 6px;
   flex-wrap: wrap;
 }
+.lmcp-sync-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-primary);
+}
+.lmcp-sync-callout.warn {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 9%, var(--dsw-alias-bg-layer-2));
+}
+.lmcp-sync-callout.err {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, var(--dsw-alias-bg-layer-2));
+}
+.lmcp-sync-callout.info {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 30%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 7%, var(--dsw-alias-bg-layer-2));
+}
+.lmcp-sync-callout.idle {
+  border-color: var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+}
+.lmcp-sync-callout-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lmcp-sync-callout-title {
+  font-weight: 550;
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary);
+}
+.lmcp-sync-callout-desc {
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+.lmcp-sync-callout-detail {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.lmcp-sync-queued-note {
+  color: var(--dsw-alias-brand-primary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.lmcp-diverge-actions .lmcp-btn,
+.lmcp-btn.warn-confirm,
+.lmcp-btn.accent-confirm,
+.lmcp-btn.danger-confirm {
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.lmcp-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+}
+.lmcp-sync-pill.ok {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 34%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 11%, transparent);
+  color: var(--dsw-alias-state-success-primary);
+}
+.lmcp-sync-pill.accent,
+.lmcp-sync-pill.busy {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 34%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 11%, transparent);
+  color: var(--dsw-alias-brand-primary);
+}
+.lmcp-sync-pill.warn {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+}
+.lmcp-sync-pill.err {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+.lmcp-chat-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.lmcp-btn.warn-confirm {
+  border-color: var(--dsw-alias-state-warn-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 16%, var(--dsw-alias-bg-layer-1));
+  color: var(--dsw-alias-state-warn-primary);
+}
+.lmcp-btn.accent-confirm {
+  border-color: var(--dsw-alias-brand-primary);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, var(--dsw-alias-bg-layer-1));
+  color: var(--dsw-alias-brand-primary);
+}
 .lmcp-tabs-bar {
   display: flex;
   align-items: center;
@@ -1647,6 +2708,35 @@ window.__ModuleLoader__.load({
 .lmcp-advanced-summary:hover {
   color: var(--dsw-alias-label-primary);
 }
+.lmcp-adv-status-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  vertical-align: middle;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+}
+.lmcp-adv-status-tag.is-warn {
+  color: var(--dsw-alias-state-warn-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-adv-status-tag.is-info {
+  color: var(--dsw-alias-brand-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 35%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-adv-status-tag.is-err {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, var(--dsw-alias-bg-layer-1));
+}
 .lmcp-advanced-body {
   display: flex;
   flex-direction: column;
@@ -1671,6 +2761,250 @@ window.__ModuleLoader__.load({
 .lmcp-field-hint {
   font-size: 11px;
   color: var(--dsw-alias-label-secondary);
+}
+.lmcp-field-error {
+  font-size: 11px;
+  color: var(--dsw-alias-state-error-primary);
+}
+.lmcp-field-wide {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.lmcp-field-wide .lmcp-text-input {
+  max-width: none;
+  box-sizing: border-box;
+}
+.lmcp-profile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 2px;
+}
+.lmcp-profile-path-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.lmcp-profile-path-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+.lmcp-profile-path {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+  min-width: 0;
+}
+.lmcp-profile-migration {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-primary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lmcp-profile-migration.is-warn {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-profile-migration.is-info {
+  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 35%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 7%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-profile-migration.is-err {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-profile-migration.is-ok {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 40%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 8%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-profile-migration-title {
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+.lmcp-profile-migration.is-err .lmcp-profile-migration-title {
+  color: var(--dsw-alias-state-error-primary);
+}
+.lmcp-profile-migration.is-warn .lmcp-profile-migration-title {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.lmcp-profile-migration.is-ok .lmcp-profile-migration-title {
+  color: var(--dsw-alias-state-success-primary);
+}
+.lmcp-profile-migration.is-info .lmcp-profile-migration-title {
+  color: var(--dsw-alias-brand-primary);
+}
+.lmcp-profile-migration-note {
+  color: var(--dsw-alias-label-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.lmcp-profile-migration-error {
+  color: var(--dsw-alias-state-error-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.lmcp-profile-migration-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.lmcp-text-input[aria-invalid="true"] {
+  border-color: var(--dsw-alias-state-error-primary);
+}
+.lmcp-wait-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 10px 6px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, var(--dsw-alias-border-l1));
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-wait-elapsed {
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-brand-primary);
+  white-space: nowrap;
+}
+.lmcp-collapsed-notice {
+  padding-top: 0;
+  padding-bottom: 6px;
+  font-size: 11.5px;
+}
+.lmcp-collapsed-notice .lmcp-meta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.lmcp-dock-bar + .lmcp-collapsed-notice {
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  padding-top: 6px;
+}
+.lmcp-collapsed-notice.err {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-bg-layer-1));
+}
+.lmcp-collapsed-notice.err .lmcp-meta {
+  color: var(--dsw-alias-state-error-primary);
+}
+.lmcp-collapsed-notice.warn .lmcp-meta {
+  color: var(--dsw-alias-state-warn-primary);
+}
+.lmcp-notice-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.78;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+}
+@media (hover: hover) {
+  .lmcp-notice-dismiss:hover {
+    opacity: 1;
+    background: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
+  }
+}
+.lmcp-model-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.lmcp-model-summary-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.lmcp-model-summary-label {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+}
+.lmcp-model-summary-value {
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.lmcp-aux-fallback-note {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-state-warn-primary);
+  overflow-wrap: anywhere;
+}
+.lmcp-collapsed-notice[data-model-check-status] {
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  padding-top: 6px;
+}
+[data-model-check-status] .lmcp-meta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.lmcp-reply-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.lmcp-reply-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lmcp-reply-preview-label {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary);
+}
+.lmcp-reply-preview-text {
+  margin: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-primary);
+  user-select: text;
 }
 .lmcp-config-page {
   display: flex;
@@ -1741,6 +3075,7 @@ window.__ModuleLoader__.load({
 .lmcp-config-notice-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   padding: 8px 12px;
   border-radius: 9px;
@@ -1748,6 +3083,10 @@ window.__ModuleLoader__.load({
   background: color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, var(--dsw-alias-bg-layer-1));
   font-size: 12px;
   color: var(--dsw-alias-label-primary);
+}
+.lmcp-config-notice-bar > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .lmcp-config-notice-bar.warn {
   border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, transparent);
@@ -1837,6 +3176,24 @@ window.__ModuleLoader__.load({
   }
   .lmcp-dock-bar, .lmcp-config-card-head {
     flex-wrap: wrap;
+  }
+}
+@media (max-width: 520px) {
+  .lmcp-dock-bar,
+  .lmcp-chat-actions,
+  .lmcp-diverge-actions {
+    flex-wrap: wrap;
+  }
+  .lmcp-dock-right {
+    flex-wrap: wrap;
+  }
+  .lmcp-sync-callout {
+    padding: 8px;
+  }
+  .lmcp-btn {
+    white-space: normal;
+    text-align: center;
+    overflow-wrap: anywhere;
   }
 }
 `;
@@ -1948,7 +3305,9 @@ window.__ModuleLoader__.load({
             if (subscribers.size === 0 || isDocHidden() || pausedByPluginChange) return null;
             const cdp = currentState && currentState.cdp;
             const browserBusy = Boolean(cdp && cdp.browserStatus === 'busy');
-            if (browserBusy) return 2500;
+            const profileMigrationStatus = cdp && cdp.profileMigration && cdp.profileMigration.status;
+            const profileMigrating = profileMigrationStatus === 'pending' || profileMigrationStatus === 'moving';
+            if (browserBusy || profileMigrating || isAnyBindingSyncTransient(cdp) || isAnyBindingWaiting(cdp)) return 2500;
             let hasFast = false;
             let hasNormal = false;
             for (const sub of subscribers.values()) {
@@ -2151,12 +3510,14 @@ window.__ModuleLoader__.load({
         }
 
         // ---- Unified controller hook shared by ALL UI surfaces ----
-        function useBridgeController(tier = 'normal') {
+        function useBridgeController(tier = 'normal', opts = null) {
           const t = useBridgeT();
+          const scopeId = (opts && typeof opts.sessionId === 'string') ? opts.sessionId : '';
+          const activeScopeRef = useRef(scopeId);
+          activeScopeRef.current = scopeId;
           const [state, setState] = useState(() => bridgeStore.getSnapshot());
           const [busy, setBusy] = useState(false);
-          const [notice, setNotice] = useState('');
-          const [noticeTone, setNoticeTone] = useState('info'); // 'info' | 'warn' | 'err'
+          const [noticeState, setNoticeState] = useState({ scopeId, msg: '', key: '', tone: 'info' });
           const [confirmAction, setConfirmAction] = useState(null);
           const [editingSessionId, setEditingSessionId] = useState(null);
           const [editingAlias, setEditingAlias] = useState('');
@@ -2171,24 +3532,53 @@ window.__ModuleLoader__.load({
           }, []);
 
           useEffect(() => {
+            if (noticeTimerRef.current) {
+              clearTimeout(noticeTimerRef.current);
+              noticeTimerRef.current = null;
+            }
+            setNoticeState((prev) => (prev.scopeId === scopeId ? prev : { scopeId, msg: '', key: '', tone: 'info' }));
+          }, [scopeId]);
+
+          useEffect(() => {
             if (!tier) return undefined;
             return bridgeStore.subscribe(tier, (next) => setState(next));
           }, [tier]);
 
-          const showNotice = useCallback((msg, toneOrErr = false) => {
-            if (!msg) return;
-            const tone = toneOrErr === true ? 'err' : (toneOrErr === 'warn' || toneOrErr === 'err' ? toneOrErr : 'info');
-            setNotice(msg);
-            setNoticeTone(tone);
-            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-            noticeTimerRef.current = setTimeout(() => {
-              setNotice('');
-              setNoticeTone('info');
+          const dismissNotice = useCallback(() => {
+            if (noticeTimerRef.current) {
+              clearTimeout(noticeTimerRef.current);
               noticeTimerRef.current = null;
-            }, 3500);
+            }
+            setNoticeState({ scopeId: activeScopeRef.current, msg: '', key: '', tone: 'info' });
           }, []);
 
-          const armOrRunConfirm = useCallback((kind, onConfirmed) => {
+          const showNotice = useCallback((msg, toneOrErr = false, msgKey = '', targetScopeId = activeScopeRef.current) => {
+            if (!msg && !msgKey) return;
+            if (targetScopeId !== activeScopeRef.current) return;
+            const tone = toneOrErr === true ? 'err' : (toneOrErr === 'warn' || toneOrErr === 'err' ? toneOrErr : 'info');
+            if (noticeTimerRef.current) {
+              clearTimeout(noticeTimerRef.current);
+              noticeTimerRef.current = null;
+            }
+            setNoticeState({ scopeId: targetScopeId, msg: msg || '', key: msgKey || '', tone });
+            // Keep error notices visible until explicitly dismissed or session switches.
+            if (tone !== 'err') {
+              noticeTimerRef.current = setTimeout(() => {
+                setNoticeState((prev) => (prev.scopeId === targetScopeId ? { scopeId: targetScopeId, msg: '', key: '', tone: 'info' } : prev));
+                noticeTimerRef.current = null;
+              }, 3500);
+            }
+          }, []);
+
+          const cancelConfirm = useCallback(() => {
+            if (confirmTimerRef.current) {
+              clearTimeout(confirmTimerRef.current);
+              confirmTimerRef.current = null;
+            }
+            setConfirmAction(null);
+          }, []);
+
+          const armOrRunConfirm = useCallback((kind, onConfirmed, timeoutMs = 6000) => {
             if (confirmAction === kind) {
               if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
               confirmTimerRef.current = null;
@@ -2201,42 +3591,58 @@ window.__ModuleLoader__.load({
             confirmTimerRef.current = setTimeout(() => {
               setConfirmAction((prev) => (prev === kind ? null : prev));
               confirmTimerRef.current = null;
-            }, 4000);
+            }, timeoutMs);
           }, [confirmAction]);
 
           const refresh = useCallback(() => bridgeStore.refresh(), []);
 
           const runAction = useCallback(async (fn, formatFeedback) => {
+            const callScopeId = activeScopeRef.current;
             const face = readFace(ctx);
             if (!face) {
-              showNotice(t('bridgeNotReady'), 'err');
+              showNotice(t('bridgeNotReady'), 'err', 'bridgeNotReady', callScopeId);
               return null;
             }
             setBusy(true);
             try {
               const res = unwrapRemote(await fn(face));
               if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) {
-                publishBridgeState(res);
+                // Recovery text belongs only to the requesting dock. Keep it
+                // out of the shared state broadcast to every mounted session.
+                if (res.cdpAction?.status === 'reply_preview') {
+                  const { cdpAction, ...snapshot } = res;
+                  publishBridgeState(snapshot);
+                } else publishBridgeState(res);
               } else {
                 await bridgeStore.refresh();
               }
+              if (activeScopeRef.current !== callScopeId) return res;
+              const activeLang = readActiveLang();
               let feedback = null;
               if (typeof formatFeedback === 'function') {
-                feedback = formatFeedback(res, t);
+                feedback = formatFeedback(res, t, activeLang);
               } else if (res && res.cdpAction) {
-                feedback = formatCdpFeedback(res, t, formatFeedback);
+                feedback = formatCdpFeedback(res, t, formatFeedback, activeLang);
               } else if (typeof formatFeedback === 'string' && formatFeedback) {
                 feedback = { msg: formatFeedback, tone: 'info' };
               }
               if (feedback) {
-                if (typeof feedback === 'string') showNotice(feedback, 'info');
+                if (typeof feedback === 'string') showNotice(feedback, 'info', '', callScopeId);
                 else if (feedback.msg) {
-                  showNotice(feedback.msg, feedback.isErr ? 'err' : (feedback.isWarn ? 'warn' : (feedback.tone || 'info')));
+                  showNotice(feedback.msg, feedback.isErr ? 'err' : (feedback.isWarn ? 'warn' : (feedback.tone || 'info')), '', callScopeId);
                 }
               }
               return res;
             } catch (err) {
-              showNotice((err && err.message) || t('actionFailed'), 'err');
+              if (activeScopeRef.current !== callScopeId) return null;
+              const activeLang = readActiveLang();
+              const errKey = resolveSyncErrorKey(err && err.code)
+                || resolveSyncErrorKey(err && err.status)
+                || resolveSyncErrorKey(err && err.message ? String(err.message) : '');
+              const safeErr = errKey
+                ? t(errKey)
+                : pickLocalizedSyncMessage(err && err.message ? String(err.message) : '', activeLang);
+              showNotice(safeErr || t('actionFailed'), 'err', errKey || (!safeErr ? 'actionFailed' : ''), callScopeId);
               return null;
             } finally {
               setBusy(false);
@@ -2284,11 +3690,15 @@ window.__ModuleLoader__.load({
             }
           }, [editingAlias, cancelRename, showNotice, t]);
 
+          const isCurrentNotice = noticeState.scopeId === scopeId;
+          const resolvedNotice = isCurrentNotice ? (noticeState.key ? t(noticeState.key) : noticeState.msg) : '';
+          const noticeTone = isCurrentNotice ? noticeState.tone : 'info';
           return {
             t,
+            lang: readActiveLang(),
             state,
             busy,
-            notice,
+            notice: resolvedNotice,
             noticeTone,
             noticeIsErr: noticeTone === 'err',
             confirmAction,
@@ -2299,6 +3709,8 @@ window.__ModuleLoader__.load({
             setEditingError,
             composingRef,
             showNotice,
+            dismissNotice,
+            cancelConfirm,
             armOrRunConfirm,
             refresh,
             runAction,
@@ -2315,14 +3727,189 @@ window.__ModuleLoader__.load({
           );
         }
 
-        function renderNoticeBar(ctrl) {
-          if (!ctrl.notice) return null;
-          const cls = ctrl.noticeTone === 'err' ? ' err' : (ctrl.noticeTone === 'warn' ? ' warn' : '');
+        function NoticeStrip({ notice, tone = 'info', onDismiss = null, t, variant = 'inline' }) {
+          if (!notice) return null;
+          const isErr = tone === 'err';
+          const isWarn = tone === 'warn';
+          const toneCls = isErr ? ' err' : (isWarn ? ' warn' : '');
+          const dismissBtn = (isErr && typeof onDismiss === 'function')
+            ? h('button', {
+                className: 'lmcp-notice-dismiss',
+                type: 'button',
+                'aria-label': t('dismissNotice'),
+                onClick: onDismiss,
+              }, '×')
+            : null;
+          if (variant === 'bar') {
+            return h('div', {
+              className: `lmcp-config-notice-bar${toneCls}`,
+              role: isErr ? 'alert' : 'status',
+              'aria-live': isErr ? 'assertive' : 'polite',
+            }, h('span', null, notice), dismissBtn);
+          }
           return h('div', {
-            className: `lmcp-config-notice-bar${cls}`,
-            role: 'status',
-            'aria-live': 'polite',
-          }, ctrl.notice);
+            className: `lmcp-dock-inline-strip lmcp-collapsed-notice${toneCls}`,
+            role: isErr ? 'alert' : 'status',
+            'aria-live': isErr ? 'assertive' : 'polite',
+          },
+            h('div', { className: 'lmcp-dock-left' },
+              h('span', { className: `lmcp-dot ${isErr ? 'err' : (isWarn ? 'warn' : 'accent')}`, 'aria-hidden': true }),
+              h('span', { className: 'lmcp-meta', title: notice }, notice)
+            ),
+            dismissBtn ? h('div', { className: 'lmcp-dock-right' }, dismissBtn) : null
+          );
+        }
+
+        function renderNoticeBar(ctrl) {
+          return h(NoticeStrip, {
+            notice: ctrl.notice,
+            tone: ctrl.noticeTone,
+            onDismiss: ctrl.dismissNotice,
+            t: ctrl.t,
+            variant: 'bar',
+          });
+        }
+
+        function ConnectorStatusBadge({ status, mentionName, t }) {
+          const view = getConnectorStatusView(status, mentionName, t);
+          return h('span', { className: `lmcp-badge ${view.badgeCls}`, 'data-connector-status': status },
+            view.text
+          );
+        }
+
+        function ConnectorGuidanceStrip({ status, mentionName, t, canOpenSettings = false, onOpenSettings = null }) {
+          if (status === 'ok') return null;
+          const isFailed = status === 'failed';
+          const tone = isFailed ? 'err' : 'info';
+          const text = t(isFailed ? 'connectorGuideFailed' : 'connectorGuideUnknown', { name: mentionName || 'LocalMCP' });
+          return h('div', {
+            className: `lmcp-sync-callout ${tone}`,
+            role: isFailed ? 'alert' : 'status',
+            'data-connector-guide': status,
+          },
+            h('div', { className: 'lmcp-sync-callout-head' },
+              h('span', { className: `lmcp-dot ${isFailed ? 'err' : 'warn'}`, 'aria-hidden': true }),
+              h('span', { className: 'lmcp-sync-callout-title' }, getConnectorStatusView(status, mentionName, t).text)
+            ),
+            h('div', { className: 'lmcp-sync-callout-desc' }, text),
+            canOpenSettings && typeof onOpenSettings === 'function'
+              ? h('div', { className: 'lmcp-diverge-actions' },
+                  h('button', {
+                    className: 'lmcp-btn',
+                    type: 'button',
+                    onClick: onOpenSettings,
+                  }, t('connectorOpenSetup'))
+                )
+              : null
+          );
+        }
+
+        function AuxRoutingFallbackNotice({ auxState, t }) {
+          if (!auxState || !auxState.isFallback || !auxState.configuredLabel) return null;
+          const text = auxState.effectiveLabel
+            ? t('auxEffectiveFallback', { configured: auxState.configuredLabel, effective: auxState.effectiveLabel })
+            : t('auxEffectiveUnavailable', { configured: auxState.configuredLabel });
+          return h('div', { className: 'lmcp-aux-fallback-note', role: 'status', 'data-aux-fallback': auxState.effectiveLabel ? 'fallback' : 'none' },
+            text
+          );
+        }
+
+        function ModelSelectionSummary({ selectedModel, isGeminiModel, models, modelCheck, t }) {
+          if (!isGeminiModel && (!Array.isArray(models) || models.length === 0)) return null;
+          const actualWebModel = findUniqueSelectedWebModel(models);
+          const dshEffortKey = (selectedModel && selectedModel.reasoningEffort && Object.prototype.hasOwnProperty.call(REASONING_EFFORT_LABEL_KEYS, selectedModel.reasoningEffort))
+            ? REASONING_EFFORT_LABEL_KEYS[selectedModel.reasoningEffort]
+            : '';
+          const dshLabel = selectedModel && isGeminiModel
+            ? `${selectedModel.model ? selectedModel.model.replace(/^web:/, '') : t('followWebLabel')}${dshEffortKey ? ` · ${t(dshEffortKey)}` : ''}`
+            : '';
+          const actualEffortKey = actualWebModel ? getSelectedModelReasoningKey(actualWebModel) : '';
+          const actualLabel = actualWebModel
+            ? `${actualWebModel.label}${actualEffortKey ? ` · ${t(actualEffortKey)}` : ''}`
+            : t('modelWebUnverified');
+          const needsVerifyTag = Boolean(
+            actualWebModel
+            && modelCheck
+            && (modelCheck.status === 'checking' || modelCheck.status === 'busy' || modelCheck.status === 'unverified')
+          );
+          return h('div', { className: 'lmcp-model-summary', 'data-model-summary': 'true' },
+            dshLabel
+              ? h('div', { className: 'lmcp-model-summary-item' },
+                  h('span', { className: 'lmcp-model-summary-label' }, t('modelDshSelection')),
+                  h('span', { className: 'lmcp-model-summary-value', 'data-dsh-selection': dshLabel }, dshLabel)
+                )
+              : null,
+            h('div', { className: 'lmcp-model-summary-item' },
+              h('span', { className: 'lmcp-model-summary-label' }, t('modelWebActual')),
+              h('span', { className: 'lmcp-model-summary-value', 'data-web-actual': actualWebModel ? actualLabel : 'unverified' }, actualLabel),
+              needsVerifyTag ? h('span', { className: 'lmcp-badge warn' }, t('modelWebUnverifiedTag')) : null
+            )
+          );
+        }
+
+        function FailedFollowupCallout({
+          followup,
+          blockedByUnverified,
+          disabled,
+          t,
+          onFollowupAction,
+          confirmKey,
+          isConfirmArmed,
+          armOrRunConfirm,
+          cancelConfirm,
+        }) {
+          if (!followup) return null;
+          const armedDiscard = isConfirmArmed('discard_followup');
+          const summary = blockedByUnverified
+            ? t('followupPendingCounts', { inputs: followup.inputCount, images: followup.imageCount })
+            : getFailedFollowupSummary(followup, t);
+          return h('div', {
+            className: `lmcp-sync-callout ${followup.armed ? 'info' : 'warn'}`,
+            role: blockedByUnverified ? 'status' : 'alert',
+            'data-failed-followup': followup.id,
+          },
+            h('div', { className: 'lmcp-sync-callout-head' },
+              h('span', { className: `lmcp-dot ${followup.armed ? 'accent' : 'warn'}`, 'aria-hidden': true }),
+              h('span', { className: 'lmcp-sync-callout-title' }, t(blockedByUnverified ? 'followupPendingTitle' : 'followupTitle'))
+            ),
+            h('div', { className: 'lmcp-sync-callout-desc' }, summary),
+            h('div', { className: 'lmcp-sync-callout-detail' }, t('followupLifetime')),
+            followup.armed && !blockedByUnverified
+              ? h('div', { className: 'lmcp-sync-queued-note' }, t('followupArmedHint'))
+              : null,
+            blockedByUnverified
+              ? h('div', { className: 'lmcp-sync-callout-detail' }, t('followupVerifyFirstHint'))
+              : null,
+            h('div', { className: 'lmcp-diverge-actions' },
+              followup.armed
+                ? h('button', {
+                    className: 'lmcp-btn',
+                    type: 'button',
+                    disabled,
+                    onClick: () => onFollowupAction('disarm_followup'),
+                  }, t('followupBtnDisarm'))
+                : h('button', {
+                    className: 'lmcp-btn primary',
+                    type: 'button',
+                    disabled: disabled || blockedByUnverified,
+                    onClick: () => onFollowupAction('arm_followup'),
+                  }, t('followupBtnArm')),
+              h('button', {
+                className: `lmcp-btn ${armedDiscard ? 'danger-confirm' : 'ghost'}`,
+                type: 'button',
+                disabled,
+                onClick: () => armOrRunConfirm(confirmKey('discard_followup'), () => onFollowupAction('discard_followup')),
+              }, armedDiscard ? t('followupBtnDiscardConfirm') : t('followupBtnDiscard')),
+              armedDiscard
+                ? h('button', {
+                    className: 'lmcp-btn ghost',
+                    type: 'button',
+                    disabled,
+                    onClick: () => cancelConfirm(),
+                  }, t('cancel'))
+                : null
+            )
+          );
         }
 
         // Shared Sessions & Recent Tool Calls renderer (ZERO drift between Dock Tab 2 and Config Card 3).
@@ -2333,6 +3920,7 @@ window.__ModuleLoader__.load({
           const exposedCount = exposedSessions.length;
           const recentCalls = (state && Array.isArray(state.recentCalls)) ? state.recentCalls : [];
           const dormantCount = (state && Number.isFinite(Number(state.dormantCount))) ? Number(state.dormantCount) : 0;
+          const bindings = (state && state.cdp && state.cdp.bindings && typeof state.cdp.bindings === 'object') ? state.cdp.bindings : {};
 
           return h('div', { className: 'lmcp-section' },
             h('div', { className: 'lmcp-section-head' },
@@ -2357,17 +3945,30 @@ window.__ModuleLoader__.load({
                     const isHere = Boolean(currentSessionId && s.sessionId === currentSessionId);
                     const activeLabel = formatLastActive(s.lastActiveAt, t);
                     const tailMeta = [activeLabel || null, t('toolCount', { count: s.toolCount || 0 })].filter(Boolean).join(' · ');
+                    const b = bindings[s.sessionId] || null;
+                    const bSyncStatus = resolveBindingSyncStatus(b);
+                    const bSyncMeta = getSyncStatusMeta(bSyncStatus);
+                    const bDotCls = (bSyncMeta && bSyncMeta.tone === 'err')
+                      ? 'lmcp-dot err'
+                      : ((bSyncMeta && bSyncMeta.tone === 'warn')
+                        ? 'lmcp-dot warn'
+                        : ((bSyncMeta && bSyncMeta.transient) ? 'lmcp-dot pulse' : 'lmcp-dot ok'));
+                    const showSyncBadge = Boolean(bSyncMeta && bSyncStatus !== 'in_sync' && bSyncStatus !== 'unknown');
+                    const bBadgeCls = bSyncMeta
+                      ? (bSyncMeta.tone === 'err' ? ' err' : (bSyncMeta.tone === 'warn' ? ' warn' : (bSyncMeta.transient ? ' busy' : ' accent')))
+                      : '';
                     return h('div', {
                       key: s.sessionId,
                       className: `lmcp-sess-item${isHere ? ' is-current' : ''}`,
                     },
                       h('div', { className: 'lmcp-sess-main' },
-                        h('span', { className: 'lmcp-dot ok' }),
+                        h('span', { className: bDotCls }),
                         h('div', { className: 'lmcp-sess-text' },
                           h('div', { className: 'lmcp-sess-top' },
                             h('span', { className: 'lmcp-alias-chip', title: `dsh_session: ${s.alias}` }, s.alias),
                             s.shortId ? h('span', { className: 'lmcp-sid-tag', title: `Session ID: ${s.sessionId}` }, `#${s.shortId}`) : null,
                             isHere ? h('span', { className: 'lmcp-badge accent' }, t('badgeCurrent')) : null,
+                            showSyncBadge ? h('span', { className: `lmcp-badge${bBadgeCls}` }, t(bSyncMeta.labelKey)) : null,
                             s.remoteHost ? h('span', { className: 'lmcp-badge' }, t('badgeRemote', { host: s.remoteHost })) : null
                           ),
                           h('div', { className: 'lmcp-sess-sub', title: `${s.cwd || ''}${s.cwd ? ' · ' : ''}${s.sessionId}` },
@@ -2410,6 +4011,7 @@ window.__ModuleLoader__.load({
 
         function AdvancedSettingsDetails({ ctrl, state, cdpInfo }) {
           const t = ctrl.t;
+          const activeLang = ctrl.lang || 'en';
           const rtSettings = (cdpInfo && cdpInfo.runtimeSettings && typeof cdpInfo.runtimeSettings === 'object')
             ? cdpInfo.runtimeSettings
             : ((state && state.settings && typeof state.settings === 'object') ? state.settings : {});
@@ -2417,37 +4019,121 @@ window.__ModuleLoader__.load({
             ? cdpInfo.canEditPort
             : (rtSettings.canEditPort !== false);
           const currentPortVal = rtSettings.port ?? (state && state.port) ?? '';
+          const currentReplyTimeout = resolveTimeoutSetting(rtSettings, 'replyTimeoutMinutes', DEFAULT_REPLY_TIMEOUT_MINUTES);
+          const currentPostToolTimeout = resolveTimeoutSetting(rtSettings, 'postToolTimeoutMinutes', DEFAULT_POST_TOOL_TIMEOUT_MINUTES);
+          const effectiveProfileDir = (cdpInfo && typeof cdpInfo.profileDir === 'string') ? cdpInfo.profileDir.trim() : '';
+          const profileMigration = normalizeProfileMigration(cdpInfo && cdpInfo.profileMigration);
+          const isProfileDraftMigration = isProfileMigrationDraftStatus(profileMigration);
+          const isProfileMoving = Boolean(profileMigration && profileMigration.status === 'moving');
+          const originalProfileDir = String(rtSettings.chromeProfileDir || '');
+          const syncedProfileDir = resolveProfileInputValue(rtSettings, profileMigration);
+          const migrationKey = profileMigration
+            ? `${profileMigration.status}|${profileMigration.from}|${profileMigration.to}`
+            : '';
+          const prevMigrationKeyRef = useRef(migrationKey);
           const [draft, setDraft] = useState(() => ({
             cdpUrl: String(rtSettings.cdpUrl || ''),
             mcpMentionName: String(rtSettings.mcpMentionName || ''),
             port: String(currentPortVal),
             chromeBin: String(rtSettings.chromeBin || ''),
-            chromeProfileDir: String(rtSettings.chromeProfileDir || ''),
+            replyTimeoutMinutes: String(currentReplyTimeout),
+            postToolTimeoutMinutes: String(currentPostToolTimeout),
           }));
-          const [dirty, setDirty] = useState(false);
+          const [profileDirDraft, setProfileDirDraft] = useState(() => syncedProfileDir);
+          const [otherDirty, setOtherDirty] = useState(false);
+          const [profileDirDirty, setProfileDirDirty] = useState(false);
+          const [fieldErrors, setFieldErrors] = useState({});
 
           useEffect(() => {
-            if (dirty) return;
+            if (otherDirty) return;
             setDraft({
               cdpUrl: String(rtSettings.cdpUrl || ''),
               mcpMentionName: String(rtSettings.mcpMentionName || ''),
               port: String(currentPortVal),
               chromeBin: String(rtSettings.chromeBin || ''),
-              chromeProfileDir: String(rtSettings.chromeProfileDir || ''),
+              replyTimeoutMinutes: String(currentReplyTimeout),
+              postToolTimeoutMinutes: String(currentPostToolTimeout),
             });
-          }, [dirty, rtSettings.cdpUrl, rtSettings.mcpMentionName, currentPortVal, rtSettings.chromeBin, rtSettings.chromeProfileDir]);
+            setFieldErrors({});
+          }, [
+            otherDirty,
+            rtSettings.cdpUrl,
+            rtSettings.mcpMentionName,
+            currentPortVal,
+            rtSettings.chromeBin,
+            currentReplyTimeout,
+            currentPostToolTimeout,
+          ]);
+
+          useEffect(() => {
+            const prevKey = prevMigrationKeyRef.current;
+            prevMigrationKeyRef.current = migrationKey;
+            const transitioned = prevKey !== migrationKey;
+            if (
+              transitioned
+              && profileMigration
+              && (profileMigration.status === 'moving'
+                || profileMigration.status === 'moved'
+                || profileMigration.status === 'cleanup_pending')
+            ) {
+              setProfileDirDirty(false);
+              setProfileDirDraft(syncedProfileDir);
+              return;
+            }
+            if (!profileDirDirty || isProfileMoving) {
+              setProfileDirDraft(syncedProfileDir);
+              if (isProfileMoving && profileDirDirty) setProfileDirDirty(false);
+            }
+          }, [migrationKey, profileDirDirty, isProfileMoving, syncedProfileDir]);
 
           const updateField = (key, val) => {
-            setDirty(true);
+            if (key === 'chromeProfileDir') {
+              setProfileDirDirty(true);
+              setProfileDirDraft(val);
+              return;
+            }
+            setOtherDirty(true);
             setDraft((prev) => ({ ...prev, [key]: val }));
+            setFieldErrors((prev) => {
+              if (!prev || !prev[key]) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+          };
+
+          const runProfileOnlyUpdate = async (nextDir, targetTo) => {
+            const payload = { chromeProfileDir: nextDir };
+            if (targetTo) payload.profileMigrationTarget = targetTo;
+            const res = await ctrl.runAction(
+              (f) => f.updateSettings(payload),
+              (r, tr, lang) => formatCdpFeedback(r, tr, tr('settingsSaved'), lang)
+            );
+            if (res) setProfileDirDirty(false);
           };
 
           const handleSave = async () => {
+            const parsedReply = parseTimeoutMinutes(draft.replyTimeoutMinutes);
+            const parsedPostTool = parseTimeoutMinutes(draft.postToolTimeoutMinutes);
+            const nextErrors = {};
+            if (parsedReply === null) nextErrors.replyTimeoutMinutes = 'advTimeoutInvalid';
+            if (parsedPostTool === null) nextErrors.postToolTimeoutMinutes = 'advTimeoutInvalid';
+            if (Object.keys(nextErrors).length > 0) {
+              setFieldErrors(nextErrors);
+              ctrl.showNotice(t('advTimeoutInvalid'), 'err', 'advTimeoutInvalid');
+              return;
+            }
+            setFieldErrors({});
+            const nextProfileDir = (isProfileMoving || !profileDirDirty)
+              ? syncedProfileDir
+              : profileDirDraft.trim();
             const payload = {
               cdpUrl: draft.cdpUrl.trim(),
               mcpMentionName: draft.mcpMentionName.trim(),
               chromeBin: draft.chromeBin.trim(),
-              chromeProfileDir: draft.chromeProfileDir.trim(),
+              chromeProfileDir: nextProfileDir,
+              replyTimeoutMinutes: parsedReply,
+              postToolTimeoutMinutes: parsedPostTool,
             };
             if (canEditPort && draft.port.trim()) {
               const parsedPort = Number(draft.port.trim());
@@ -2460,12 +4146,117 @@ window.__ModuleLoader__.load({
                 payload.port = parsedPort;
               }
             }
-            const res = await ctrl.runAction((f) => f.updateSettings(payload), (r, tr) => formatCdpFeedback(r, tr, tr('settingsSaved')));
-            if (res) setDirty(false);
+            const res = await ctrl.runAction((f) => f.updateSettings(payload), (r, tr, lang) => formatCdpFeedback(r, tr, tr('settingsSaved'), lang));
+            if (res) {
+              setOtherDirty(false);
+              setProfileDirDirty(false);
+            }
           };
 
+          const profileInputValue = (isProfileMoving || !profileDirDirty)
+            ? syncedProfileDir
+            : profileDirDraft;
+          const profilePlaceholder = (isProfileDraftMigration && profileMigration && profileMigration.requested === '')
+            ? t('advProfileDirDefaultTag')
+            : t('advProfileDirHint');
+          let summaryBadge = null;
+          let migrationPanel = null;
+          if (profileMigration) {
+            const st = profileMigration.status;
+            const skippedText = formatSkippedBytes(profileMigration.skippedBytes);
+            const safeError = (st === 'failed' || st === 'cleanup_pending')
+              ? formatProfileMigrationError(profileMigration.error, st, activeLang, t)
+              : '';
+            let toneCls = 'is-info';
+            let titleText = '';
+            let hintText = '';
+            if (st === 'pending') {
+              toneCls = 'is-warn';
+              titleText = t('advProfileMigrationPending');
+              summaryBadge = { tone: 'warn', label: t('advProfileSummaryPending') };
+            } else if (st === 'moving') {
+              toneCls = 'is-info';
+              titleText = t('advProfileMigrationMoving');
+              hintText = t('advProfileMigrationMovingLocked');
+              summaryBadge = { tone: 'info', label: t('advProfileSummaryMoving') };
+            } else if (st === 'failed') {
+              toneCls = 'is-err';
+              titleText = t('advProfileMigrationFailed');
+              summaryBadge = { tone: 'err', label: t('advProfileSummaryFailed') };
+            } else if (st === 'moved') {
+              toneCls = 'is-ok';
+              titleText = t('advProfileMigrationMoved');
+            } else if (st === 'cleanup_pending') {
+              toneCls = 'is-warn';
+              titleText = t('advProfileMigrationCleanupPending');
+              summaryBadge = { tone: 'warn', label: t('advProfileSummaryCleanup') };
+            }
+            const targetDisplay = profileMigration.to
+              ? (isProfileDraftMigration && profileMigration.requested === ''
+                ? `${profileMigration.to} (${t('advProfileDirDefaultTag')})`
+                : profileMigration.to)
+              : (isProfileDraftMigration && profileMigration.requested === '' ? t('advProfileDirDefaultTag') : '');
+            const showTargetRow = isProfileDraftMigration
+              ? Boolean(targetDisplay)
+              : Boolean(profileMigration.to && profileMigration.to !== effectiveProfileDir);
+            const showRemainingRow = st === 'cleanup_pending' && Boolean(profileMigration.remaining);
+            const showSourceRow = Boolean(
+              profileMigration.from
+              && profileMigration.from !== effectiveProfileDir
+              && !(showRemainingRow && profileMigration.remaining === profileMigration.from)
+            );
+            migrationPanel = h('div', {
+              className: `lmcp-profile-migration ${toneCls}`,
+              role: 'status',
+              'data-profile-migration-status': st,
+            },
+              h('span', { className: 'lmcp-profile-migration-title' }, titleText),
+              showSourceRow ? h('div', { className: 'lmcp-profile-path-row' },
+                h('span', { className: 'lmcp-profile-path-label' }, t('advProfileDirSource')),
+                h('code', { className: 'lmcp-profile-path' }, profileMigration.from)
+              ) : null,
+              showRemainingRow ? h('div', { className: 'lmcp-profile-path-row' },
+                h('span', { className: 'lmcp-profile-path-label' }, t('advProfileDirRemaining')),
+                h('code', { className: 'lmcp-profile-path' }, profileMigration.remaining)
+              ) : null,
+              showTargetRow ? h('div', { className: 'lmcp-profile-path-row' },
+                h('span', { className: 'lmcp-profile-path-label' }, t('advProfileDirTarget')),
+                h('code', { className: 'lmcp-profile-path' }, targetDisplay)
+              ) : null,
+              safeError ? h('div', { className: 'lmcp-profile-migration-error' },
+                `${t('advProfileMigrationErrorLabel')} ${safeError}`
+              ) : null,
+              st === 'moved' && skippedText
+                ? h('span', { className: 'lmcp-profile-migration-note' },
+                  t('advProfileMigrationSkippedDetail', { size: skippedText })
+                )
+                : null,
+              hintText ? h('span', { className: 'lmcp-profile-migration-note' }, hintText) : null,
+              (st === 'pending' || st === 'failed') ? h('div', { className: 'lmcp-profile-migration-actions' },
+                st === 'failed' ? h('button', {
+                  className: 'lmcp-btn primary',
+                  type: 'button',
+                  disabled: ctrl.busy,
+                  onClick: () => runProfileOnlyUpdate(profileMigration.requested, profileMigration.to),
+                }, t('advProfileActionRetry')) : null,
+                h('button', {
+                  className: 'lmcp-btn',
+                  type: 'button',
+                  disabled: ctrl.busy,
+                  onClick: () => runProfileOnlyUpdate(originalProfileDir, profileMigration.to),
+                }, t('advProfileActionCancel'))
+              ) : null
+            );
+          }
+
           return h('details', { className: 'lmcp-advanced' },
-            h('summary', { className: 'lmcp-advanced-summary' }, t('advancedTitle')),
+            h('summary', { className: 'lmcp-advanced-summary' },
+              h('span', null, t('advancedTitle')),
+              summaryBadge ? h('span', {
+                className: `lmcp-adv-status-tag is-${summaryBadge.tone}`,
+                'data-profile-migration-summary': profileMigration.status,
+              }, summaryBadge.label) : null
+            ),
             h('div', { className: 'lmcp-advanced-body' },
               h('div', { className: 'lmcp-tip' }, t('advancedDesc')),
               h('div', { className: 'lmcp-field-grid' },
@@ -2515,16 +4306,62 @@ window.__ModuleLoader__.load({
                     onChange: (e) => updateField('chromeBin', e.target.value),
                   })
                 ),
-                h('label', { className: 'lmcp-field' },
-                  h('span', { className: 'lmcp-field-label' }, t('advProfileDir')),
+                h('div', { className: 'lmcp-field lmcp-field-wide' },
+                  h('label', { className: 'lmcp-field-label', htmlFor: 'lmcp-chrome-profile-dir' }, t('advProfileDir')),
                   h('input', {
+                    id: 'lmcp-chrome-profile-dir',
                     className: 'lmcp-text-input',
                     type: 'text',
-                    value: draft.chromeProfileDir,
-                    placeholder: (cdpInfo && cdpInfo.profileDir) ? cdpInfo.profileDir : t('advProfileDirHint'),
-                    disabled: ctrl.busy,
+                    'aria-label': t('advProfileDir'),
+                    value: profileInputValue,
+                    placeholder: profilePlaceholder,
+                    disabled: ctrl.busy || isProfileMoving,
                     onChange: (e) => updateField('chromeProfileDir', e.target.value),
-                  })
+                  }),
+                  h('span', { className: 'lmcp-field-hint' }, t('advProfileDirHint')),
+                  (effectiveProfileDir || migrationPanel) ? h('div', { className: 'lmcp-profile-meta' },
+                    effectiveProfileDir ? h('div', { className: 'lmcp-profile-path-row' },
+                      h('span', { className: 'lmcp-profile-path-label' }, t('advProfileDirActive')),
+                      h('code', { className: 'lmcp-profile-path' }, effectiveProfileDir)
+                    ) : null,
+                    migrationPanel
+                  ) : null
+                ),
+                h('label', { className: 'lmcp-field' },
+                  h('span', { className: 'lmcp-field-label' }, t('advReplyTimeout')),
+                  h('input', {
+                    className: 'lmcp-text-input',
+                    type: 'number',
+                    min: MIN_TIMEOUT_MINUTES,
+                    max: MAX_TIMEOUT_MINUTES,
+                    step: 1,
+                    inputMode: 'numeric',
+                    'aria-label': t('advReplyTimeout'),
+                    'aria-invalid': fieldErrors.replyTimeoutMinutes ? 'true' : undefined,
+                    value: draft.replyTimeoutMinutes,
+                    disabled: ctrl.busy,
+                    onChange: (e) => updateField('replyTimeoutMinutes', e.target.value),
+                  }),
+                  h('span', { className: fieldErrors.replyTimeoutMinutes ? 'lmcp-field-error' : 'lmcp-field-hint' },
+                    fieldErrors.replyTimeoutMinutes ? t(fieldErrors.replyTimeoutMinutes) : t('advReplyTimeoutHint'))
+                ),
+                h('label', { className: 'lmcp-field' },
+                  h('span', { className: 'lmcp-field-label' }, t('advPostToolTimeout')),
+                  h('input', {
+                    className: 'lmcp-text-input',
+                    type: 'number',
+                    min: MIN_TIMEOUT_MINUTES,
+                    max: MAX_TIMEOUT_MINUTES,
+                    step: 1,
+                    inputMode: 'numeric',
+                    'aria-label': t('advPostToolTimeout'),
+                    'aria-invalid': fieldErrors.postToolTimeoutMinutes ? 'true' : undefined,
+                    value: draft.postToolTimeoutMinutes,
+                    disabled: ctrl.busy,
+                    onChange: (e) => updateField('postToolTimeoutMinutes', e.target.value),
+                  }),
+                  h('span', { className: fieldErrors.postToolTimeoutMinutes ? 'lmcp-field-error' : 'lmcp-field-hint' },
+                    fieldErrors.postToolTimeoutMinutes ? t(fieldErrors.postToolTimeoutMinutes) : t('advPostToolTimeoutHint'))
                 )
               ),
               h('div', { className: 'lmcp-dock-right' },
@@ -2543,11 +4380,19 @@ window.__ModuleLoader__.load({
           const t = ctrl.t;
           const state = ctrl.state;
           const cdpInfo = (state && state.cdp && typeof state.cdp === 'object') ? state.cdp : null;
+          const rtSettings = (cdpInfo && cdpInfo.runtimeSettings && typeof cdpInfo.runtimeSettings === 'object')
+            ? cdpInfo.runtimeSettings
+            : ((state && state.settings && typeof state.settings === 'object') ? state.settings : {});
+          const mentionName = (typeof rtSettings.mcpMentionName === 'string' && rtSettings.mcpMentionName.trim())
+            ? rtSettings.mcpMentionName.trim()
+            : 'LocalMCP';
+          const connectorStatus = normalizeConnectorStatus(cdpInfo && cdpInfo.connectorStatus);
           const auxRouting = (cdpInfo && cdpInfo.auxRouting && typeof cdpInfo.auxRouting === 'object')
             ? cdpInfo.auxRouting
             : { mode: 'auto', provider: '', model: '' };
           const availableAuxModels = (cdpInfo && Array.isArray(cdpInfo.availableAuxModels)) ? cdpInfo.availableAuxModels : [];
           const autoAuxTarget = (cdpInfo && cdpInfo.autoAuxTarget) || '';
+          const auxState = resolveAuxModelState(auxRouting, availableAuxModels, cdpInfo && cdpInfo.auxEffectiveTarget, autoAuxTarget);
           const mcpUrl = (state && state.url) || 'http://127.0.0.1:19876/mcp';
           const mcpListening = Boolean(state && state.listening);
 
@@ -2595,7 +4440,8 @@ window.__ModuleLoader__.load({
             h('div', { className: 'lmcp-setting-row' },
               h('div', { className: 'lmcp-setting-label' },
                 h('span', { className: 'lmcp-setting-name' }, t('auxTitle')),
-                h('span', { className: 'lmcp-meta' }, t('auxDesc'))
+                h('span', { className: 'lmcp-meta' }, t('auxDesc')),
+                h(AuxRoutingFallbackNotice, { auxState, t })
               ),
               h('div', { className: 'lmcp-aux-controls' },
                 h('select', {
@@ -2605,21 +4451,25 @@ window.__ModuleLoader__.load({
                   'aria-label': t('auxAria'),
                   onChange: (e) => handleAuxModeChange(e.target.value),
                 },
-                  h('option', { value: 'auto' }, autoAuxTarget ? t('auxAutoTarget', { target: autoAuxTarget }) : t('auxAuto')),
+                  h('option', { value: 'auto' }, auxState.autoLabel ? t('auxAutoTarget', { target: auxState.autoLabel }) : t('auxAuto')),
                   h('option', { value: 'model', disabled: availableAuxModels.length === 0 }, t('auxModelOption')),
                   h('option', { value: 'tab' }, t('auxTab')),
                   h('option', { value: 'off' }, t('auxOff'))
                 ),
-                auxRouting.mode === 'model' && availableAuxModels.length > 0
+                auxRouting.mode === 'model' && (availableAuxModels.length > 0 || auxState.isMissing)
                   ? h('select', {
                       className: 'lmcp-select',
-                      value: (auxRouting.provider && auxRouting.model)
-                        ? `${auxRouting.provider}::${auxRouting.model}`
-                        : `${availableAuxModels[0].provider}::${availableAuxModels[0].model}`,
+                      value: auxState.configuredKey
+                        || (availableAuxModels[0] ? `${availableAuxModels[0].provider}::${availableAuxModels[0].model}` : ''),
                       disabled: ctrl.busy,
                       'aria-label': t('auxModelAria'),
                       onChange: (e) => handleAuxModelChange(e.target.value),
                     },
+                      auxState.isMissing
+                        ? h('option', { key: auxState.configuredKey, value: auxState.configuredKey, disabled: true },
+                            t('auxModelMissingOption', { target: auxState.configuredLabel })
+                          )
+                        : null,
                       availableAuxModels.map((m) => h('option', {
                         key: `${m.provider}::${m.model}`,
                         value: `${m.provider}::${m.model}`,
@@ -2636,7 +4486,9 @@ window.__ModuleLoader__.load({
                     ? h('span', { className: `lmcp-badge ${mcpListening ? 'ok' : 'warn'}` },
                         mcpListening ? t('mcpStatusOnline', { port: state.port, count: state.toolCount || 0 }) : t('mcpStatusOffline')
                       )
-                    : null
+                    : null,
+                  ' ',
+                  state ? h(ConnectorStatusBadge, { status: connectorStatus, mentionName, t }) : null
                 ),
                 h('span', { className: 'lmcp-mono', title: mcpUrl }, mcpUrl),
                 h('span', { className: 'lmcp-meta', title: t('bridgeConnectorHint') }, t('bridgeConnectorHint'))
@@ -2695,11 +4547,38 @@ window.__ModuleLoader__.load({
           const browserStatus = (cdpInfo && cdpInfo.browserStatus) || 'disconnected';
           const browserConnected = browserStatus === 'connected' || browserStatus === 'busy';
           const browserBusy = browserStatus === 'busy';
+          const browserInfo = (cdpInfo && cdpInfo.browserInfo && typeof cdpInfo.browserInfo === 'object') ? cdpInfo.browserInfo : null;
+          const activeTurnSessionIds = Array.isArray(browserInfo && browserInfo.activeTurnSessionIds)
+            ? browserInfo.activeTurnSessionIds.map((id) => String(id))
+            : [];
+          const browserBusyHere = Boolean(currentSessionId && activeTurnSessionIds.includes(String(currentSessionId)));
           const browserNeedsLogin = browserStatus === 'needs_login';
           const models = (cdpInfo && Array.isArray(cdpInfo.models)) ? cdpInfo.models : [];
           const modelCount = (cdpInfo && typeof cdpInfo.modelCount === 'number') ? cdpInfo.modelCount : models.length;
-          const isDivergedHere = Boolean(myBinding && myBinding.diverged);
+          const syncStatus = resolveBindingSyncStatus(myBinding);
+          const syncMeta = getSyncStatusMeta(syncStatus);
+          const isDivergedHere = syncStatus === 'diverged';
+          const isSyncBusy = Boolean(syncMeta && syncMeta.transient);
+          const isSyncAttention = Boolean(syncMeta && syncMeta.attention);
+          const syncToken = (myBinding && typeof myBinding.syncToken === 'string' && myBinding.syncToken.trim())
+            ? myBinding.syncToken.trim()
+            : '';
+          const queuedInput = Boolean(myBinding && myBinding.queuedInput);
+          const revisionCount = (myBinding && Number.isFinite(Number(myBinding.revisionCount)))
+            ? Math.max(0, Math.floor(Number(myBinding.revisionCount)))
+            : 0;
+          const rawSyncMessage = (myBinding && typeof myBinding.syncMessage === 'string') ? myBinding.syncMessage : '';
           const divergenceInfo = (myBinding && myBinding.divergence) || null;
+          const responseWait = normalizeResponseWait(myBinding && myBinding.responseWait);
+          const canRecoverReply = Boolean(myBinding && myBinding.canRecoverReply);
+          const failedFollowup = normalizeFailedFollowup(myBinding && myBinding.failedFollowup);
+          const rtSettings = (cdpInfo && cdpInfo.runtimeSettings && typeof cdpInfo.runtimeSettings === 'object')
+            ? cdpInfo.runtimeSettings
+            : ((state && state.settings && typeof state.settings === 'object') ? state.settings : {});
+          const mentionName = (typeof rtSettings.mcpMentionName === 'string' && rtSettings.mcpMentionName.trim())
+            ? rtSettings.mcpMentionName.trim()
+            : 'LocalMCP';
+          const connectorStatus = normalizeConnectorStatus(cdpInfo && cdpInfo.connectorStatus);
           const pendingImageCount = (cdpInfo && cdpInfo.pendingImageCounts && currentSessionId)
             ? Number(cdpInfo.pendingImageCounts[currentSessionId] || 0)
             : 0;
@@ -2714,11 +4593,25 @@ window.__ModuleLoader__.load({
             browserStatus,
             browserConnected,
             browserBusy,
+            browserBusyHere,
             browserNeedsLogin,
             models,
             modelCount,
+            syncStatus,
+            syncMeta,
+            isSyncBusy,
+            isSyncAttention,
+            syncToken,
+            queuedInput,
+            revisionCount,
+            rawSyncMessage,
             isDivergedHere,
             divergenceInfo,
+            responseWait,
+            canRecoverReply,
+            failedFollowup,
+            mentionName,
+            connectorStatus,
             pendingImageCount,
           };
         }
@@ -2735,18 +4628,30 @@ window.__ModuleLoader__.load({
 
           const info = deriveCdpStatus(state, currentSessionId);
 
-          // Strict per-session dot priority: Amber > Pulsing Blue > Green > None.
+          // Strict per-session dot priority: Red (unavailable) > Amber (conflicts/recovery/login) > Pulsing Blue (busy/transient) > Accent (web_ahead) > Green > None.
           let dotCls = '';
           let statusText = '';
-          if (info.isDivergedHere) {
+          if (info.syncStatus === 'unavailable') {
+            dotCls = 'lmcp-header-dot err';
+            statusText = t('headerSyncUnavailable');
+          } else if (info.isSyncAttention) {
             dotCls = 'lmcp-header-dot warn';
-            statusText = t('headerDivergedStatus');
+            statusText = t((info.syncMeta && info.syncMeta.headerKey) || 'headerDivergedStatus');
           } else if (isGeminiModel && info.browserNeedsLogin) {
             dotCls = 'lmcp-header-dot warn';
             statusText = t('headerNeedsLoginStatus');
-          } else if (info.browserBusy && (info.isBoundHere || isGeminiModel)) {
+          } else if (info.isSyncBusy) {
+            dotCls = 'lmcp-header-dot busy';
+            statusText = t((info.syncMeta && info.syncMeta.headerKey) || 'headerBusyStatus');
+          } else if (info.responseWait) {
+            dotCls = 'lmcp-header-dot busy';
+            statusText = t(WAIT_STAGE_LABEL_KEYS[info.responseWait.stage] || 'waitStageWaiting');
+          } else if (info.browserBusyHere) {
             dotCls = 'lmcp-header-dot busy';
             statusText = t('headerBusyStatus');
+          } else if (info.syncStatus === 'web_ahead' && info.isBoundHere) {
+            dotCls = 'lmcp-header-dot accent';
+            statusText = t('headerSyncWebAhead');
           } else if (info.isBoundHere) {
             dotCls = 'lmcp-header-dot';
             statusText = isGeminiModel ? t('headerBoundStatus') : t('headerBoundNativeStatus');
@@ -2783,20 +4688,108 @@ window.__ModuleLoader__.load({
           );
         }
 
+        function ResponseWaitStrip({ wait, t, busy, onStop, className = 'lmcp-dock-inline-strip' }) {
+          const waitId = wait ? wait.id : '';
+          const startedAt = wait ? wait.startedAt : 0;
+          const waitKey = waitId ? `${waitId}:${startedAt}` : '';
+          const [nowMs, setNowMs] = useState(() => Date.now());
+          const prevKeyRef = useRef(waitKey);
+
+          useEffect(() => {
+            if (!waitId) {
+              prevKeyRef.current = '';
+              return undefined;
+            }
+            if (prevKeyRef.current !== waitKey) {
+              prevKeyRef.current = waitKey;
+              setNowMs(Date.now());
+            }
+            let active = true;
+            let timerId = null;
+            const scheduleTick = () => {
+              timerId = setTimeout(() => {
+                timerId = null;
+                if (!active) return;
+                setNowMs(Date.now());
+                scheduleTick();
+              }, 1000);
+            };
+            scheduleTick();
+            return () => {
+              active = false;
+              if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+              }
+            };
+          }, [waitId, waitKey]);
+
+          if (!wait) return null;
+          const stageLabel = t(WAIT_STAGE_LABEL_KEYS[wait.stage] || 'waitStageWaiting');
+          const elapsedText = formatWaitElapsed(startedAt, nowMs);
+          return h('div', { className, role: 'status', 'aria-live': 'polite' },
+            h('div', { className: 'lmcp-dock-left' },
+              h('span', { className: 'lmcp-dot pulse', 'aria-hidden': true }),
+              h('span', { className: 'lmcp-meta' }, stageLabel),
+              h('span', { className: 'lmcp-wait-elapsed' }, elapsedText)
+            ),
+            h('div', { className: 'lmcp-dock-right' },
+              h('button', {
+                className: 'lmcp-btn',
+                type: 'button',
+                disabled: busy,
+                title: t('waitStopTip'),
+                onClick: onStop,
+              }, t('waitStopAction'))
+            )
+          );
+        }
+
         // ---- Slot 2: Conversation Input Dock ----
         function BridgeDockWidgetInner(props) {
           const currentSessionId = props && props.sessionId ? String(props.sessionId) : '';
           const [dockOpen, setDockOpenForSession] = useDockOpen(currentSessionId);
           const [expanded, setExpanded] = useState(() => consumeDockExpandOnOpen(currentSessionId));
           const [activeTab, setActiveTab] = useState(() => consumeDockTabOnOpen(currentSessionId) || 'chat');
-          const isGeminiModel = isGeminiModelSelected(props);
+          const [replyPreview, setReplyPreview] = useState(null);
+          const modelSelection = readModelSelectionProjection(props);
+          const selectedModel = readActiveSelection(modelSelection);
+          const isGeminiModel = selectedModel?.provider === GEMINI_PROVIDER_ID;
           const isBlank = useIsBlankSession(props);
 
-          const tier = (dockOpen && expanded) ? 'fast' : (dockOpen ? 'normal' : 'slow');
-          const ctrl = useBridgeController(tier);
+          const tier = (dockOpen && expanded) ? 'fast' : ((dockOpen || isGeminiModel) ? 'normal' : 'slow');
+          const ctrl = useBridgeController(tier, { sessionId: currentSessionId });
           const t = ctrl.t;
           const state = ctrl.state;
           const info = deriveCdpStatus(state, currentSessionId);
+          const navAvailable = hasPluginNavigation();
+          const modelCheck = resolveMatchingModelCheck(info.cdpInfo, currentSessionId, selectedModel);
+          const modelCheckFeedback = formatModelCheckFeedback(modelCheck, t, ctrl.lang);
+          const modelSelectionKey = (selectedModel && selectedModel.provider === GEMINI_PROVIDER_ID && selectedModel.model)
+            ? `${selectedModel.provider}::${selectedModel.model}::${selectedModel.reasoningEffort}`
+            : '';
+          const lastSelectionRef = useRef({ initialized: false, sessionId: '', key: '' });
+
+          useEffect(() => {
+            const prev = lastSelectionRef.current;
+            if (!prev.initialized || prev.sessionId !== currentSessionId) {
+              lastSelectionRef.current = { initialized: true, sessionId: currentSessionId, key: modelSelectionKey };
+              return undefined;
+            }
+            if (prev.key === modelSelectionKey) return undefined;
+            lastSelectionRef.current = { initialized: true, sessionId: currentSessionId, key: modelSelectionKey };
+            if (!modelSelectionKey) return undefined;
+            const t1 = setTimeout(() => {
+              if (typeof document === 'undefined' || !document.hidden) ctrl.refresh();
+            }, 400);
+            const t2 = setTimeout(() => {
+              if (typeof document === 'undefined' || !document.hidden) ctrl.refresh();
+            }, 2000);
+            return () => {
+              clearTimeout(t1);
+              clearTimeout(t2);
+            };
+          }, [currentSessionId, modelSelectionKey, ctrl.refresh]);
 
           useEffect(() => {
             const wantTab = consumeDockTabOnOpen(currentSessionId);
@@ -2827,51 +4820,599 @@ window.__ModuleLoader__.load({
             if (!expanded) ctrl.cancelRename();
           }, [expanded, ctrl.cancelRename]);
 
-          // Blank new session: clean 1-line onboarding ONLY if Gemini model selected & disconnected/needs_login.
-          if (isBlank) {
-            if (!isGeminiModel || !state || (info.browserConnected && !info.browserNeedsLogin)) {
-              return null;
-            }
-            return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
-              h('div', { className: `lmcp-dock-card${info.browserNeedsLogin ? ' warn-strip' : ''}` },
-                renderProgressBar(ctrl.busy),
-                h('div', { className: 'lmcp-dock-inline-strip' },
-                  h('div', { className: 'lmcp-dock-left' },
-                    h('span', { className: `lmcp-dot ${info.browserNeedsLogin ? 'warn' : ''}` }),
-                    h('span', { className: 'lmcp-meta' }, t('blankOnboarding'))
-                  ),
-                  h('div', { className: 'lmcp-dock-right' },
-                    h('button', {
-                      className: info.browserNeedsLogin ? 'lmcp-status-chip warn' : 'lmcp-btn primary',
-                      type: 'button',
-                      disabled: ctrl.busy,
-                      onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
-                    }, info.browserNeedsLogin ? t('chipLoginLong') : t('launchBrowser'))
-                  )
-                )
-              )
-            );
-          }
+          // Safety: disarm any pending two-step confirmation when switching session, collapsing, or sync state changes.
+          useEffect(() => {
+            ctrl.cancelConfirm();
+          }, [currentSessionId, info.syncStatus, info.syncToken, info.failedFollowup ? info.failedFollowup.id : '', dockOpen, expanded, ctrl.cancelConfirm]);
 
-          // Active session collapsed: show slim divergence alert or pending-image strip when relevant.
-          if (!dockOpen) {
-            if (info.isDivergedHere) {
+          const bindingKey = info.myBinding
+            ? `${info.myBinding.chatUrl || ''}:${info.myBinding.alias || ''}`
+            : '';
+          const previewKey = JSON.stringify([currentSessionId, bindingKey, info.syncToken]);
+          const currentPreviewKey = useRef(previewKey);
+          currentPreviewKey.current = previewKey;
+          useEffect(() => {
+            setReplyPreview(null);
+          }, [currentSessionId, bindingKey, info.syncToken]);
+
+          const safeSyncDetail = pickLocalizedSyncMessage(info.rawSyncMessage, ctrl.lang);
+          const syncDisabled = ctrl.busy || info.isSyncBusy || info.browserBusyHere;
+          const isFirstDeliveryUnknown = !info.isBoundHere && info.syncStatus === 'delivery_unknown';
+          const isFirstDeliveryAttention = !info.isBoundHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted');
+          const canRecoverHere = Boolean(info.canRecoverReply && info.myBinding && currentSessionId);
+          const confirmKey = (kind) => `${currentSessionId || 'global'}:${info.syncStatus || 'none'}:${info.syncToken || 'notoken'}:${info.failedFollowup ? info.failedFollowup.id : 'nofollowup'}:${kind}`;
+          const isConfirmArmed = (kind) => ctrl.confirmAction === confirmKey(kind);
+
+          const handleSyncAction = async (mode) => {
+            if (!currentSessionId) return;
+            const payload = { sessionId: currentSessionId, mode };
+            if ((mode === 'merge' || mode === 'accept_revision' || mode === 'retry_delivery' || mode === 'rebind_fresh' || mode === 'dsh_wins' || mode === 'recover_reply') && info.syncToken) {
+              payload.syncToken = info.syncToken;
+            }
+            const res = await ctrl.runAction((f) => f.syncCdpSession(payload));
+            if (currentPreviewKey.current !== previewKey) return;
+            const action = res && res.cdpAction && typeof res.cdpAction === 'object' ? res.cdpAction : null;
+            if (action && action.kind === 'sync') {
+              if (action.status === 'reply_preview') {
+                const previewText = typeof action.replyText === 'string' ? action.replyText : '';
+                setReplyPreview({ key: previewKey, text: previewText, open: true });
+                if (!dockOpen) setDockOpenForSession(true, { expand: true, tab: 'chat' });
+              } else if (mode === 'recover_reply' || action.status === 'reply_recovered' || action.status === 'rebound_fresh' || action.status === 'dsh_wins') {
+                setReplyPreview(null);
+              }
+            }
+          };
+
+          const handleStopWaiting = () => {
+            if (!currentSessionId || !info.responseWait) return;
+            ctrl.runAction((f) => f.syncCdpSession({
+              sessionId: currentSessionId,
+              mode: 'stop_waiting',
+              waitId: info.responseWait.id,
+            }));
+          };
+
+          const handleFollowupAction = (mode) => {
+            if (!currentSessionId || !info.failedFollowup) return;
+            ctrl.runAction((f) => f.syncCdpSession({
+              sessionId: currentSessionId,
+              mode,
+              waitId: info.failedFollowup.id,
+            }));
+          };
+
+          const renderDockNoticeStrip = () => h(NoticeStrip, {
+            notice: ctrl.notice,
+            tone: ctrl.noticeTone,
+            onDismiss: ctrl.dismissNotice,
+            t,
+            variant: 'inline',
+          });
+
+          const renderReplyPreview = () => {
+            if (replyPreview?.key !== previewKey) return null;
+            const isOpen = Boolean(replyPreview.open);
+            return h('div', { className: 'lmcp-reply-preview', role: 'region', 'aria-label': t('syncReplyPreviewTitle') },
+              h('div', { className: 'lmcp-reply-preview-head' },
+                h('span', { className: 'lmcp-reply-preview-label' }, t('syncReplyPreviewHint')),
+                h('button', {
+                  className: 'lmcp-btn ghost',
+                  type: 'button',
+                  'aria-expanded': isOpen ? 'true' : 'false',
+                  onClick: () => setReplyPreview((prev) => (prev ? { ...prev, open: !prev.open } : prev)),
+                }, t(isOpen ? 'syncReplyPreviewCollapse' : 'syncReplyPreviewExpand'))
+              ),
+              isOpen
+                ? h('pre', { className: 'lmcp-reply-preview-text' }, replyPreview.text)
+                : null
+            );
+          };
+
+          const renderSyncPill = () => {
+            if (!info.syncMeta || (!info.isBoundHere && !info.isSyncAttention && !info.isSyncBusy)) return null;
+            const pillTone = info.syncMeta.tone || 'idle';
+            const dotTone = pillTone === 'busy'
+              ? 'pulse'
+              : (pillTone === 'ok' ? 'ok' : (pillTone === 'warn' ? 'warn' : (pillTone === 'err' ? 'err' : (pillTone === 'accent' ? 'accent' : ''))));
+            const pillLabel = t(info.syncMeta.labelKey);
+            const showRev = info.syncStatus === 'history_edited' && info.revisionCount > 0;
+            return h('span', { className: `lmcp-sync-pill ${pillTone}`, title: safeSyncDetail || pillLabel },
+              h('span', { className: `lmcp-dot ${dotTone}`, 'aria-hidden': true }),
+              pillLabel,
+              showRev ? ` · ${t('syncRevBadge', { count: info.revisionCount })}` : null
+            );
+          };
+
+          const waitingForCheck = info.queuedInput && info.isBoundHere && ['in_sync', 'dsh_ahead', 'unknown'].includes(info.syncStatus);
+          const webRecheck = ['incomplete', 'delivery_unmatched', 'web_busy'].includes(info.syncStatus);
+          const renderSyncCallout = () => {
+            const st = info.syncStatus;
+            if (waitingForCheck) return h('div', { className: 'lmcp-sync-callout info', role: 'status' },
+              h('div', { className: 'lmcp-sync-callout-head' },
+                h('span', { className: 'lmcp-dot accent', 'aria-hidden': true }),
+                h('span', { className: 'lmcp-sync-callout-title' }, t('syncQueueReady'))
+              ),
+              h('div', { className: 'lmcp-diverge-actions' },
+                h('button', { className: 'lmcp-btn primary', type: 'button', disabled: syncDisabled,
+                  onClick: () => handleSyncAction('pull') }, t('syncQueueResume'))
+              ));
+            if (!st || st === 'in_sync' || st === 'unknown') return null;
+            if (info.isSyncBusy) {
+              return safeSyncDetail
+                ? h('div', { className: 'lmcp-sync-callout info', role: 'status', 'aria-live': 'polite' },
+                    h('div', { className: 'lmcp-sync-callout-head' },
+                      h('span', { className: 'lmcp-dot pulse', 'aria-hidden': true }),
+                      h('span', { className: 'lmcp-sync-callout-title' }, t(info.syncMeta.labelKey))
+                    ),
+                    h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail)
+                  )
+                : null;
+            }
+
+            const openWebBtn = (labelKey = 'syncActionOpenWeb', isPrimary = false) => (
+              info.isBoundHere && currentSessionId
+                ? h('button', {
+                    className: `lmcp-btn${isPrimary ? ' primary' : ''}`,
+                    type: 'button',
+                    disabled: ctrl.busy,
+                    onClick: () => ctrl.runAction((f) => f.focusCdpTab({ sessionId: currentSessionId })),
+                  }, t(labelKey))
+                : null
+            );
+            const openBrowserBtn = (labelKey = 'syncActionOpenBrowser', isPrimary = false) => (
+              h('button', {
+                className: `lmcp-btn${isPrimary ? ' primary' : ''}`,
+                type: 'button',
+                disabled: ctrl.busy,
+                onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
+              }, t(labelKey))
+            );
+            const queuedHintNode = info.queuedInput
+              ? h('div', { className: 'lmcp-sync-queued-note' }, t('syncQueuedInputHint'))
+              : null;
+            const recheckBtn = (isPrimary = false, label = 'syncActionRecheck') => (
+              info.isBoundHere && currentSessionId
+                ? h('button', {
+                    className: `lmcp-btn${isPrimary ? ' primary' : ''}`,
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: () => handleSyncAction('pull'),
+                  }, t(label))
+                : null
+            );
+            const cancelBtn = (kind) => (
+              isConfirmArmed(kind)
+                ? h('button', {
+                    className: 'lmcp-btn ghost',
+                    type: 'button',
+                    disabled: ctrl.busy,
+                    onClick: () => ctrl.cancelConfirm(),
+                  }, t('cancel'))
+                : null
+            );
+            const rebindFreshBtn = () => {
+              const armed = isConfirmArmed('rebind_fresh');
+              return h(React.Fragment, null,
+                h('button', {
+                  className: `lmcp-btn ${armed ? 'danger-confirm' : 'ghost'}`,
+                  type: 'button',
+                  disabled: syncDisabled,
+                  onClick: () => ctrl.armOrRunConfirm(confirmKey('rebind_fresh'), () => handleSyncAction('rebind_fresh')),
+                }, armed ? t('syncBtnRebindFreshConfirm') : t('syncBtnRebindFresh')),
+                cancelBtn('rebind_fresh')
+              );
+            };
+
+            if (st === 'diverged') {
+              const armedMerge = isConfirmArmed('merge');
+              const desc = info.divergenceInfo
+                ? t('syncDescDivergedCounts', {
+                    dsh: info.divergenceInfo.dshAheadCount || 0,
+                    web: info.divergenceInfo.webAheadCount || 0,
+                  })
+                : t('syncDescDiverged');
+              return h('div', { className: 'lmcp-sync-callout warn', role: 'alert' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot warn', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t('syncLabelDiverged'))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, desc),
+                safeSyncDetail ? h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail) : null,
+                queuedHintNode,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  h('button', {
+                    className: `lmcp-btn ${armedMerge ? 'accent-confirm' : 'primary'}`,
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: () => ctrl.armOrRunConfirm(confirmKey('merge'), () => handleSyncAction('merge')),
+                  }, armedMerge ? t('syncBtnMergeConfirm') : t('syncBtnMerge')),
+                  cancelBtn('merge'),
+                  openWebBtn('syncActionOpenWeb', false),
+                  rebindFreshBtn()
+                )
+              );
+            }
+
+            if (st === 'history_edited') {
+              const hasCount = info.revisionCount > 0;
+              return h('div', { className: 'lmcp-sync-callout warn', role: 'alert' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot warn', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t(hasCount ? 'syncCalloutHistoryEditedCount' : 'syncCalloutHistoryEdited', { count: info.revisionCount }))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, t(hasCount ? 'syncDescHistoryEditedCount' : 'syncDescHistoryEdited', { count: info.revisionCount })),
+                queuedHintNode,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  h('button', {
+                    className: 'lmcp-btn primary',
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: () => handleSyncAction('accept_revision'),
+                  }, t(info.queuedInput && info.isBoundHere ? 'syncBtnAcceptRevisionSend' : 'syncBtnAcceptRevision')),
+                  openWebBtn('syncActionCompareWeb', false)
+                )
+              );
+            }
+
+            if (st === 'delivery_unknown' || st === 'interrupted') {
+              const armedRetry = isConfirmArmed('retry_delivery');
+              const interrupted = st === 'interrupted';
+              const calloutDesc = canRecoverHere
+                ? t('syncDescRecoverable')
+                : (isFirstDeliveryUnknown
+                  ? t('syncDescFirstDeliveryUnknown')
+                  : t(interrupted ? 'syncDescInterrupted' : 'syncDescDeliveryUnknown'));
+              return h('div', { className: 'lmcp-sync-callout warn', role: 'alert' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot warn', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t(isFirstDeliveryUnknown ? 'firstDeliveryUnconfirmedTitle' : (interrupted ? 'syncLabelInterrupted' : 'syncLabelDeliveryUnknown')))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, calloutDesc),
+                safeSyncDetail ? h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail) : null,
+                queuedHintNode,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  canRecoverHere
+                    ? h('button', {
+                        className: 'lmcp-btn primary',
+                        type: 'button',
+                        disabled: syncDisabled,
+                        onClick: () => handleSyncAction('recover_reply'),
+                      }, t('syncActionRecoverReply'))
+                    : null,
+                  interrupted && info.isBoundHere ? recheckBtn(!canRecoverHere) : null,
+                  info.isBoundHere
+                    ? openWebBtn(interrupted ? 'syncActionOpenWeb' : 'syncActionOpenWebCheck', !canRecoverHere && !interrupted)
+                    : openBrowserBtn('syncActionOpenBrowser', !canRecoverHere),
+                  h('button', {
+                    className: `lmcp-btn${armedRetry ? ' warn-confirm' : ''}`,
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: () => ctrl.armOrRunConfirm(confirmKey('retry_delivery'), () => handleSyncAction('retry_delivery')),
+                  }, armedRetry ? t('syncBtnRetryDeliveryConfirm') : t('syncBtnRetryDelivery')),
+                  cancelBtn('retry_delivery'),
+                  rebindFreshBtn()
+                ),
+                renderReplyPreview()
+              );
+            }
+
+            if (webRecheck) {
+              const description = st === 'delivery_unmatched' ? 'syncDescDeliveryUnmatched'
+                : st === 'web_busy' ? 'syncDescWebBusy' : 'syncDescIncomplete';
+              return h('div', { className: 'lmcp-sync-callout warn', role: 'alert' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot warn', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t(info.syncMeta.labelKey))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, t(description)),
+                info.queuedInput ? h('div', { className: 'lmcp-sync-queued-note' }, t('syncQueueCheckHint')) : null,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  st === 'delivery_unmatched' ? openWebBtn('syncActionOpenWebCheck', true) : null,
+                  recheckBtn(st !== 'delivery_unmatched', info.queuedInput ? 'syncQueueResume' : 'syncActionRecheck'),
+                  st !== 'delivery_unmatched' ? openWebBtn() : null
+                )
+              );
+            }
+
+            if (st === 'unavailable') {
+              return h('div', { className: 'lmcp-sync-callout err', role: 'alert' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot err', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t('syncLabelUnavailable'))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, t('syncDescUnavailable')),
+                safeSyncDetail ? h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail) : null,
+                queuedHintNode,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  recheckBtn(info.browserConnected),
+                  !info.browserConnected || info.browserNeedsLogin
+                    ? h('button', {
+                        className: 'lmcp-btn primary',
+                        type: 'button',
+                        disabled: ctrl.busy,
+                        onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
+                      }, info.browserNeedsLogin ? t('chipLoginLong') : t('launchBrowser'))
+                    : openWebBtn('syncActionOpenWeb', false)
+                )
+              );
+            }
+
+            if (st === 'web_ahead' && info.isBoundHere) {
+              const webAheadCount = info.divergenceInfo && Number(info.divergenceInfo.webAheadCount) > 0
+                ? Number(info.divergenceInfo.webAheadCount)
+                : 0;
+              return h('div', { className: 'lmcp-sync-callout info', role: 'status' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot accent', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t('syncLabelWebAhead'))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' },
+                  webAheadCount > 0 ? t('syncDescWebAheadCount', { count: webAheadCount }) : t('syncDescWebAhead')
+                ),
+                safeSyncDetail ? h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail) : null,
+                queuedHintNode,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  h('button', {
+                    className: 'lmcp-btn primary',
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: () => handleSyncAction('pull'),
+                  }, t(info.queuedInput ? 'syncQueueResume' : 'syncActionPull')),
+                  openWebBtn('syncActionOpenWeb', false)
+                )
+              );
+            }
+
+            if (st === 'dsh_ahead' && info.isBoundHere) {
+              return h('div', { className: 'lmcp-sync-callout idle', role: 'status' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot accent', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t('syncLabelDshAhead'))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, safeSyncDetail || t('syncDescDshAhead'))
+              );
+            }
+
+            if (st === 'draft') {
+              return h('div', { className: 'lmcp-sync-callout warn', role: 'alert' },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot warn', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t('syncLabelDraft'))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, t('syncDescDraft')),
+                safeSyncDetail ? h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail) : null,
+                queuedHintNode,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  info.isBoundHere
+                    ? openWebBtn('syncActionOpenWeb', true)
+                    : openBrowserBtn('syncActionOpenBrowser', true),
+                  recheckBtn(false)
+                )
+              );
+            }
+
+            return null;
+          };
+
+          // Blank new session: clean 1-line onboarding ONLY if Gemini model selected & disconnected/needs_login.
+          const handleRefreshModels = () => ctrl.runAction((f) => f.refreshCdpModels(currentSessionId ? { sessionId: currentSessionId } : {}));
+          const renderModelCheckNotice = (standalone = false) => {
+            if (!modelCheckFeedback) return null;
+            const dotCls = modelCheckFeedback.tone === 'err' ? 'err' : (modelCheckFeedback.tone === 'warn' ? 'warn' : 'accent');
+            const refreshBtn = modelCheckFeedback.canRefresh
+              ? h('button', {
+                  className: 'lmcp-btn ghost',
+                  type: 'button',
+                  disabled: ctrl.busy || info.browserBusy,
+                  onClick: handleRefreshModels,
+                }, t('refreshModels'))
+              : null;
+            if (standalone) {
+              const stripCls = modelCheckFeedback.tone === 'err' ? 'err-strip' : (modelCheckFeedback.tone === 'warn' ? 'warn-strip' : 'info-strip');
               return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
-                h('div', { className: 'lmcp-dock-card warn-strip', role: 'alert' },
+                h('div', {
+                  className: `lmcp-dock-card ${stripCls}`,
+                  role: modelCheckFeedback.isAlert ? 'alert' : 'status',
+                  'data-model-check-status': modelCheckFeedback.status,
+                },
+                  h('div', { className: 'lmcp-dock-inline-strip' },
+                    h('div', { className: 'lmcp-dock-left' },
+                      h('span', { className: `lmcp-dot ${dotCls}` }),
+                      h('span', { className: 'lmcp-meta', title: modelCheckFeedback.text }, modelCheckFeedback.text)
+                    ),
+                    refreshBtn ? h('div', { className: 'lmcp-dock-right' }, refreshBtn) : null
+                  ),
+                  isBlank ? renderNoticeBar(ctrl) : null
+                )
+              );
+            }
+            const nestedCls = modelCheckFeedback.tone === 'err' ? ' err' : (modelCheckFeedback.tone === 'warn' ? ' warn' : '');
+            return h('div', {
+              className: `lmcp-dock-inline-strip lmcp-collapsed-notice${nestedCls}`,
+              role: modelCheckFeedback.isAlert ? 'alert' : 'status',
+              'data-model-check-status': modelCheckFeedback.status,
+            },
+              h('div', { className: 'lmcp-dock-left' },
+                h('span', { className: `lmcp-dot ${dotCls}` }),
+                h('span', { className: 'lmcp-meta', title: modelCheckFeedback.text }, modelCheckFeedback.text)
+              ),
+              refreshBtn ? h('div', { className: 'lmcp-dock-right' }, refreshBtn) : null
+            );
+          };
+
+          if (isBlank && !info.responseWait && !canRecoverHere) {
+            if (!isGeminiModel || !state) {
+              return renderModelCheckNotice(true);
+            }
+            if (!info.browserConnected || info.browserNeedsLogin) {
+              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', { className: `lmcp-dock-card${info.browserNeedsLogin ? ' warn-strip' : ''}` },
                   renderProgressBar(ctrl.busy),
                   h('div', { className: 'lmcp-dock-inline-strip' },
                     h('div', { className: 'lmcp-dock-left' },
-                      h('span', { className: 'lmcp-dot warn' }),
-                      h('span', { className: 'lmcp-meta' }, t('divergeAlertCompact'))
+                      h('span', { className: `lmcp-dot ${info.browserNeedsLogin ? 'warn' : ''}` }),
+                      h('span', { className: 'lmcp-meta' }, t('blankOnboarding', { name: info.mentionName }))
+                    ),
+                    h('div', { className: 'lmcp-dock-right' },
+                      navAvailable && info.connectorStatus !== 'ok'
+                        ? h('button', {
+                            className: 'lmcp-btn ghost',
+                            type: 'button',
+                            onClick: () => openPluginSettingsPage(),
+                          }, t('connectorOpenSetup'))
+                        : null,
+                      h('button', {
+                        className: info.browserNeedsLogin ? 'lmcp-status-chip warn' : 'lmcp-btn primary',
+                        type: 'button',
+                        disabled: ctrl.busy,
+                        onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
+                      }, info.browserNeedsLogin ? t('chipLoginLong') : t('launchBrowser'))
+                    )
+                  ),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
+                )
+              );
+            }
+            if (info.connectorStatus !== 'ok') {
+              const isFailed = info.connectorStatus === 'failed';
+              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', {
+                  className: `lmcp-dock-card ${isFailed ? 'err-strip' : 'info-strip'}`,
+                  role: isFailed ? 'alert' : 'status',
+                  'data-connector-guide': info.connectorStatus,
+                },
+                  renderProgressBar(ctrl.busy),
+                  h('div', { className: 'lmcp-dock-inline-strip' },
+                    h('div', { className: 'lmcp-dock-left' },
+                      h('span', { className: `lmcp-dot ${isFailed ? 'err' : 'warn'}` }),
+                      h('span', { className: 'lmcp-meta' }, t(isFailed ? 'connectorGuideFailed' : 'connectorGuideUnknown', { name: info.mentionName }))
+                    ),
+                    navAvailable
+                      ? h('div', { className: 'lmcp-dock-right' },
+                          h('button', {
+                            className: 'lmcp-btn',
+                            type: 'button',
+                            onClick: () => openPluginSettingsPage(),
+                          }, t('connectorOpenSetup'))
+                        )
+                      : null
+                  ),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
+                )
+              );
+            }
+            return renderModelCheckNotice(true);
+          }
+
+          // Active session collapsed: show slim sync attention/web_ahead strip or pending-image strip when relevant.
+          if (!dockOpen) {
+            if (info.responseWait) {
+              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', { className: 'lmcp-dock-card info-strip' },
+                  renderProgressBar(true),
+                  h(ResponseWaitStrip, {
+                    wait: info.responseWait,
+                    t,
+                    busy: ctrl.busy,
+                    onStop: handleStopWaiting,
+                  }),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
+                )
+              );
+            }
+            if (info.isSyncAttention) {
+              const isErr = info.syncStatus === 'unavailable';
+              let alertText = t('divergeAlertCompact');
+              let btnLabel = t('divergeActionBtn');
+              if (info.syncStatus === 'unavailable') {
+                alertText = t('syncAlertUnavailable');
+                btnLabel = t('syncActionInspect');
+              } else if (info.syncStatus === 'delivery_unknown') {
+                alertText = canRecoverHere
+                  ? t('syncAlertRecoverable')
+                  : (isFirstDeliveryUnknown
+                    ? t('syncAlertFirstDeliveryUnknown')
+                    : t('syncAlertDeliveryUnknown'));
+                btnLabel = t('syncActionInspect');
+              } else if (info.syncStatus === 'history_edited') {
+                alertText = info.revisionCount > 0
+                  ? t('syncAlertHistoryEditedCount', { count: info.revisionCount })
+                  : t('syncAlertHistoryEdited');
+                btnLabel = t('syncActionReview');
+              } else if (webRecheck) {
+                alertText = t(info.syncStatus === 'delivery_unmatched' ? 'syncAlertDeliveryUnmatched'
+                  : info.syncStatus === 'web_busy' ? 'syncAlertWebBusy' : 'syncAlertIncomplete');
+                btnLabel = t('syncActionInspect');
+              } else if (info.syncStatus === 'interrupted') {
+                alertText = canRecoverHere ? t('syncAlertRecoverable') : t('syncAlertInterrupted');
+                btnLabel = t('syncActionInspect');
+              } else if (info.syncStatus === 'draft') {
+                alertText = t('syncAlertDraft');
+                btnLabel = t('syncActionResolve');
+              }
+              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', { className: `lmcp-dock-card ${isErr ? 'err-strip' : 'warn-strip'}`, role: 'alert' },
+                  renderProgressBar(ctrl.busy),
+                  h('div', { className: 'lmcp-dock-inline-strip' },
+                    h('div', { className: 'lmcp-dock-left' },
+                      h('span', { className: `lmcp-dot ${isErr ? 'err' : 'warn'}` }),
+                      h('span', { className: 'lmcp-meta', title: safeSyncDetail || alertText }, alertText)
+                    ),
+                    h('div', { className: 'lmcp-dock-right' },
+                      canRecoverHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted')
+                        ? h('button', {
+                            className: 'lmcp-btn primary',
+                            type: 'button',
+                            disabled: syncDisabled,
+                            onClick: () => handleSyncAction('recover_reply'),
+                          }, t('syncActionRecoverReply'))
+                        : null,
+                      h('button', {
+                        className: canRecoverHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted') ? 'lmcp-btn ghost' : 'lmcp-btn',
+                        type: 'button',
+                        onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
+                      }, btnLabel)
+                    )
+                  ),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
+                )
+              );
+            }
+            if (waitingForCheck || (info.syncStatus === 'web_ahead' && info.isBoundHere)) {
+              const webAheadCount = info.divergenceInfo && Number(info.divergenceInfo.webAheadCount) > 0
+                ? Number(info.divergenceInfo.webAheadCount)
+                : 0;
+              const aheadText = waitingForCheck ? t('syncQueueReady') : webAheadCount > 0
+                ? t('syncAlertWebAheadCount', { count: webAheadCount })
+                : t('syncAlertWebAhead');
+              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', { className: 'lmcp-dock-card info-strip', role: 'status' },
+                  renderProgressBar(ctrl.busy || info.isSyncBusy),
+                  h('div', { className: 'lmcp-dock-inline-strip' },
+                    h('div', { className: 'lmcp-dock-left' },
+                      h('span', { className: 'lmcp-dot accent' }),
+                      h('span', { className: 'lmcp-meta', title: safeSyncDetail || aheadText }, aheadText)
                     ),
                     h('div', { className: 'lmcp-dock-right' },
                       h('button', {
-                        className: 'lmcp-btn',
+                        className: 'lmcp-btn primary',
+                        type: 'button',
+                        disabled: syncDisabled,
+                        onClick: () => handleSyncAction('pull'),
+                      }, t(info.queuedInput ? 'syncQueueResume' : 'syncActionPull')),
+                      h('button', {
+                        className: 'lmcp-btn ghost',
                         type: 'button',
                         onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
-                      }, t('divergeActionBtn'))
+                      }, t('syncActionInspect'))
                     )
-                  )
+                  ),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
                 )
               );
             }
@@ -2883,11 +5424,45 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'lmcp-dot accent' }),
                       h('span', { className: 'lmcp-meta' }, t('pendingImages', { count: info.pendingImageCount }))
                     )
-                  )
+                  ),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
                 )
               );
             }
-            return null;
+            if (ctrl.notice) {
+              const isNoticeErr = ctrl.noticeTone === 'err';
+              const isNoticeWarn = ctrl.noticeTone === 'warn';
+              const stripCls = isNoticeErr ? 'err-strip' : (isNoticeWarn ? 'warn-strip' : 'info-strip');
+              const dotToneCls = isNoticeErr ? 'err' : (isNoticeWarn ? 'warn' : 'accent');
+              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', { className: `lmcp-dock-card ${stripCls}`, role: isNoticeErr ? 'alert' : 'status' },
+                  h('div', { className: 'lmcp-dock-inline-strip' },
+                    h('div', { className: 'lmcp-dock-left' },
+                      h('span', { className: `lmcp-dot ${dotToneCls}` }),
+                      h('span', { className: 'lmcp-meta', title: ctrl.notice }, ctrl.notice)
+                    ),
+                    h('div', { className: 'lmcp-dock-right' },
+                      h('button', {
+                        className: 'lmcp-btn ghost',
+                        type: 'button',
+                        onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
+                      }, t('syncActionInspect')),
+                      isNoticeErr
+                        ? h('button', {
+                            className: 'lmcp-notice-dismiss',
+                            type: 'button',
+                            'aria-label': t('dismissNotice'),
+                            onClick: ctrl.dismissNotice,
+                          }, '×')
+                        : null
+                    )
+                  ),
+                  renderModelCheckNotice(false)
+                )
+              );
+            }
+            return renderModelCheckNotice(true);
           }
 
           let dotCls = 'lmcp-dot';
@@ -2896,17 +5471,23 @@ window.__ModuleLoader__.load({
             if (!state.listening) {
               dotCls = 'lmcp-dot err';
               statusLabel = t('mcpListenFailed', { port: state.port });
-            } else if (info.browserBusy) {
+            } else if (info.syncStatus === 'unavailable') {
+              dotCls = 'lmcp-dot err';
+              statusLabel = t('headerSyncUnavailable');
+            } else if (info.isSyncAttention) {
+              dotCls = 'lmcp-dot warn';
+              statusLabel = t((info.syncMeta && info.syncMeta.headerKey) || 'browserDiverged');
+            } else if (info.isSyncBusy) {
+              dotCls = 'lmcp-dot pulse';
+              statusLabel = t((info.syncMeta && info.syncMeta.labelKey) || 'browserBusyBound');
+            } else if (info.browserBusyHere) {
               dotCls = 'lmcp-dot pulse';
               statusLabel = info.isBoundHere ? t('browserBusyBound') : t('browserBusy');
             } else if (info.browserNeedsLogin) {
               dotCls = 'lmcp-dot warn';
               statusLabel = t('browserNeedsLogin');
-            } else if (info.isDivergedHere) {
-              dotCls = 'lmcp-dot warn';
-              statusLabel = t('browserDiverged');
             } else if (info.browserConnected && info.isBoundHere) {
-              dotCls = 'lmcp-dot ok';
+              dotCls = info.syncStatus === 'web_ahead' ? 'lmcp-dot accent' : 'lmcp-dot ok';
               const boundTitle = (info.myBinding && info.myBinding.title)
                 ? info.myBinding.title.replace(/\s*-\s*Google Gemini$/i, '')
                 : t('browserBoundDefault');
@@ -2922,7 +5503,6 @@ window.__ModuleLoader__.load({
             }
           }
 
-          const navAvailable = hasPluginNavigation();
           const tabs = navAvailable ? ['chat', 'sessions'] : ['chat', 'sessions', 'settings'];
           const safeActiveTab = tabs.includes(activeTab) ? activeTab : 'chat';
           const handleTabKeyDown = (e) => {
@@ -2938,18 +5518,21 @@ window.__ModuleLoader__.load({
             setActiveTab(tabs[nextIdx]);
           };
 
-          const handleSyncAction = (mode) => {
-            if (!currentSessionId) return;
-            ctrl.runAction((f) => f.syncCdpSession({ sessionId: currentSessionId, mode }));
-          };
-
           const tabId = (name) => `lmcp-tab-${currentSessionId || 's'}-${name}`;
           const panelId = (name) => `lmcp-tabpanel-${currentSessionId || 's'}-${name}`;
-          const noticeCls = ctrl.noticeTone === 'err' ? ' err' : (ctrl.noticeTone === 'warn' ? ' warn' : '');
+          const chatTabLabel = info.isDivergedHere
+            ? t('tabChatDiverged')
+            : (info.isSyncAttention
+              ? t('tabChatAttention')
+              : (info.syncStatus === 'web_ahead' && info.isBoundHere ? t('tabChatAhead') : t('tabChat')));
+          const syncedAtLabel = info.isBoundHere && info.myBinding && info.myBinding.lastSyncedAt
+            ? formatLastActive(info.myBinding.lastSyncedAt, t)
+            : '';
+          const armedUnbind = isConfirmArmed('unbind_session');
 
           return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
             h('div', { className: 'lmcp-dock-card' },
-              renderProgressBar(ctrl.busy),
+              renderProgressBar(ctrl.busy || info.isSyncBusy),
               h('div', { className: 'lmcp-dock-bar' },
                 h('button', {
                   className: 'lmcp-dock-toggle-btn',
@@ -2959,15 +5542,7 @@ window.__ModuleLoader__.load({
                 },
                   h('span', { className: dotCls }),
                   h('span', { className: 'lmcp-title' }, t('shortTitle')),
-                  h('span', { className: 'lmcp-meta' }, statusLabel),
-                  ctrl.notice
-                    ? h('span', {
-                        className: `lmcp-notice${noticeCls}`,
-                        role: 'status',
-                        'aria-live': 'polite',
-                        title: ctrl.notice,
-                      }, `· ${ctrl.notice}`)
-                    : null
+                  h('span', { className: 'lmcp-meta' }, statusLabel)
                 ),
                 h('div', { className: 'lmcp-dock-right' },
                   !state
@@ -3026,6 +5601,17 @@ window.__ModuleLoader__.load({
                   )
                 )
               ),
+              info.responseWait
+                ? h(ResponseWaitStrip, {
+                    wait: info.responseWait,
+                    t,
+                    busy: ctrl.busy,
+                    onStop: handleStopWaiting,
+                    className: 'lmcp-wait-strip',
+                  })
+                : null,
+              renderDockNoticeStrip(),
+              renderModelCheckNotice(false),
               expanded && state
                 ? h('div', { className: 'lmcp-panel' },
                     h('div', { className: 'lmcp-tabs-bar' },
@@ -3044,7 +5630,7 @@ window.__ModuleLoader__.load({
                           'aria-selected': safeActiveTab === 'chat' ? 'true' : 'false',
                           'aria-controls': panelId('chat'),
                           onClick: () => setActiveTab('chat'),
-                        }, info.isDivergedHere ? t('tabChatDiverged') : t('tabChat')),
+                        }, chatTabLabel),
                         h('button', {
                           id: tabId('sessions'),
                           className: `lmcp-sync-seg-btn${safeActiveTab === 'sessions' ? ' active' : ''}`,
@@ -3099,26 +5685,33 @@ window.__ModuleLoader__.load({
                             : null,
                           h('div', { className: 'lmcp-chat-card' },
                             h('div', { className: 'lmcp-chat-info' },
-                              h('div', { className: 'lmcp-chat-title', title: info.isBoundHere ? info.myBinding.chatUrl : '' },
-                                info.isBoundHere
-                                  ? (info.myBinding.title ? info.myBinding.title.replace(/\s*-\s*Google Gemini$/i, '') : t('browserBoundDefault'))
-                                  : t('notBoundTitle')
+                              h('div', { className: 'lmcp-chat-title-row' },
+                                h('div', { className: 'lmcp-chat-title', title: info.isBoundHere ? info.myBinding.chatUrl : '' },
+                                  info.isBoundHere
+                                    ? (info.myBinding.title ? info.myBinding.title.replace(/\s*-\s*Google Gemini$/i, '') : t('browserBoundDefault'))
+                                    : (isFirstDeliveryAttention ? t('firstDeliveryUnconfirmedTitle') : t('notBoundTitle'))
+                                ),
+                                renderSyncPill()
                               ),
                               h('div', { className: 'lmcp-meta' },
                                 info.isBoundHere
-                                  ? t('webModelsCount', { count: info.modelCount, turns: info.myBinding.webTurnCount || 0 })
-                                  : t('notBoundDesc', { count: info.modelCount })
+                                  ? [
+                                      t('webModelsCount', { count: info.modelCount, turns: info.myBinding.webTurnCount || 0 }),
+                                      syncedAtLabel ? t('lastSyncedLabel', { time: syncedAtLabel }) : null,
+                                    ].filter(Boolean).join(' · ')
+                                  : (isFirstDeliveryAttention ? t('firstDeliveryUnconfirmedDesc') : t('notBoundDesc', { count: info.modelCount }))
                               ),
                               info.isBoundHere && !isGeminiModel
                                 ? h('div', { className: 'lmcp-bound-native-hint' }, t('boundNativeHint'))
                                 : null
                             ),
                             h('div', { className: 'lmcp-chat-actions' },
-                              currentSessionId && info.isBoundHere
+                              currentSessionId && info.isBoundHere && info.syncStatus !== 'history_edited' && !webRecheck
+                                && !waitingForCheck && !(info.queuedInput && info.syncStatus === 'web_ahead')
                                 ? h('button', {
                                     className: 'lmcp-btn',
                                     type: 'button',
-                                    disabled: ctrl.busy || info.browserBusy,
+                                    disabled: syncDisabled,
                                     title: t('syncWebTip'),
                                     onClick: () => handleSyncAction('pull'),
                                   }, t('syncWeb'))
@@ -3127,50 +5720,63 @@ window.__ModuleLoader__.load({
                                 className: 'lmcp-btn',
                                 type: 'button',
                                 disabled: ctrl.busy || info.browserBusy,
-                                onClick: () => ctrl.runAction((f) => f.refreshCdpModels()),
+                                onClick: handleRefreshModels,
                               }, t('refreshModels')),
                               currentSessionId && info.isBoundHere
-                                ? h('button', {
-                                    className: 'lmcp-btn ghost',
-                                    type: 'button',
-                                    disabled: ctrl.busy || info.browserBusy,
-                                    title: t('newWebChatTip'),
-                                    onClick: () => ctrl.runAction((f) => f.unbindCdpSession({ sessionId: currentSessionId })),
-                                  }, t('newWebChat'))
+                                ? h(React.Fragment, null,
+                                    h('button', {
+                                      className: `lmcp-btn ${armedUnbind ? 'danger-confirm' : 'ghost'}`,
+                                      type: 'button',
+                                      disabled: syncDisabled,
+                                      title: t('newWebChatTip'),
+                                      onClick: () => ctrl.armOrRunConfirm(
+                                        confirmKey('unbind_session'),
+                                        () => ctrl.runAction((f) => f.unbindCdpSession({ sessionId: currentSessionId }))
+                                      ),
+                                    }, armedUnbind ? t('newWebChatConfirm') : t('newWebChat')),
+                                    armedUnbind
+                                      ? h('button', {
+                                          className: 'lmcp-btn ghost',
+                                          type: 'button',
+                                          disabled: ctrl.busy,
+                                          onClick: () => ctrl.cancelConfirm(),
+                                        }, t('cancel'))
+                                      : null
+                                  )
                                 : null
                             )
                           ),
-                          info.isDivergedHere
-                            ? h('div', { className: 'lmcp-diverge-banner', role: 'alert' },
-                                h('div', null,
-                                  info.divergenceInfo
-                                    ? t('divergeBodyCounts', {
-                                        dsh: info.divergenceInfo.dshAheadCount || 0,
-                                        web: info.divergenceInfo.webAheadCount || 0,
-                                      })
-                                    : t('divergeBody')
-                                ),
-                                h('div', { className: 'lmcp-diverge-actions' },
-                                  h('button', {
-                                    className: 'lmcp-btn primary',
-                                    type: 'button',
-                                    disabled: ctrl.busy || info.browserBusy,
-                                    onClick: () => handleSyncAction('merge'),
-                                  }, t('divergeMerge')),
-                                  h('button', {
-                                    className: 'lmcp-btn',
-                                    type: 'button',
-                                    disabled: ctrl.busy || info.browserBusy,
-                                    onClick: () => handleSyncAction('pull_only'),
-                                  }, t('divergePullOnly')),
-                                  h('button', {
-                                    className: 'lmcp-btn ghost',
-                                    type: 'button',
-                                    disabled: ctrl.busy || info.browserBusy,
-                                    onClick: () => handleSyncAction('rebind_fresh'),
-                                  }, t('divergeRebindFresh'))
-                                )
-                              )
+                          h(ConnectorGuidanceStrip, {
+                            status: info.connectorStatus,
+                            mentionName: info.mentionName,
+                            t,
+                            canOpenSettings: navAvailable,
+                            onOpenSettings: openPluginSettingsPage,
+                          }),
+                          h(ModelSelectionSummary, {
+                            selectedModel,
+                            isGeminiModel,
+                            models: info.myBinding?.webModel ? [info.myBinding.webModel]
+                              : info.myBinding && !Object.hasOwn(info.myBinding, 'webModel') ? info.models : [],
+                            modelCheck,
+                            t,
+                          }),
+                          info.failedFollowup
+                            ? h(FailedFollowupCallout, {
+                                followup: info.failedFollowup,
+                                blockedByUnverified: info.failedFollowup.blocked || info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted',
+                                disabled: syncDisabled,
+                                t,
+                                onFollowupAction: handleFollowupAction,
+                                confirmKey,
+                                isConfirmArmed,
+                                armOrRunConfirm: ctrl.armOrRunConfirm,
+                                cancelConfirm: ctrl.cancelConfirm,
+                              })
+                            : null,
+                          renderSyncCallout(),
+                          replyPreview && info.syncStatus !== 'delivery_unknown' && info.syncStatus !== 'interrupted'
+                            ? h('div', { className: 'lmcp-sync-callout warn', role: 'status' }, renderReplyPreview())
                             : null
                         )
                       : null,
@@ -3199,6 +5805,20 @@ window.__ModuleLoader__.load({
         function BridgeDockWidget(props) {
           return h(PortalContext.Provider, { value: props && props.useDocumentPortal },
             h(BridgeDockWidgetInner, props)
+          );
+        }
+
+        function renderModelChips(models, t) {
+          if (!Array.isArray(models) || models.length === 0) return null;
+          return h('div', { className: 'lmcp-model-chips' },
+            models.map((m) => {
+              const suffix = formatModelChipSuffix(m, t);
+              return h('span', {
+                key: m.label,
+                className: `lmcp-model-chip${m.selected ? ' current' : ''}`,
+                title: m.description || m.label,
+              }, m.label, suffix);
+            })
           );
         }
 
@@ -3266,19 +5886,11 @@ window.__ModuleLoader__.load({
                     className: 'lmcp-btn',
                     type: 'button',
                     disabled: ctrl.busy || info.browserBusy || !state,
-                    onClick: () => ctrl.runAction((f) => f.refreshCdpModels()),
+                    onClick: () => ctrl.runAction((f) => f.refreshCdpModels({})),
                   }, t('refreshModels'))
                 )
               ),
-              info.models.length > 0
-                ? h('div', { className: 'lmcp-model-chips' },
-                    info.models.map((m) => h('span', {
-                      key: m.label,
-                      className: `lmcp-model-chip${m.selected ? ' current' : ''}`,
-                      title: m.description || m.label,
-                    }, m.label, m.selected ? ` · ${t('webModelCurrent')}` : ''))
-                  )
-                : null
+              renderModelChips(info.models, t)
             ),
 
             // Card 2: Auxiliary Routing, Tool Bridge MCP & Collapsed Advanced Settings
@@ -3315,7 +5927,7 @@ window.__ModuleLoader__.load({
           const t = ctrl.t;
           const state = ctrl.state;
           const info = deriveCdpStatus(state, '');
-          const currentModel = info.models.find((m) => m.selected);
+          const currentModel = findUniqueSelectedWebModel(info.models);
           const [showFallbackSettings, setShowFallbackSettings] = useState(false);
           const navAvailable = hasPluginNavigation();
 
@@ -3375,7 +5987,7 @@ window.__ModuleLoader__.load({
                     className: 'lmcp-btn',
                     type: 'button',
                     disabled: ctrl.busy || info.browserBusy || !state,
-                    onClick: () => ctrl.runAction((f) => f.refreshCdpModels()),
+                    onClick: () => ctrl.runAction((f) => f.refreshCdpModels({})),
                   }, t('refreshModels')),
                   h('button', {
                     className: 'lmcp-btn ghost',
@@ -3388,15 +6000,7 @@ window.__ModuleLoader__.load({
                   }, navAvailable ? t('openModelsPluginSettings') : (showFallbackSettings ? t('hideInlineSettings') : t('openModelsPluginSettings')))
                 )
               ),
-              info.models.length > 0
-                ? h('div', { className: 'lmcp-model-chips' },
-                    info.models.map((m) => h('span', {
-                      key: m.label,
-                      className: `lmcp-model-chip${m.selected ? ' current' : ''}`,
-                      title: m.description || m.label,
-                    }, m.label, m.selected ? ` · ${t('webModelCurrent')}` : ''))
-                  )
-                : null,
+              renderModelChips(info.models, t),
               renderNoticeBar(ctrl),
               !navAvailable && showFallbackSettings
                 ? h(React.Fragment, null,

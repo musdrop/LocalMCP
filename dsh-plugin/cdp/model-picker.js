@@ -1,0 +1,235 @@
+// The model menu is account-specific. Its thinking_level group describes only
+// the checked model and can be replaced asynchronously after a model click.
+import { assertLoopbackWsUrl, createCdpClient, evalJson, fetchWithTimeout, GEMINI_APP_URL, resolveCdpTransport, sleep } from './transport.js';
+import { GEMINI_THINKING_LEVELS } from './dom-selectors.js';
+import {
+  buildClickModelOptionScript, buildDetectModelSwitcherScript, buildOpenModelMenuScript,
+  buildReadModelMenuOptionsScript, buildReadyAndBaselineScript, buildThinkingLevelScript,
+} from './dom-scripts.js';
+
+export const effortName = id => GEMINI_THINKING_LEVELS.find(level => level.id === id)?.name;
+
+// New sessions have no tab to inspect. Only an explicit DSH model selection
+// may use this short-lived background target. Never reuse an unrelated chat.
+export async function openModelProbe({ cdpUrl, fetchImpl, WebSocketImpl, devToolsActivePortCandidates, signal }) {
+  const transport = await resolveCdpTransport({ cdpUrl, fetchImpl, WebSocketImpl, devToolsActivePortCandidates, autoLaunchChrome: false, signal });
+  let wsUrl = transport.wsUrl;
+  if (transport.mode === 'http') {
+    const version = await fetchWithTimeout(fetchImpl, `${transport.baseUrl}/json/version`, {}, signal);
+    if (!version.ok) throw new Error('浏览器未提供后台标签页连接。');
+    wsUrl = (await version.json()).webSocketDebuggerUrl;
+  }
+  const client = await createCdpClient(assertLoopbackWsUrl(wsUrl), { WebSocketImpl, signal });
+  let targetId;
+  const release = async () => {
+    if (targetId) await client.send('Target.closeTarget', { targetId }, undefined, { timeoutMs: 1500 }).catch(() => {});
+    client.close();
+  };
+  try {
+    signal?.throwIfAborted();
+    // Keep the create reply even on cancellation so the target can be closed.
+    ({ targetId } = await client.send('Target.createTarget', { url: GEMINI_APP_URL, background: true }, undefined, { timeoutMs: 5000 }));
+    if (!targetId) throw new Error('未能创建后台标签页。');
+    const { sessionId } = await client.send('Target.attachToTarget', { targetId, flatten: true }, undefined, { signal });
+    if (!sessionId) throw new Error('无法连接后台标签页。');
+    return { client, cdpSessionId: sessionId, release, temporary: true };
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
+function unavailable(status, message, efforts) {
+  const code = status === 'model_missing' ? 'MODEL_UNAVAILABLE'
+    : status === 'effort_missing' ? 'UNSUPPORTED_REASONING_EFFORT' : 'MODEL_SELECTION_UNVERIFIED';
+  return Object.assign(new Error(message), { code, status, submitted: false, efforts });
+}
+
+export async function syncModelPicker(client, cdpSessionId, {
+  modelLabel = '', reasoningEffort, expectedChatId, signal, timeoutMs = 2200, pollIntervalMs = 100,
+  inspectOnly = false, onSnapshot = () => {},
+} = {}) {
+  const target = modelLabel.toLowerCase();
+  const requested = reasoningEffort !== undefined;
+  const effort = effortName(reasoningEffort);
+  const tick = Math.max(1, Math.min(100, pollIntervalMs, timeoutMs / 6));
+  const settle = Math.min(400, timeoutMs / 2);
+  const evaluate = async script => {
+    signal?.throwIfAborted();
+    const result = await evalJson(client, script, cdpSessionId, { signal, timeoutMs: Math.max(1000, timeoutMs) });
+    if (result?.code === 'CHAT_ID_MISMATCH') throw unavailable('unverified', '核对模型时网页对话已变化，已停止操作。');
+    return result;
+  };
+  const detect = label => evaluate(buildDetectModelSwitcherScript(label, { open: false, expectedChatId }));
+  const unconfirmed = () => unavailable('unverified', `无法确认 Gemini 网页${target ? `模型「${modelLabel}」` : '模型'}${requested ? `的推理等级「${effort || reasoningEffort}」` : ''}。请刷新模型后重试。`);
+  let ownsMenu = false;
+  let switched = false;
+  let sawAmbiguous = false;
+  const readMenu = buildReadModelMenuOptionsScript(expectedChatId);
+  const hasAmbiguous = m => Array.isArray(m?.ambiguous) && m.ambiguous.length > 0;
+  const isMenuComplete = (m, opts) => (
+    Array.isArray(opts)
+    && opts.length > 0
+    && !sawAmbiguous
+    && !hasAmbiguous(m)
+    && (!m?.menu || opts.filter(o => o.selected).length === 1)
+  );
+
+  async function checkIdleBeforeChange() {
+    const page = await evaluate(buildReadyAndBaselineScript({ probe: true }));
+    if (!page?.ready) throw unconfirmed();
+    if (page.busy || page.hasDraft || page.editing) throw unavailable('busy', 'Gemini 网页正在生成或有草稿，已暂停切换。');
+  }
+
+  async function openMenu(waitForSelection = '') {
+    const start = performance.now();
+    let opened = await evaluate(buildOpenModelMenuScript(expectedChatId));
+    // A new background tab can expose its composer before the model button.
+    while (opened?.found === false && performance.now() - start < timeoutMs) {
+      await sleep(tick, signal);
+      opened = await evaluate(buildOpenModelMenuScript(expectedChatId));
+    }
+    if (!opened?.found) throw unconfirmed();
+    if (!ownsMenu && opened.alreadyOpen) throw unavailable('busy', 'Gemini 网页模型菜单已打开，请关闭后重试。');
+    ownsMenu ||= Boolean(opened.openedMenu);
+    const openedAt = performance.now();
+    let retried = false;
+    let signature, stableSince;
+    do {
+      await sleep(tick, signal);
+      const menu = await evaluate(readMenu);
+      const now = performance.now();
+      if (Array.isArray(menu?.options) && (menu.options.length || menu.hasModelRows)) {
+        const next = JSON.stringify([menu.options, menu.hasThinkingLevels]);
+        if (signature !== next) { signature = next; stableSince = now; }
+        const selected = menu.options.filter(o => o.selected);
+        const ready = !waitForSelection || (selected.length === 1 && selected[0].label.toLowerCase() === waitForSelection);
+        const found = !target || menu.options.some(o => o.label.toLowerCase() === target);
+        // Missing rows and level groups often render after the first frame.
+        const delay = !found || !menu.options.length || (menu.menu && (!menu.hasThinkingLevels || selected.length !== 1))
+          ? settle : menu.menu ? tick : 0;
+        if (ready && now - stableSince >= delay) return menu;
+      } else if (!retried && !menu?.menu && now - openedAt >= settle && ownsMenu) {
+        // Some background tabs ignore the outer custom element's first click.
+        // The script checks again for an open menu before clicking its button.
+        await evaluate(buildOpenModelMenuScript(expectedChatId, { retry: true }));
+        retried = true;
+      }
+    } while (performance.now() - openedAt < timeoutMs);
+    throw unconfirmed();
+  }
+
+  async function readLevels(menu, label, afterClick = false) {
+    if (!menu.hasThinkingLevels) return { efforts: [] };
+    let expanded = false;
+    let reopened = false;
+    let signature, stableSince;
+    const start = performance.now();
+    do {
+      const state = await evaluate(buildThinkingLevelScript({ modelLabel: label, expectedChatId, expand: !expanded }));
+      expanded ||= Boolean(state?.expanded);
+      const now = performance.now();
+      const next = state?.efforts && JSON.stringify([state.efforts, state.reasoningEffort, state.options]);
+      if (signature !== next) { signature = next; stableSince = now; }
+      if (next) {
+        const missing = !state.efforts.length || (requested && !state.efforts.includes(reasoningEffort));
+        const delay = missing || (switched && !afterClick) ? settle : Math.min(settle, 2 * tick);
+        if (now - stableSince >= delay && (!afterClick || state.reasoningEffort === reasoningEffort || missing)) return state;
+      }
+      if (afterClick && !state?.menu && !reopened) {
+        // Selecting a level can close the menu, and the default level is often
+        // invisible on the pill. Reopen and verify the checked radio itself.
+        reopened = true;
+        expanded = false;
+        const fresh = await openMenu(label.toLowerCase());
+        sawAmbiguous ||= hasAmbiguous(fresh);
+        if (!fresh.hasThinkingLevels) return { options: fresh.options, efforts: [], menu: fresh };
+        continue;
+      }
+      await sleep(tick, signal);
+    } while (performance.now() - start < timeoutMs);
+    return {};
+  }
+
+  async function waitForButton(label, checkEffort = false) {
+    const start = performance.now();
+    do {
+      const pill = await detect(label);
+      if (pill?.alreadySelected && (!checkEffort || !pill.reasoningEffort || pill.reasoningEffort === reasoningEffort)) return pill;
+      await sleep(tick, signal);
+    } while (performance.now() - start < timeoutMs);
+    throw unconfirmed();
+  }
+
+  try {
+    let menu = await openMenu();
+    sawAmbiguous ||= hasAmbiguous(menu);
+    if (target) {
+      const model = menu.options.find(o => o.label.toLowerCase() === target);
+      if (!model) {
+        if (!isMenuComplete(menu, menu.options)) throw unconfirmed();
+        onSnapshot(menu.options, undefined, { complete: true });
+        throw unavailable('model_missing', `Gemini 网页已不提供模型「${modelLabel}」。请在更新后的列表中重新选择模型。`);
+      }
+      const pill = await detect(modelLabel);
+      if (!pill?.alreadySelected || (menu.menu && !model.selected)) {
+        await checkIdleBeforeChange();
+        const picked = await evaluate(buildClickModelOptionScript(model.label, model.modeId, expectedChatId));
+        if (!picked?.selected) throw unconfirmed();
+        switched = true;
+        await waitForButton(modelLabel);
+        // Legacy flat menus do not have a model-specific level section.
+        if (menu.menu || menu.hasThinkingLevels) {
+          menu = await openMenu(target);
+          sawAmbiguous ||= hasAmbiguous(menu);
+        } else menu = { ...menu, options: menu.options.map(o => ({ ...o, selected: o === model })) };
+      }
+    }
+    const checked = menu.options.filter(o => o.selected);
+    const label = checked.length === 1 ? checked[0].label : '';
+    if (!label || (target && label.toLowerCase() !== target)) {
+      if (isMenuComplete(menu, menu.options)) onSnapshot(menu.options, undefined, { complete: true });
+      if (requested || target) throw unconfirmed();
+      return {};
+    }
+    let state = await readLevels(menu, label);
+    if (requested && !inspectOnly && effort && state.efforts?.includes(reasoningEffort) && state.reasoningEffort !== reasoningEffort) {
+      await checkIdleBeforeChange();
+      const result = await evaluate(buildThinkingLevelScript({ modelLabel: label, expectedChatId, select: reasoningEffort }));
+      if (result?.clicked) {
+        await sleep(tick, signal);
+        state = await readLevels(menu, label, true);
+      } else state = result || {};
+    }
+    // The group may also change in between reading the choices and clicking.
+    // Publish only the final observation, including a newly empty group.
+    const applied = requested && !inspectOnly && state.reasoningEffort === reasoningEffort;
+    const pill = target || menu.menu ? await waitForButton(label, applied) : undefined;
+    const conflicting = pill?.reasoningEffort && pill.reasoningEffort !== state.reasoningEffort;
+    const finalMenu = state.menu && typeof state.menu === 'object' ? state.menu : menu;
+    const finalOptions = Array.isArray(state.options) && state.options.length ? state.options : menu.options;
+    const complete = isMenuComplete(finalMenu, finalOptions)
+      && (!Array.isArray(state.options) || state.options.length >= menu.options.length);
+    onSnapshot(finalOptions, {
+      label, efforts: state.efforts, reasoningEffort: conflicting ? undefined : state.reasoningEffort, effortLanguage: state.effortLanguage,
+    }, { complete, ambiguous: hasAmbiguous(finalMenu) ? finalMenu.ambiguous : (sawAmbiguous ? menu.ambiguous : undefined) });
+    if (!requested) return { efforts: state.efforts, complete, verified: target ? { modelLabel: label } : undefined };
+    if (!state.efforts) throw unconfirmed();
+    if (!effort || !state.efforts.includes(reasoningEffort)) {
+      const choices = state.efforts.map(effortName).join('、');
+      const hint = choices ? `可选等级为${choices}。` : '当前没有可选等级。';
+      throw unavailable('effort_missing', `Gemini 网页模型「${label}」当前不提供推理等级「${effort || reasoningEffort}」。${hint}请重新选择或使用默认值。`, state.efforts);
+    }
+    if (inspectOnly) return { efforts: state.efforts, complete };
+    if (!applied) throw unconfirmed();
+    return { efforts: state.efforts, complete, verified: { modelLabel: label, reasoningEffort, currentText: pill.currentText } };
+  } finally {
+    if (ownsMenu) {
+      // Avoid sending Escape to the composer when the option closed its menu.
+      const visible = await evalJson(client, readMenu, cdpSessionId, { timeoutMs: 800 }).catch(() => null);
+      if (visible?.menu || visible?.options?.length) await client.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+      }, cdpSessionId, { timeoutMs: 800 }).catch(() => {});
+    }
+  }
+}
