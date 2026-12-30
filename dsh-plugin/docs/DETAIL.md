@@ -15,6 +15,8 @@ The plugin detail header also displays a live status badge (`Connected · N mode
 
 Choose a specific Gemini Web model in the composer or via `/model`. Some models reveal their thinking levels only after selection. The plugin switches the model in the idle bound tab and checks the available levels. For an unbound session, it checks a temporary blank background tab, then closes it without sending a message.
 
+The first message waits for the model menu in this session’s new tab. If the menu times out and the plugin confirms nothing was sent, wait for the page to load and retry in the same session. For five minutes, the plugin can reuse the same blank page if it is unchanged and has no draft. **Refresh models** updates the list of available models.
+
 Each model can offer a different subset of **Low**, **Medium**, and **High**, or no levels at all. **Default** keeps the tab’s level. **Gemini Web (follow web)** keeps both its model and level. If the page is busy or has a draft, click **Refresh models** once it’s idle. The composer warns you when a choice becomes unavailable. The plugin checks again before sending and stops if it cannot confirm an explicit choice.
 
 The dock shows **DSH selection** and **Web current (last read)** separately. Refresh checks the bound tab first. If it is busy or has a draft, another idle tab on the same account can supply the model list. The session’s checkmark always comes from its own tab. It shows **Unverified** when the selection is unknown. If the model stops offering levels, choose **Follow web** and switch back to clear the saved level.
@@ -24,6 +26,8 @@ The dock shows **DSH selection** and **Web current (last read)** separately. Ref
 DSH sends unsynced recent context along with your next message. If you continue chatting directly on Gemini Web, wait for the reply to finish and click **Sync web chat** or run **`/gemini cdp sync`**. Returning to a bound session triggers a background check, and open active bound sessions are also polled every 15 seconds by default (passive checks never open new tabs or launch Chrome). When preflight finds new web turns, your original message and attachment IDs stay held in DSH's durable inbox and resume automatically once sync finishes while idle. A successful manual `/gemini cdp sync` can also resume queued input waiting at the head of the queue. Background polling leaves items needing manual confirmation paused. Local work on another model continues even while Chrome is offline.
 
 After a reload, an automatic send can resume only when the session is idle, the original input is still first in the queue, the provider and web binding match, and sync succeeds. When you switch back to Gemini, the plugin reserves room for the latest conversation summary and marks excerpts from long replies. Long system instructions and runtime notices can continue in later requests. If your current message still exceeds the limit, the plugin asks you to shorten it.
+
+When system instructions have named sections and the previous delivery is confirmed, switching models can send just the new or changed sections and identify any retired ones. If the plugin cannot reliably compare sections, it sends the full instructions again.
 
 The dock shows an alert even when collapsed. Use these actions when sync needs your attention.
 
@@ -58,6 +62,16 @@ Because Gemini Web can silently drop a connector after an idle period or even du
 - **Active**: a bound session with activity (DSH usage, a Gemini Web turn, or a web-side tool call) within the last 24 hours. When several sessions are active, calls must pass `dsh_session` (alias, short ID, or full session ID); an omitted `dsh_session` is rejected with the active candidates instead of silently picking a default.
 - **Dormant**: automatically hidden from the active list after 24 hours without activity or when pushed out of the top 5 by more recent sessions. The binding remains intact and is still callable by its historical alias or session ID from the web; one successful call wakes it back to active.
 - **Unbound**: clicking **New web chat**, running `/gemini unbind` or `/gemini cdp unbind`, deleting the DSH session, or binding with no activity for 30 days removes the binding and its tools automatically. Tool permissions always follow DSH itself.
+
+## Automatic tab cleanup
+
+Under **Advanced settings → Automatic tab cleanup**, **Idle tab cleanup** (`tabIdleMinutes`) defaults to 10 minutes. Enter a whole number from 0 to 1440. Setting it to 0 disables both idle and excess chat tab cleanup. The **Soft limit for managed tabs** (`maxManagedTabs`) defaults to 5 and accepts 1 to 50. The plugin checks every 30 seconds. Above the limit, it closes the least recently used background tabs first after at least one idle minute. Blank tabs from failed first sends get five minutes for retries.
+
+The plugin checks that it opened the tab automatically. It leaves manually opened tabs, untracked tabs from earlier versions, foreground tabs and the last Gemini tab open. Drafts, attachments, ongoing work, uncertain deliveries and unsynced changes can also keep the count above the limit. Cleanup preserves the binding and chat history. Background checks leave the tab closed. Your next message reopens the original chat.
+
+After a reload, the idle timer restarts only if the plugin can verify the same tab, account and chat. It temporarily stores timing and history entry information in the tab’s `sessionStorage`, without URLs, session IDs or chat content. If verification fails, the tab stays open. Reloading a blank tab after a failed first send rules it out for retries.
+
+If the plugin detects a switch to another chat, account or site, it stops managing that tab even if you switch back immediately. DSH stays bound to the original chat. When several tabs show that chat on the same account, the plugin prefers a managed tab, then the original bound tab, then another match. A draft pauses sending. Choose **Open chat** to see the selected tab. After you unbind a chat, its synced, managed tab can close after one idle minute in the background.
 
 ## Waiting for and recovering a reply
 

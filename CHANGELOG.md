@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### LocalMCP gateway
 
+- Added panel loading and recovery states, bounded retries, idle stream detection and connection sharing limits across visible tabs. Stalled writes are never replayed automatically.
+- Removed system probes from status requests, moved audit writes to a worker and cached unchanged OAuth data. Slow event streams now disconnect before queues grow too large, and completed calls leave the activity list promptly.
+- Added runtime diagnostics, rotating incident logs and an opt-in `--watchdog` supervisor for foreground and background hosts. Recovery respects pauses, stops and emergency shutdowns.
 - Fixed `localmcp import --config` so the preview, saved file and JSON summary use the same resolved path. A matching host reloads only the saved routes, keeping temporary permissions and other launch overrides off disk.
 - Unified the routing limit at 16 slots. Loading, saving or importing too many routes now fails before any can be dropped. Replacing an existing route does not use another slot.
 - Updated the three DSH setup actions to replace the URL and token together, clear previous HTTP headers and preserve edits made during detection. Failed detection leaves the form unchanged.
@@ -16,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Gemini Web Native For DSH / DSH 原生 Gemini Web 会话 (`dsh-plugin` v0.3.0)
 
+- Reduced repeated system instructions when switching models. With a confirmed baseline, the plugin can send just the added, changed or retired sections. It tracks section hashes and resumes oversized updates across turns.
+- Added automatic cleanup for background Gemini chat tabs opened by the plugin. The default idle time is 10 minutes with a soft limit of 5 tabs. Cleanup protects drafts and unsynced work, keeps bindings and reopens the original chat on the next send. Both settings are available under Advanced settings.
+- Verified reloads restart the idle timer. Switching away from a chat and back protects the tab from cleanup. When several tabs show the same chat, the plugin checks the account and prefers its own tab for sync, sending, focus and reconnection.
+- Fixed first sends failing when the editor loads before the model menu. After a failed check, a manual retry can reuse the same session’s unchanged, empty tab for five minutes. The plugin still verifies the selected model before sending.
 - Added native Gemini Web model discovery and per-account reasoning levels in DSH. An explicit selection must match the web page before submission. Titles and summaries can use a separate model or a temporary tab.
 - Added one-to-one web chat bindings, incremental context receipts and [Sync V2](dsh-plugin/docs/SYNC-V2.md). Web imports now use host-managed turns and survive reopening. The plugin checks for drafts, revisions, diverged chats, missing history and late replies before continuing.
 - Preserved queued inputs across reloads with their original provider and chat binding. Recovering an answer or unlocking an uncertain delivery leaves manually held inputs paused. A successful manual sync can resume eligible input.
