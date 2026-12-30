@@ -85,7 +85,8 @@ import { createAuxiliaryModelRouter } from '../dsh-plugin/llm/router.js';
 import { hashText, normalizeForHash } from '../dsh-plugin/sync/envelope.js';
 
 function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), prefix));
+  // Expand Windows 8.3 temp paths just as the profile guard's async realpath does.
+  return fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
 }
 
 async function rpcPost(url, bearerToken, body, extraHeaders = {}) {
