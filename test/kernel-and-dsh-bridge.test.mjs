@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -84,10 +84,18 @@ import {
 import { createAuxiliaryModelRouter } from '../dsh-plugin/llm/router.js';
 import { hashText, normalizeForHash } from '../dsh-plugin/sync/envelope.js';
 
+// Expand Windows 8.3 temp paths just as the profile guard's async realpath does.
+const tempBase = fs.realpathSync.native(os.tmpdir());
+let fixtureRoot;
 function makeTempDir(prefix) {
-  // Expand Windows 8.3 temp paths just as the profile guard's async realpath does.
-  return fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), prefix));
+  fixtureRoot ??= fs.mkdtempSync(path.join(tempBase, 'lmcp-bridge-'));
+  return fs.mkdtempSync(path.join(fixtureRoot, prefix));
 }
+
+// Per-test shutdown hooks can flush state and bindings. Remove the tree last.
+after(() => {
+  if (fixtureRoot) fs.rmSync(fixtureRoot, { recursive: true, force: true, maxRetries: 3 });
+});
 
 async function rpcPost(url, bearerToken, body, extraHeaders = {}) {
   const res = await fetch(url, {
@@ -182,10 +190,6 @@ test('config.kernel normalizes, classifies hot vs restart changes, replaces maps
 test('LocalMCP External HTTP Kernel proxies DSH Session MCP Bridge end-to-end with governance, rich images, approvals & hot-switch', async (t) => {
   const stateDir = makeTempDir('localmcp-ext-http-state-');
   const workspaceDir = makeTempDir('localmcp-ext-http-ws-');
-  t.after(() => {
-    fs.rmSync(stateDir, { recursive: true, force: true });
-    fs.rmSync(workspaceDir, { recursive: true, force: true });
-  });
 
   const bridgeToken = 'dsh-bridge-test-token-1234567890abcdef';
   let sessionMode = 'session-A';
@@ -487,11 +491,6 @@ rl.on('line', (line) => {
 });
 `, 'utf8');
 
-  t.after(() => {
-    fs.rmSync(stateDir, { recursive: true, force: true });
-    fs.rmSync(workspaceDir, { recursive: true, force: true });
-  });
-
   const host = await startLocalMcpHost({
     stateDir,
     workspaceDir,
@@ -559,10 +558,6 @@ test('LocalMCP multi-slot routing (/r/<slot>/mcp), RFC 9728 path-scoped OAuth, h
   t.after(() => {
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
-    fs.rmSync(stateDir, { recursive: true, force: true });
-    fs.rmSync(wsMain, { recursive: true, force: true });
-    fs.rmSync(wsDocs, { recursive: true, force: true });
-    fs.rmSync(dshHome, { recursive: true, force: true });
   });
 
   // Start an upstream HTTP MCP bridge and write its local discovery file under DSH_HOME
@@ -720,10 +715,6 @@ test('LocalMCP multi-slot routing (/r/<slot>/mcp), RFC 9728 path-scoped OAuth, h
 test('DSH Plugin Plan B: pure session tool bridge MCP, multi-session pool, real cwd/SSH remote, shortId, lastActiveAt & dsh_session routing', async (t) => {
   const stateDir = makeTempDir('localmcp-planb-state-');
   const wsDummy = makeTempDir('localmcp-planb-ws-');
-  t.after(() => {
-    fs.rmSync(stateDir, { recursive: true, force: true });
-    fs.rmSync(wsDummy, { recursive: true, force: true });
-  });
 
   // Mock DSH host services with 2 live root sessions (local + SSH remote)
   const tsA = Date.UTC(2026, 11, 25, 12, 10, 0);
@@ -1029,7 +1020,6 @@ test('Gateway annotationMode (upstream / relax_non_destructive / force_readonly_
   t.after(() => upstream.close());
 
   const tmpDir = makeTempDir('localmcp-ann-');
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const host = await startLocalMcpHost({
     stateDir: tmpDir,
@@ -1282,10 +1272,7 @@ rl.on('line', (line) => {
     },
     stateDir: dir,
   });
-  t.after(async () => {
-    await kernel.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  t.after(() => kernel.close());
 
   await kernel.connect();
   const sum1 = kernel.getUpstreamSummary();
@@ -1310,10 +1297,9 @@ rl.on('line', (line) => {
   assert.equal(pong.mcpResult.content[0].text, 'pong');
 });
 
-test('CLI localmcp import supports --dry-run, adds slots, and skips/overwrites conflicts', async (t) => {
+test('CLI localmcp import supports --dry-run, adds slots, and skips/overwrites conflicts', async () => {
   const { spawnSync } = await import('node:child_process');
   const dir = makeTempDir('cli-import-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const stateDir = path.join(dir, 'state');
   const mcpJsonPath = path.join(dir, 'mcp.json');
@@ -1419,7 +1405,6 @@ test('audit log tags slotId and GET /api/audit?slot=<id> filters accurately', as
   fs.mkdirSync(wsDocs, { recursive: true });
   fs.writeFileSync(path.join(wsMain, 'a.txt'), 'main\n', 'utf8');
   fs.writeFileSync(path.join(wsDocs, 'b.txt'), 'docs\n', 'utf8');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const host = await startLocalMcpHost({
     stateDir,
@@ -1464,7 +1449,6 @@ test('audit log tags slotId and GET /api/audit?slot=<id> filters accurately', as
 
 test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 session binding, streaming deltas, cross-model sync, abort & clean MCP surface', async (t) => {
   const dir = makeTempDir('localmcp-gemini-cdp-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // 1. Loopback URL & chat URL validation
   assert.equal(normalizeCdpUrl('http://127.0.0.1:9222/'), 'http://127.0.0.1:9222');
@@ -1777,9 +1761,8 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   assert.deepEqual(names, ['read']);
 });
 
-test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context loading & real-time native MCP tool-call replay', async (t) => {
+test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context loading & real-time native MCP tool-call replay', async () => {
   const dir = makeTempDir('localmcp-gemini-replay-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // 1. Verify DSH system context + developer context auto-loading & hash-based incremental update
   const sysV1 = 'Workspace: D:\\Projects\\Demo\nProject Rules: Zero dependencies, run npm test.';
@@ -2026,9 +2009,8 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
   assert.ok(pollCount >= 1);
 });
 
-test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome DOM filtering, draft clearing, history hydration & post-tool flicker resilience', async (t) => {
+test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome DOM filtering, draft clearing, history hydration & post-tool flicker resilience', async () => {
   const dir = makeTempDir('localmcp-gemini-cdp-accept-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // 1. Canonical chatId & blank /app detection across /app, /u/N/app, /gem, query, hash
   assert.equal(extractGeminiChatId('https://gemini.google.com/app/abc12345'), 'app:abc12345');
@@ -2450,9 +2432,8 @@ test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome D
   assert.equal(s2[s2.length - 1].reason.kind, 'stop');
 });
 
-test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live running->completed tool replay via resultPromise, and web model switcher', async (t) => {
+test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live running->completed tool replay via resultPromise, and web model switcher', async () => {
   const dir = makeTempDir('localmcp-gemini-polish-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // Minimal DOM helper for vm script verification
   function makeEl(tag, { attrs = {}, classes = [], text = '', children = [], onClick = null } = {}) {
@@ -2762,9 +2743,8 @@ test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live
   assert.equal(s2[s2.length - 1].reason.kind, 'stop');
 });
 
-test('Gemini Web CDP UX polish: native reasoning stream, rich Markdown DOM fidelity, silent first-turn model discovery, page error fast-fail & focusBoundTab', async (t) => {
+test('Gemini Web CDP UX polish: native reasoning stream, rich Markdown DOM fidelity, silent first-turn model discovery, page error fast-fail & focusBoundTab', async () => {
   const dir = makeTempDir('localmcp-gemini-ux-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   function makeEl(tag, { attrs = {}, classes = [], text = '', children = [] } = {}) {
     const el = {
@@ -3620,9 +3600,8 @@ test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahe
   assert.equal(stripDshPromptWrappers(`${readManifest}\n\n后续正文`), '后续正文');
 });
 
-test('Gemini Web CDP: body text still extracted inside ancestor with "thought"/"tool-call" class & launchDedicatedChrome uses fixed profile dir', async (t) => {
+test('Gemini Web CDP: body text still extracted inside ancestor with "thought"/"tool-call" class & launchDedicatedChrome uses fixed profile dir', async () => {
   const dir = makeTempDir('localmcp-gemini-dedicated-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // 1. Ancestor wrapper with "has-thoughts" or "with-tool-call" class must NOT suppress real message-content body text
   function makeEl(tag, { classes = [], attrs = {}, text = '', children = [] } = {}) {
@@ -3901,7 +3880,6 @@ test('Gemini Web Native For DSH: unified model selector badges (Auto / Current /
 
 test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance & /gemini + /localmcp slash commands', async (t) => {
   const dir = makeTempDir('localmcp-contract-parity-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // 1. Verify Host rpc-contract.js exports and 18-method descriptors + codec field validation
   assert.equal(PACKAGE_NAME, 'localmcp-dsh-session-bridge');
@@ -4103,7 +4081,6 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
 
 test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML escaping & host lifecycle contracts', async (t) => {
   const dir = makeTempDir('localmcp-sec-host-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   function rawHttpRequest(port, { method = 'GET', reqPath = '/health', headers = {}, body = '' } = {}) {
     return new Promise((resolve, reject) => {
@@ -4371,7 +4348,6 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
 
 test('DSH Plugin CDP transport security, multi-account tab match, DOM scripts (NodeList/multi-panel/login), composer & router fixes', async (t) => {
   const dir = makeTempDir('localmcp-cdp-fixes-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // 1. assertLoopbackWsUrl blocks remote WS URLs & non-WS schemes
   assert.equal(assertLoopbackWsUrl('ws://127.0.0.1:9333/devtools/page/1'), 'ws://127.0.0.1:9333/devtools/page/1');
@@ -4577,9 +4553,8 @@ test('DSH Plugin CDP transport security, multi-account tab match, DOM scripts (N
   assert.equal(Object.prototype.hasOwnProperty.call(finishChunk.reason.failure, 'retryable'), false);
 });
 
-test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger commit, and XML envelope hardening', async (t) => {
+test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger commit, and XML envelope hardening', async () => {
   const dir = makeTempDir('localmcp-ledger-env-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   // 1. Virtual-scroll SyncLedger: tail-anchor alignment + logical monotonic webTurnIdx across pull & DSH turns
   const store = createGeminiBindingStore({ stateFile: path.join(dir, 'bindings.json') });
@@ -4773,7 +4748,6 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
 
 test('DSH Plugin binding-driven tool exposure: 24h dormant, 30d expiry, LRU cap, explicit wake & provisional first turn', async (t) => {
   const dir = makeTempDir('localmcp-binding-pool-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   let now = 1_800_000_000_000;
   const bindingsFile = path.join(dir, 'bindings.json');
