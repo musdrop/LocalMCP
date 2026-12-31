@@ -1132,6 +1132,7 @@ export function createGeminiCdpLlmAdapter({
           || latest?.chatUrl !== binding?.chatUrl || latest?.tabId !== binding?.tabId) return { status: 'busy' };
       const { efforts } = await checkPicker(client, cdpSessionId, {
         signal, page, modelLabel, reasoningEffort: selection.reasoningEffort, expectedChatId, inspectOnly: true,
+        allowMenuRecovery: Boolean(beforeSend && sid && handle.tab?.id && handle.tab.id === binding?.tabId),
         temporary: handle.temporary, pageUrl: page.href,
         sessionId: sid, tabId: handle.tab?.id || '', isOwn: handle.temporary ? false : true,
       });

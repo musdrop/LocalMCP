@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Paused queued retries when a bound Gemini tab stops responding or a model check cannot finish. A recovered tab or ordinary sync no longer sends the whole backlog. Keep one message in the DSH queue and confirm it, or remove them all.
 - Added automatic recovery for frozen and discarded Gemini tabs before sending. The plugin first tries to restore the original tab in the background and may bring it to the front once. A single new message continues after account, chat, draft and history checks. Passive checks never switch tabs.
 - Preserved the selected reasoning level when a check times out. Recovering a reply never repeats a submission.
+- Fixed model checks leaving the Gemini picker open when Chrome keeps the editor focused in a hidden window. The plugin verifies the selection and closes the matching popover with its own button.
 - Changed the prompt format to version 3. Before upgrading, verify outstanding deliveries, resolve queued retries and sync web turns you want to keep in DSH. Unbind only chats that use the old format. Both sides retain their history. The plugin no longer parses legacy tags.
 - Added distinct modes for full system replacements, named patches and numbered continuations, with shorter tags for history, notices, steering and attachments.
 - Fixed queued messages getting stuck after a cancelled or failed check. A web draft still blocks sending even when new replies were imported successfully.

@@ -1310,7 +1310,7 @@ function makePickerPage() {
       doc.visibilityState = doc.hidden ? 'hidden' : 'visible';
       doc.hasFocus = () => !doc.hidden;
     }
-    const value = params.expression.includes('ready: inputFound')
+    const value = !state.useDomProbe && params.expression.includes('ready: inputFound')
       ? { ready: true, busy: false, href: win.location.href, ...state.page }
       : run(params.expression);
     return { result: { value: structuredClone(value) } };
@@ -1332,6 +1332,120 @@ function backgroundPicker() {
   const page = run(buildReadyAndBaselineScript({ probe: true }));
   return { ...fixture, settings: { page, modelLabel: 'Helium', timeoutMs: 160, allowMenuRecovery: true } };
 }
+
+// A hidden Chrome window can retain focus on the empty editor. The Gemini
+// popover lives under the same switcher as its dedicated toggle button.
+function retainEditorFocus({ doc, win, el, root, button, state, close, open }) {
+  Object.assign(doc, { hidden: true, visibilityState: 'hidden', hasFocus: () => true });
+  win.performance = { timeOrigin: 1234 };
+  win.navigator = { userActivation: { isActive: false } };
+  doc.querySelector('.ql-editor').focus();
+  root.setAttribute('data-test-id', 'bard-mode-popover-menu');
+  const trigger = el('gem-button', { attrs: { 'data-test-id': 'bard-mode-menu-button' }, children: [button] });
+  button.setAttribute('data-test-id', '');
+  const switcher = el('bard-mode-switcher', { children: [trigger, root] });
+  switcher.matches = sel => sel === ':hover' && !!state.hover;
+  doc.childNodes = [...doc.childNodes.filter(n => n !== root && n !== button), switcher];
+  state.useDomProbe = true;
+  state.toggles = 0;
+  button.onClick = trigger.onClick = () => {
+    if (!root.childNodes.length) return open();
+    state.toggles++;
+    if (!state.stuck) close();
+  };
+  return { trigger, switcher };
+}
+
+test('picker closes its own hidden popover when Chrome retains editor focus, including on cancellation', async () => {
+  const f = backgroundPicker();
+  retainEditorFocus(f);
+  const { sync, state, settings, root, doc } = f;
+  const editor = doc.activeElement;
+  const pick = { ...settings, reasoningEffort: 'low' };
+  assert.deepEqual((await sync({ ...pick, inspectOnly: true, allowMenuRecovery: false })).efforts, ['low', 'medium', 'high']);
+  assert.equal((await sync(pick)).verified.reasoningEffort, 'low');
+  const controller = new AbortController();
+  state.onExpand = () => controller.abort();
+  await assert.rejects(sync({ ...pick, signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(doc.activeElement, editor);
+  assert.equal(root.childNodes.length, 0);
+  assert.equal(state.toggles, 3);
+  assert.equal(state.escapes, 0);
+  assert.deepEqual(state.clicks, []);
+});
+
+test('picker recovers an expanded matching hidden popover with retained focus only for its bound send', async () => {
+  const f = backgroundPicker();
+  retainEditorFocus(f);
+  f.open();
+  f.root.querySelector('[value="thinking_level"]').click();
+  const pick = { ...f.settings, reasoningEffort: 'low' };
+  for (const overrides of [
+    { inspectOnly: true, allowMenuRecovery: false }, { allowMenuRecovery: false },
+    { modelLabel: 'Neon' }, { reasoningEffort: 'high' }, { page: { ...pick.page, tabTaken: true } },
+  ]) {
+    await assert.rejects(f.sync({ ...pick, ...overrides }), { status: 'busy', submitted: false });
+  }
+  assert.equal(f.state.toggles, 0);
+  assert.equal((await f.sync(pick)).verified.reasoningEffort, 'low');
+  assert.equal(f.root.childNodes.length, 0);
+  assert.equal(f.state.opens, 1);
+  assert.equal(f.state.toggles, 1);
+  assert.equal(f.state.escapes, 0);
+  assert.deepEqual(f.state.clicks, []);
+});
+
+test('picker rechecks a retained-focus selection and draft inside the final toggle', async () => {
+  for (const change of ['level', 'draft', 'foreground', 'account', 'history']) {
+    const f = backgroundPicker();
+    retainEditorFocus(f);
+    f.open();
+    f.root.querySelector('[value="thinking_level"]').click();
+    const original = f.client.send;
+    let checked = false;
+    f.client.send = (method, params) => {
+      if (params.expression?.includes('bard-mode-popover-menu')) {
+        checked = true;
+        if (change === 'level') f.root.querySelector('[value="thinking_level"] [aria-checked="true"]').setAttribute('aria-checked', 'false');
+        if (change === 'draft') f.doc.activeElement.textContent = 'unsent';
+        if (change === 'foreground') f.doc.hidden = false;
+        if (change === 'account') f.setHref('https://gemini.google.com/u/1/app/chat1234');
+        if (change === 'history') f.doc.childNodes.push(f.el('user-query', { text: 'new question' }));
+      }
+      return original(method, params);
+    };
+    await assert.rejects(f.sync({ ...f.settings, reasoningEffort: 'low' }), { submitted: false }, change);
+    assert.equal(checked, true, change);
+    assert.equal(f.state.toggles, 0, change);
+    assert.equal(f.state.escapes, 0, change);
+    assert.deepEqual(f.state.clicks, [], change);
+  }
+});
+
+test('picker will not toggle an active, changed or ambiguous hidden popover, or fall back to Escape', async () => {
+  for (const change of ['visible', 'draft', 'menu focus', 'hover', 'user activity', 'modal', 'detached', 'duplicate', 'reload', 'stuck']) {
+    const f = backgroundPicker();
+    const { trigger, switcher } = retainEditorFocus(f);
+    const { doc, win, state, root, el } = f;
+    state.onExpand = () => {
+      if (change === 'visible') doc.visibilityState = 'visible';
+      if (change === 'draft') doc.activeElement.textContent = 'draft';
+      if (change === 'menu focus') root.querySelector('gem-menu').focus();
+      if (change === 'hover') state.hover = true;
+      if (change === 'user activity') win.navigator.userActivation.isActive = true;
+      if (change === 'modal') doc.childNodes.push(el('div', { attrs: { role: 'dialog' } }));
+      if (change === 'detached') root.parentElement = null;
+      if (change === 'duplicate') switcher.appendChild(el('gem-button', { attrs: { 'data-test-id': trigger.getAttribute('data-test-id') } }));
+      if (change === 'reload') win.performance.timeOrigin++;
+      if (change === 'stuck') state.stuck = true;
+    };
+    await assert.rejects(f.sync(f.settings), { submitted: false }, change);
+    assert.equal(state.toggles, change === 'stuck' ? 1 : 0, change);
+    assert.equal(state.escapes, 0, change);
+    assert.equal(state.opens, 1, change);
+    assert.deepEqual(state.clicks, [], change);
+  }
+});
 
 test('picker waits through both exit animations and never presses Escape on the closing previous menu', async () => {
   const { sync, state, open, close, root, settings } = backgroundPicker();
@@ -1724,6 +1838,25 @@ test('a saved level is rechecked before host validation after an idle timeout, w
   assert.ok(model.reasoning.efforts.some(e => e.id === selection.reasoningEffort));
   assert.equal(results.at(-1).result.status, 'ok');
   assert.deepEqual(page.state.clicks, ['Helium']);
+});
+
+test('Helium low preflight can read an already expanded hidden picker without operating it or switching models', async () => {
+  const { adapter, page } = makePickerAdapter();
+  retainEditorFocus(page);
+  page.state.model = 'Helium';
+  page.updateButton();
+  page.open();
+  page.root.querySelector('[value="thinking_level"]').click();
+  const selection = { model: 'web:Helium', reasoningEffort: 'low' };
+  const signal = new AbortController().signal;
+  assert.equal((await adapter.probeModelSelection('bound', selection, signal)).status, 'busy');
+  assert.equal(await adapter.recheckSelectionForStep('bound', selection, signal), undefined);
+  const result = await adapter.prepareCall(GEMINI_CDP_PROVIDER_ID, selection.model, signal);
+  assert.ok(result.model.reasoning.efforts.some(e => e.id === 'low'));
+  assert.equal(page.state.opens, 1);
+  assert.equal(page.state.toggles, 0);
+  assert.equal(page.state.escapes, 0);
+  assert.deepEqual(page.state.clicks, []);
 });
 
 test('Helium low survives TTL during the checked step only and an unreadable picker never implies unsupported', async t => {

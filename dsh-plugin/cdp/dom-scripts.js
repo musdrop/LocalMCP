@@ -1309,15 +1309,48 @@ export function buildReadModelMenuOptionsScript(expectedChatId) {
     }
     const thinking = Array.from(modeMenu?.querySelectorAll('[value="thinking_level"]') || [])
       .find(el => isVisible(el) && el.getAttribute('aria-hidden') !== 'true');
+    const hidden = document.hidden === true && document.visibilityState === 'hidden';
     return {
       options: options.filter(o => !duplicates.has(o.label.toLowerCase())), menu: menus.length > 0,
-      menuCount: menus.length,
-      background: document.hidden === true && document.visibilityState === 'hidden' && document.hasFocus?.() === false,
+      menuCount: menus.length, hidden,
+      background: hidden && document.hasFocus?.() === false,
       thinkingExpanded: thinking?.getAttribute('aria-expanded') === 'true',
       ambiguous: Array.from(duplicates),
       hasModelRows: Boolean(modeMenu?.querySelector?.('[data-mode-id]')),
       hasThinkingLevels: isVisible(thinking) && !thinking.disabled && !thinking.hasAttribute?.('disabled') && thinking.getAttribute('aria-disabled') !== 'true',
     };
+  })()`;
+}
+
+// Chrome can keep the empty editor focused in a hidden window. Only toggle
+// the dedicated control of this open popover, never send a key to the editor.
+export function buildCloseHiddenModelMenuScript(expectedChatId, page, selection) {
+  return `(() => {
+    ${pickerTargetGuard(expectedChatId)}
+    ${DOM_IS_VISIBLE_PREAMBLE}
+    const menus = ${visibleModelMenus};
+    if (menus.length !== 1 || document.hidden !== true || document.visibilityState !== 'hidden'
+        || document.hasFocus?.() !== true || window.navigator?.userActivation?.isActive) return {};
+    const menu = menus[0];
+    const switcher = menu.closest('[data-test-id="bard-mode-popover-menu"]')?.closest('bard-mode-switcher');
+    const triggers = Array.from(document.querySelectorAll('[data-test-id="bard-mode-menu-button"]')).filter(isVisible);
+    const trigger = triggers[0];
+    if (!switcher || switcher.closest(${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)})
+        || triggers.length !== 1 || trigger.closest('bard-mode-switcher') !== switcher
+        || switcher.matches(':hover') || trigger.disabled || trigger.getAttribute('aria-disabled') === 'true') return {};
+    const active = document.activeElement;
+    if (active !== document.body && !active?.matches('.ql-editor[contenteditable="true"]')) return {};
+    const popups = document.querySelectorAll('gem-menu, [role="menu"], [role="listbox"], [role="dialog"], [aria-modal="true"], dialog[open]');
+    if (Array.from(popups).some(el => isVisible(el) && el.closest('gem-menu') !== menu)) return {};
+    const current = ${buildReadyAndBaselineScript({ probe: true })};
+    if (!current.ready || current.needsLogin || current.busy || current.hasDraft || current.editing || current.attachmentCount
+        || current.userQueryCount !== ${JSON.stringify(page?.userQueryCount)} || current.responseCount !== ${JSON.stringify(page?.responseCount)}) return {};
+    ${selection ? `const levels = ${buildThinkingLevelScript({ modelLabel: selection.modelLabel })};
+    if (levels.reasoningEffort !== ${JSON.stringify(selection.reasoningEffort)}) return {};` : ''}
+    const button = trigger.matches('button') ? trigger : trigger.querySelector('button');
+    if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true' || (button.form && button.type === 'submit')) return {};
+    button.click();
+    return { toggled: true };
   })()`;
 }
 

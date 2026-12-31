@@ -3,7 +3,7 @@
 import { assertLoopbackWsUrl, createCdpClient, evalJson, fetchWithTimeout, GEMINI_APP_URL, resolveCdpTransport, sleep } from './transport.js';
 import { GEMINI_THINKING_LEVELS } from './dom-selectors.js';
 import {
-  buildClickModelOptionScript, buildDetectModelSwitcherScript, buildOpenModelMenuScript,
+  buildClickModelOptionScript, buildCloseHiddenModelMenuScript, buildDetectModelSwitcherScript, buildOpenModelMenuScript,
   buildReadModelMenuOptionsScript, buildReadyAndBaselineScript, buildThinkingLevelScript, guardPickerPage,
 } from './dom-scripts.js';
 
@@ -80,7 +80,7 @@ export async function syncModelPicker(client, cdpSessionId, {
   let switched = false;
   let sawAmbiguous = false;
   const readMenu = buildReadModelMenuOptionsScript(expectedChatId);
-  const menuBusy = () => unavailable('busy', 'Gemini 网页模型菜单仍在使用，消息未发送。请在绑定页按 Esc 收起菜单后重试。');
+  const menuBusy = () => unavailable('busy', '无法确认 Gemini 网页模型菜单已收起，消息未发送。请核对绑定页，必要时按 Esc 收起菜单后重试。');
   const closeWait = Math.min(320, Math.max(60, settle));
 
   // A menu can stay mounted during its exit animation. Never toggle the
@@ -95,6 +95,17 @@ export async function syncModelPicker(client, cdpSessionId, {
     return menu;
   }
 
+  // A toggle is safe only once. The page script checks the open popover and
+  // its owner in the same evaluation as the click. Never fall back to Escape.
+  async function closeFocusedMenu(run, selection) {
+    if (!page?.hidden || page.tabTaken || !Number.isFinite(page.documentId)) return false;
+    const result = await run(buildCloseHiddenModelMenuScript(expectedChatId, page, selection));
+    if (!result?.toggled) return false;
+    const read = () => run(readMenu);
+    const after = await waitForClose(read, await read(), selection ? signal : undefined);
+    return Boolean(after?.hidden && !after.menu && !after.code);
+  }
+
   async function dismissMenu({ backgroundOnly = false } = {}) {
     // Cleanup must also run on cancellation. Keep the original document,
     // account and chat guards even after the request signal has aborted.
@@ -106,7 +117,10 @@ export async function syncModelPicker(client, cdpSessionId, {
       const menu = await read();
       if (!menu || menu.code || menu.menuCount > 1) return false;
       if (!menu.menu && !menu.options?.length) return true;
-      if (page?.hidden && menu.background === false) return false;
+      if (page?.hidden && menu.background === false) {
+        if (!menu.hidden || !ownsMenu || attempt || menu.menuCount !== 1) return false;
+        return closeFocusedMenu(cleanupEval);
+      }
       if (backgroundOnly && (!menu.background || menu.menuCount !== 1 || signal?.aborted)) return false;
       // On a visible page, retry only if Escape just collapsed the levels.
       if (attempt && (menu.menuCount !== 1 || (!menu.background && !(expanded && !menu.thinkingExpanded)))) return false;
@@ -154,10 +168,19 @@ export async function syncModelPicker(client, cdpSessionId, {
     if (!ownsMenu && opened.alreadyOpen) {
       const visible = await waitForClose(() => evaluate(readMenu), await evaluate(readMenu), signal);
       if (visible?.menu) {
-        // Only a send to this exact idle, background chat may recover a
-        // leftover picker. Discovery and model previews leave it alone.
-        if (!allowMenuRecovery || inspectOnly || !target || !expectedChatId || !Number.isFinite(page?.documentId)
-            || page.tabTaken || !page.hidden || !visible.background || visible.menuCount !== 1) throw menuBusy();
+        // Only a send to this exact idle, hidden chat may reuse a leftover
+        // picker. Discovery and model previews leave it alone.
+        if (!allowMenuRecovery || !target || !expectedChatId || !Number.isFinite(page?.documentId)
+            || page.tabTaken || !page.hidden || visible.menuCount !== 1) throw menuBusy();
+        if (inspectOnly || !visible.background) {
+          // An already expanded picker can prove the current selection without
+          // opening, expanding or choosing anything. Preflight only reads it.
+          if (!visible.hidden || !visible.thinkingExpanded || hasAmbiguous(visible)) throw menuBusy();
+          await checkIdleBeforeChange();
+          const observed = await evaluate(buildThinkingLevelScript({ modelLabel, expectedChatId }));
+          if (!observed?.reasoningEffort || (requested && observed.reasoningEffort !== reasoningEffort)) throw menuBusy();
+          return { ...visible, options: observed.options, observed };
+        }
         if (!await dismissMenu({ backgroundOnly: true })) throw menuBusy();
       }
       await checkIdleBeforeChange();
@@ -256,6 +279,7 @@ export async function syncModelPicker(client, cdpSessionId, {
       }
       const pill = await detect(modelLabel);
       if (!pill?.alreadySelected || (menu.menu && !model.selected)) {
+        if (menu.observed) throw menuBusy();
         await checkIdleBeforeChange();
         const picked = await evaluate(buildClickModelOptionScript(model.label, model.modeId, expectedChatId));
         if (!picked?.selected) throw unconfirmed();
@@ -275,7 +299,7 @@ export async function syncModelPicker(client, cdpSessionId, {
       if (requested || target) throw unconfirmed();
       return {};
     }
-    let state = await readLevels(menu, label);
+    let state = menu.observed || await readLevels(menu, label);
     if (requested && !inspectOnly && effort && state.efforts?.includes(reasoningEffort) && state.reasoningEffort !== reasoningEffort) {
       await checkIdleBeforeChange();
       const result = await evaluate(buildThinkingLevelScript({ modelLabel: label, expectedChatId, select: reasoningEffort }));
@@ -289,6 +313,10 @@ export async function syncModelPicker(client, cdpSessionId, {
     const applied = requested && !inspectOnly && state.reasoningEffort === reasoningEffort;
     const pill = target || menu.menu ? await waitForButton(label, applied) : undefined;
     const conflicting = pill?.reasoningEffort && pill.reasoningEffort !== state.reasoningEffort;
+    if (menu.observed) {
+      if (conflicting) throw menuBusy();
+      if (!inspectOnly && !await closeFocusedMenu(evaluate, menu.observed)) throw menuBusy();
+    }
     const finalMenu = state.menu && typeof state.menu === 'object' ? state.menu : menu;
     const finalOptions = Array.isArray(state.options) && state.options.length ? state.options : menu.options;
     const complete = isMenuComplete(finalMenu, finalOptions)
