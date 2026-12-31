@@ -19,7 +19,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Gemini Web Native For DSH / DSH 原生 Gemini Web 会话 (`dsh-plugin` v0.3.0)
 
+- Paused queued retries when a bound Gemini tab stops responding or a model check cannot finish. A recovered tab or ordinary sync no longer sends the whole backlog. Keep one message in the DSH queue and confirm it, or remove them all.
+- Added automatic recovery for frozen and discarded Gemini tabs before sending. The plugin first tries to restore the original tab in the background and may bring it to the front once. A single new message continues after account, chat, draft and history checks. Passive checks never switch tabs.
+- Preserved the selected reasoning level when a check times out. Recovering a reply never repeats a submission.
+- Changed the prompt format to version 3. Before upgrading, verify outstanding deliveries, resolve queued retries and sync web turns you want to keep in DSH. Unbind only chats that use the old format. Both sides retain their history. The plugin no longer parses legacy tags.
+- Added distinct modes for full system replacements, named patches and numbered continuations, with shorter tags for history, notices, steering and attachments.
+- Fixed queued messages getting stuck after a cancelled or failed check. A web draft still blocks sending even when new replies were imported successfully.
 - Reduced repeated system instructions when switching models. With a confirmed baseline, the plugin can send just the added, changed or retired sections. It tracks section hashes and resumes oversized updates across turns.
+- Fixed stale system instructions after web forks, reordered sections and interrupted updates. Late confirmations now check the original delivery state before advancing it.
+- Removed duplicate system prompts and repeated runtime notices. New notices in confirmed exchanges no longer resend the question and answer. Long questions can defer a continuation without spending a send attempt. Continued notices include attachment references only in the first part.
 - Added automatic cleanup for background Gemini chat tabs opened by the plugin. The default idle time is 10 minutes with a soft limit of 5 tabs. Cleanup protects drafts and unsynced work, keeps bindings and reopens the original chat on the next send. Both settings are available under Advanced settings.
 - Verified reloads restart the idle timer. Switching away from a chat and back protects the tab from cleanup. When several tabs show the same chat, the plugin checks the account and prefers its own tab for sync, sending, focus and reconnection.
 - Fixed first sends failing when the editor loads before the model menu. After a failed check, a manual retry can reuse the same session’s unchanged, empty tab for five minutes. The plugin still verifies the selected model before sending.
