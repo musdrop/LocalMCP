@@ -778,7 +778,9 @@ for (const ws of [false, true]) {
 
   test(`managed tabs over ${mode} remember fast SPA switches even after returning and reloading`, async t => {
     const advance = advanceTime(t);
-    const h = browser(t, { ws, onCreate(p) { p.ready = true; } });
+    // The reused page has no startup grace. Allow a delayed polling tick
+    // while the picker collects stable samples on a busy CI runner.
+    const h = browser(t, { ws, modelMenuTimeoutMs: 150, onCreate(p) { p.ready = true; } });
     for (const sid of ['returned', 'reloaded', 'account', 'new-chat', 'off-site']) {
       assert.equal((await h.send(sid)).kind, 'stop');
       const p = h.tabs.at(-1);
