@@ -26,7 +26,7 @@ const inspectOnly = new Set(['preflight', 'peek', 'before_send']);
 const modes = new Set([...inspectOnly, 'pull', 'auto_pull', 'merge', 'pull_only', 'accept_revision', 'retry_delivery', 'recover_reply', 'dsh_wins', 'rebind_fresh']);
 
 export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy, status, locks, recover,
-  writeReply, commitReply, stableMs = 2000 }) {
+  writeReply, commitReply, canRecoverInterrupted, stableMs = 2000 }) {
   const observations = new Map();
   // The Host already accepted a local message. If the web tail is still
   // generating, persist that ordering constraint until it can be inspected.
@@ -45,7 +45,7 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
 
   async function receiveLateReply(sid, binding, { signal, syncToken, guarded, report, committedImport }) {
     const pending = binding.pendingDelivery;
-    const valid = () => syncToken && syncToken === token(sid) && canRecoverReply(store.get(sid));
+    const valid = () => syncToken && syncToken === token(sid) && canRecoverReply(store.get(sid), sid, canRecoverInterrupted);
     if (!valid()) return report('stale_confirmation');
     let first, page, reply;
     for (let i = 0; i < 2; i++) {

@@ -256,6 +256,7 @@ export function apply(ctx, config = {}) {
     isTabSessionBusy: sid => !!ctx.agents.get(sid) && isSessionTurnOpen(sid),
     onWebTurnsPulled: appendWebTurnsToDshSession,
     onReplyRecovered: writer.appendRecoveredReply,
+    canRecoverInterrupted: writer.canRecoverInterrupted,
     resolveAttachmentPath: (kind, ref) => {
       if (!ref) return '';
       try {

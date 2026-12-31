@@ -20,12 +20,12 @@ const testImage = fileURLToPath(new URL('../docs/panel.png', import.meta.url));
 // first-frame checks and stream continuation are the production code paths.
 function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {}) {
   const time = Date.now();
-  const state = { ticks: 0, seconds: 0, stops: 0, sends: 0, fullReads: [], views: [], settings,
+  const state = { ticks: 0, seconds: 0, stops: 0, sends: 0, opens: 0, fullReads: [], views: [], settings,
     history: [], writes: [], messages: [user], historyReads: 0, uploads: [], prompts: [], uploaded: 0, cleanups: 0 };
   t.mock.method(Date, 'now', () => time + state.seconds * 1000);
   const store = createGeminiBindingStore({ stateFile: null });
   store.set(sid, { chatUrl: href, tabId: 'tab' });
-  const { ctx, writes } = importHost(sid, { lastTurn: 1, messages: state.messages, flush: async () => state.flush?.() });
+  const { ctx, writes, events, boundary } = importHost(sid, { lastTurn: 1, messages: state.messages, flush: async () => state.flush?.() });
   state.writes = writes;
   const writer = createWebTurnWriter(ctx, { geminiBindingStore: store, hasActiveTurn: () => state.running });
   t.after(() => writer.dispose());
@@ -44,6 +44,19 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
       state.historyReads++;
       state.beforeHistory?.(state.historyReads);
       return { ...base, turns: state.history, href: state.location || href, busy: false, editing: !!state.editing };
+    }
+    if (x.includes('openedMenu') && x.includes('alreadyOpen')) {
+      state.opens++;
+      state.menu = true;
+      return { ...base, found: true, openedMenu: true };
+    }
+    if (x.includes('hasModelRows') || x.includes('state.efforts')) {
+      const options = state.menu ? [{ label: 'Neon', selected: true }] : [];
+      return { ...base, menu: !!state.menu, menuCount: Number(!!state.menu), options, hasThinkingLevels: true,
+        modelLabel: 'Neon', efforts: state.levels ?? ['low', 'medium', 'high'], reasoningEffort: 'low' };
+    }
+    if (x.includes('alreadySelected') && !x.includes('sendSels')) {
+      return { ...base, found: true, alreadySelected: true, currentText: 'Neon', reasoningEffort: 'low' };
     }
     if (x.includes('at-mentions-menu-redesign-panel')) { typed = ''; return { selected: true, text: 'LocalMCP' }; }
     if (x.includes('attachmentCount: previewCount')) return { ...base, inputFound: true, ready: true, uploading: false, occupied: false, previewCount: state.uploaded };
@@ -90,6 +103,7 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
     send(raw) {
       const m = JSON.parse(raw);
       if (m.method === 'Input.insertText') typed += m.params.text;
+      if (m.method === 'Input.dispatchKeyEvent' && m.params.key === 'Escape') state.menu = false;
       let result = {};
       if (m.method === 'Runtime.evaluate') result = m.params.returnByValue === false
         ? { result: state.failUpload ? {} : { objectId: 'file' } } : { result: { value: evaluate(m.params.expression) } };
@@ -104,6 +118,7 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
   adapter = createGeminiCdpLlmAdapter({ cdpUrl: 'http://127.0.0.1:9222', bindingStore: store,
     getRuntimeSettings: () => state.settings, fetchImpl, WebSocketImpl: Browser, isMainRequest: () => true,
     pollIntervalMs: 2, modelMenuTimeoutMs: 1, onReplyRecovered: writer.appendRecoveredReply,
+    canRecoverInterrupted: writer.canRecoverInterrupted,
     getDshConversationTurns: writer.getDshConversationTurns, isSessionBusy: writer.isSessionTurnOpen, ...opts });
   t.after(() => adapter.disposeAllActiveTurns());
   async function run(signal = AbortSignal.timeout(5000), requestMessages = [user]) {
@@ -120,7 +135,7 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
     return { reason: chunks.at(-1)?.reason, text: chunks.filter(ch => ch.type === 'text-delta').map(ch => ch.text).join(''),
       blocks: chunks.filter(ch => ch.block?.type === 'text').map(ch => ch.block.text) };
   }
-  return { state, run, adapter, store };
+  return { state, run, adapter, store, events, boundary };
 }
 
 function readImage(_, adapter, state) {
@@ -129,6 +144,109 @@ function readImage(_, adapter, state) {
 }
 const emptyTools = () => [0, 1, 2].map(at => ({ at, hasNew: false, containerId: 'u1' }));
 const answer = start => [0, 1, 3].map(dt => ({ at: start + dt, text: 'seen' }));
+
+async function collect(stream) {
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  return chunks;
+}
+
+async function pauseForTool(t, initial, frames = answer(601)) {
+  const h = createBrowser(t, frames, { tool: true, modelMenuTimeoutMs: 1000 });
+  const { adapter, state } = h;
+  const signal = AbortSignal.timeout(8000);
+  const req = { provider: GEMINI_CDP_PROVIDER_ID, sessionId: sid, signal, ...initial, messages: [user] };
+  await adapter.recheckSelectionForStep(sid, initial, signal);
+  const first = await adapter.prepareCall(req.provider, req.model, signal);
+  const sent = await collect(first.stream(req));
+  assert.equal(sent.at(-1).reason.kind, 'tool-calls', JSON.stringify(sent.at(-1)));
+  const block = sent.find(ch => ch.block?.type === 'tool-call').block;
+  adapter.consumeReplayResult(block.id);
+  req.messages.push({ role: 'assistant', content: [block] },
+    { role: 'tool', toolCallId: block.id, content: [{ type: 'text', text: 'ok' }] });
+  if (initial.model === 'web:Neon') assert.deepEqual(adapter.currentModels()[0].reasoningEfforts, ['low', 'medium', 'high']);
+  state.seconds = 600;
+  return { ...h, req };
+}
+
+for (const initial of [{ model: 'web:Neon' }, { model: 'web:Neon', reasoningEffort: 'low' }, { model: GEMINI_CDP_MODEL_ID }]) {
+  test(`Neon high selected mid-turn survives TTL only for the open tool continuation from ${initial.model} ${initial.reasoningEffort || 'default'}`, async t => {
+    const { adapter, state, req, store } = await pauseForTool(t, initial);
+    const { provider, signal } = req;
+    const selection = Object.freeze({ model: 'web:Neon', reasoningEffort: 'high' });
+    const opens = state.opens;
+    await adapter.recheckSelectionForStep(sid, selection, signal);
+    const prepare = (s = signal, options) => adapter.prepareCall(provider, selection.model, s, options);
+    const prepared = await prepare();
+    assert.ok(prepared.model.reasoning?.efforts.some(e => e.id === 'high'));
+    assert.equal((await adapter.resolveModel(provider, selection.model)).reasoning, undefined);
+    assert.equal((await prepare(new AbortController().signal)).model.reasoning, undefined);
+    assert.equal((await prepare(signal, { sessionId: 'other' })).model.reasoning, undefined);
+    assert.equal((await prepare(signal, { account: '1' })).model.reasoning, undefined);
+    const next = { ...req, ...selection };
+    const result = await collect(prepared.stream(next));
+    assert.equal(result.at(-1).reason.kind, 'stop', JSON.stringify(result.at(-1)));
+    assert.deepEqual(result.filter(ch => ch.block).map(ch => ch.block.text), ['seen']);
+    assert.equal(store.get(sid).pendingDelivery, undefined);
+    assert.equal((await prepare()).model.reasoning, undefined);
+    assert.equal(state.opens, opens);
+    assert.equal(state.sends, 1);
+    assert.equal(state.stops, 0);
+    state.levels = ['low'];
+    const fresh = new AbortController().signal;
+    await adapter.recheckSelectionForStep(sid, selection, fresh);
+    assert.deepEqual((await prepare(fresh)).model.reasoning?.efforts.map(e => e.id), ['low']);
+    assert.ok(state.opens > opens);
+    assert.equal(state.sends, 1);
+  });
+}
+
+test('consecutive tools keep one web request across multiple mid-turn changes and expired level checks', async t => {
+  const frames = [{ at: 601, callback: (_, adapter) => adapter.recordExternalToolCall(sid, {
+    name: 'read', arguments: {}, execResult: { content: [] },
+  }) }, ...answer(1201)];
+  const { adapter, state, req } = await pauseForTool(t, { model: 'web:Neon' }, frames);
+  const { model, provider, signal } = req;
+  const opens = state.opens;
+  const prepare = async reasoningEffort => {
+    await adapter.recheckSelectionForStep(sid, { model, reasoningEffort }, signal);
+    return adapter.prepareCall(provider, model, signal);
+  };
+  const high = await prepare('high');
+  const first = await collect(high.stream({ ...req, reasoningEffort: 'high' }));
+  assert.equal(first.at(-1).reason.kind, 'tool-calls');
+  const block = first.find(c => c.block?.type === 'tool-call').block;
+  adapter.consumeReplayResult(block.id);
+  req.messages.push({ role: 'assistant', content: [block] }, { role: 'tool', source: { callId: block.id }, content: [] });
+  state.seconds = 1200;
+  const medium = await prepare('medium');
+  assert.deepEqual(medium.model.reasoning.efforts.map(e => e.id), ['medium']);
+  assert.equal((await collect(high.stream(req))).at(-1).reason.failure.code, 'STALE_TOOL_CONTINUATION');
+  const result = await collect(medium.stream({ ...req, reasoningEffort: 'medium' }));
+  assert.equal(result.at(-1).reason.kind, 'stop');
+  assert.equal(state.sends, 1);
+  assert.equal(state.stops, 0);
+  assert.equal(state.opens, opens);
+});
+
+test('a prepared continuation cannot start a new send, accept another tool or outlive its batch', async t => {
+  const { adapter, state, req } = await pauseForTool(t, { model: GEMINI_CDP_MODEL_ID });
+  const selection = { model: 'web:Neon', reasoningEffort: 'high' };
+  const { provider, signal } = req;
+  await adapter.recheckSelectionForStep(sid, { ...selection, reasoningEffort: 'unknown' }, signal);
+  assert.equal((await adapter.prepareCall(provider, selection.model, signal)).model.reasoning, undefined);
+  await adapter.recheckSelectionForStep(sid, selection, signal);
+  const prepared = await adapter.prepareCall(provider, selection.model, signal);
+  const attempt = async patch => (await collect(prepared.stream({ ...req, ...selection, ...patch }))).at(-1).reason;
+  for (const patch of [{ sessionId: 'other' }, { model: 'web:Other' }, { messages: [user] }, { signal: new AbortController().signal },
+    { messages: [user, { role: 'tool', toolCallId: 'unrelated' }] }]) {
+    assert.equal((await attempt(patch)).failure.code, 'STALE_TOOL_CONTINUATION');
+  }
+  assert.equal((await attempt({})).kind, 'stop');
+  assert.equal((await attempt({})).failure.code, 'STALE_TOOL_CONTINUATION');
+  assert.equal(state.sends, 1);
+  assert.equal(state.stops, 0);
+});
 
 test('a late image from a previous request cannot join the new question in the same session', async t => {
   const h = createBrowser(t, answer(0), { tool: (_, adapter, state) => {
@@ -440,6 +558,49 @@ async function timedOutBrowser(t) {
   const recover = (opts = {}) => h.adapter.syncSessionFromWeb(sid, { mode: 'recover_reply', syncToken, ...opts });
   return { ...h, binding, recover };
 }
+
+test('a legacy interrupted delivery needs the original failed DSH effort check and tool echo for explicit recovery', async t => {
+  const { adapter, store, binding, boundary, events, state } = await timedOutBrowser(t);
+  const pending = { ...binding.pendingDelivery, interrupted: true };
+  store.set(sid, { pendingDelivery: pending });
+  const reason = { kind: 'error', error: { code: 'UNSUPPORTED_REASONING_EFFORT' } };
+  const call = { toolCallId: 'lmcp_echo_fixture' };
+  events.push(['turn/start', { turn: 1 }], ['user/message', user], ['tool/result', { turn: 1, message: call }],
+    ['step/start', { turn: 1, step: 2 }], ['step/end', { turn: 1, step: 2 }], ['turn/end', { turn: 1, reason }]);
+  boundary.lastStepBoundary = { kind: 'end', seq: 4 };
+  const view = () => adapter.getSyncState(sid);
+  const syncToken = view().syncToken;
+  const recover = () => adapter.syncSessionFromWeb(sid, { mode: 'recover_reply', syncToken });
+  assert.equal(view().canRecoverReply, true);
+  assert.equal((await adapter.syncSessionFromWeb(sid, { mode: 'auto_pull' })).status, 'interrupted');
+  for (const patch of [{ cancelled: true }, { userMessageId: 'another' }, { earlier: [{}] }, { containerId: 'undefined' }]) {
+    store.set(sid, { pendingDelivery: { ...pending, ...patch } });
+    assert.equal(view().canRecoverReply, false);
+    assert.equal((await recover()).status, 'stale_confirmation');
+  }
+  store.set(sid, { pendingDelivery: pending });
+  for (const event of [{ kind: 'aborted' }, { kind: 'error', error: { code: 'OTHER' } }]) {
+    events.at(-1)[1].reason = event;
+    assert.equal(view().canRecoverReply, false);
+    assert.equal((await recover()).status, 'stale_confirmation');
+  }
+  events.at(-1)[1].reason = reason;
+  call.toolCallId = 'other';
+  assert.equal(view().canRecoverReply, false);
+  call.toolCallId = 'lmcp_echo_fixture';
+  assert.equal(state.historyReads, 0);
+  state.history[1].terminal = 'stopped';
+  assert.equal((await recover()).status, 'reply_pending');
+  delete state.history[1].terminal;
+  state.flush = () => { throw Error('interrupted flush'); };
+  assert.equal((await recover()).status, 'unavailable');
+  state.flush = undefined;
+  assert.equal((await recover()).status, 'reply_recovered');
+  assert.equal((await recover()).status, 'stale_confirmation');
+  assert.equal(state.sends, 1);
+  assert.equal(state.writes.length, 1);
+  assert.equal(store.get(sid).pendingDelivery, undefined);
+});
 
 test('recovery appends only one assistant message, flushes, and commits exactly the acknowledged attempt', async t => {
   const { adapter, recover, store, binding, state } = await timedOutBrowser(t);

@@ -32,7 +32,7 @@ export function watchModelSelections(ctx, adapter) {
     // refresh can withdraw an option even after the preview has succeeded.
     entry.hidden = result.status === 'ok';
     entry.retryWhenIdle = result.retryWhenIdle === true;
-    if (!entry.hidden && !['model_missing', 'effort_missing'].includes(result.status)) {
+    if (!entry.hidden && !['model_missing', 'effort_missing', 'deferred'].includes(result.status)) {
       entry.timer = setTimeout(() => { entry.hidden = true; }, 9000);
       entry.timer.unref?.();
     }
@@ -45,6 +45,10 @@ export function watchModelSelections(ctx, adapter) {
     const controller = new AbortController();
     const entry = { view: { ...selection, status: 'checking' }, controller };
     checks.set(sid, entry);
+    if (adapter.hasActiveTurn?.(sid)) {
+      record(sid, selection, { status: 'deferred', retryWhenIdle: true });
+      return;
+    }
     entry.timer = setTimeout(async () => {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]);
       let result;
@@ -78,7 +82,7 @@ export function watchModelSelections(ctx, adapter) {
       const tabOnly = Boolean(options?.tabOnly);
       const isTemporary = Boolean(options?.temporary);
       for (const [sid, { view }] of checks) {
-        if (view.status === 'checking' || view.status === 'busy') continue;
+        if (['checking', 'busy', 'deferred'].includes(view.status)) continue;
         const binding = adapter.bindingStore?.get?.(sid);
         if (account) {
           if (binding?.chatUrl && !isGeminiUrl(binding.chatUrl)) continue;

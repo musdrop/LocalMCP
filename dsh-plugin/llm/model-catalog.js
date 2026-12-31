@@ -124,7 +124,6 @@ function copyPriorEffortFields(target, prior) {
 export function createModelCatalog({
   bindingStore = null,
   getRuntimeSettings = () => ({}),
-  getActiveTurns = () => null,
   onModelsUpdated = null,
 } = {}) {
   let source = computeModelSource(getRuntimeSettings());
@@ -247,18 +246,6 @@ export function createModelCatalog({
     } catch (_) { /* non-fatal */ }
   }
 
-  function isProtectedByActiveTurn(modelLabel, account) {
-    const turns = typeof getActiveTurns === 'function' ? getActiveTurns() : null;
-    if (!turns || typeof turns.values !== 'function') return false;
-    for (const turn of turns.values()) {
-      if (!turn || turn.disposed) continue;
-      if (turn.verifiedSelection?.modelLabel !== modelLabel || !turn.verifiedSelection.reasoningEffort) continue;
-      if (normalizeAccountIndex(turn.account || turn.binding?.chatUrl || turn.latestHref) !== account) continue;
-      return true;
-    }
-    return false;
-  }
-
   function getModels(account = activeAccount, { chatId = '', tabId = '', strictTab = false } = {}) {
     const acc = normalizeAccountIndex(account);
     const bucket = accounts.get(acc);
@@ -271,7 +258,7 @@ export function createModelCatalog({
       const hasEfforts = Boolean(entry.reasoningEfforts || entry.reasoningEffort);
       if (hasEfforts) {
         const age = now - entry.effortsCheckedAt;
-        if (!(age >= 0 && age < EFFORT_CACHE_TTL_MS) && !isProtectedByActiveTurn(entry.label, acc)) {
+        if (!(age >= 0 && age < EFFORT_CACHE_TTL_MS)) {
           const { reasoningEffort, reasoningEfforts, effortLanguage, effortsCheckedAt, ...base } = entry;
           entry = base;
         }

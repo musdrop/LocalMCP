@@ -98,6 +98,7 @@ window.__ModuleLoader__.load({
         modelCheckLevelsRemoved: '该模型已无可选推理等级。请先选「跟随网页」，再切回该模型以恢复默认设置。',
         modelCheckEffortMissingAvailable: '所选推理强度已不可用，请改选{efforts}，或使用默认值',
         modelCheckBusy: '网页端正忙或有草稿，暂未核对当前选择，发送前会复核',
+        modelCheckDeferred: '本轮沿用发送时的设置。下一轮提问前会核对新选择。',
         modelCheckLoadingTimeout: '新标签页的模型菜单尚未就绪。消息未发送，请等页面加载完成后在本会话重试。',
         modelCheckUnverified: '暂未确认网页端模型与推理强度，请确认网页正常后刷新模型重试。',
         modelCheckTabUnresponsive: '网页标签页可能已休眠或无响应，暂未核验当前模型与推理强度。请打开对话唤醒页面后再重试。',
@@ -517,6 +518,7 @@ window.__ModuleLoader__.load({
         modelCheckLevelsRemoved: 'This model no longer offers reasoning levels. Select Follow web, then switch back to this model to restore the default.',
         modelCheckEffortMissingAvailable: 'This reasoning level is unavailable. Choose from {efforts} or use the default.',
         modelCheckBusy: 'Gemini Web is busy or has a draft. We’ll check the selection before sending.',
+        modelCheckDeferred: 'This reply keeps its original settings. We’ll check your new selection before the next question.',
         modelCheckLoadingTimeout: 'The model menu in the new tab is not ready. Nothing was sent. Wait for the page to load, then retry in this session.',
         modelCheckUnverified: 'Could not verify this selection on Gemini Web. Confirm the web page is ready, then refresh models to retry.',
         modelCheckTabUnresponsive: 'The web tab may be asleep or unresponsive, so the model and reasoning level could not be verified. Open the chat to wake it, then retry.',
@@ -1640,6 +1642,8 @@ window.__ModuleLoader__.load({
         }
         case 'busy':
           return { status: check.status, text: t('modelCheckBusy'), tone: 'warn', isAlert: false, canRefresh: false };
+        case 'deferred':
+          return { status: check.status, text: t('modelCheckDeferred'), tone: 'info', isAlert: false, canRefresh: false };
         case 'loading_timeout':
           return { status: check.status, text: t('modelCheckLoadingTimeout'), tone: 'warn', isAlert: false, canRefresh: false };
         case 'unverified':

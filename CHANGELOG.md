@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Gemini Web Native For DSH / DSH 原生 Gemini Web 会话 (`dsh-plugin` v0.3.0)
 
+- Fixed an interruption after a tool call when the user changed reasoning levels during a long Gemini Web reply. The current reply keeps its original settings and the next question uses the latest verified choice. **Recover reply** can now recognize earlier deliveries interrupted by this DSH validation error.
 - Paused queued retries when a bound Gemini tab stops responding or a model check cannot finish. A recovered tab or ordinary sync no longer sends the whole backlog. Keep one message in the DSH queue and confirm it, or remove them all.
 - Added automatic recovery for frozen and discarded Gemini tabs before sending. The plugin first tries to restore the original tab in the background and may bring it to the front once. A single new message continues after account, chat, draft and history checks. Passive checks never switch tabs.
 - Preserved the selected reasoning level when a check times out. Recovering a reply never repeats a submission.

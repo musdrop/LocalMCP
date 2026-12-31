@@ -2884,6 +2884,14 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
       canRefresh: false,
     },
     {
+      entry: { model: 'web:Neon', reasoningEffort: 'high', status: 'deferred' },
+      sel: { next: { provider: 'gemini-web-cdp', model: 'web:Neon', reasoningEffort: 'high' } },
+      role: 'status',
+      zhMatch: /本轮沿用发送时的设置.*下一轮提问前会核对新选择/,
+      enMatch: /original settings.*before the next question/,
+      canRefresh: false,
+    },
+    {
       entry: { model: 'web:Helium', status: 'loading_timeout' },
       sel: { current: { provider: 'gemini-web-cdp', model: 'web:Helium' } },
       role: 'status',

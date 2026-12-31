@@ -154,10 +154,13 @@ export function canDeferReviewedEcho(binding, rec, page) {
   ));
 }
 
-export function canRecoverReply(binding) {
+export function canRecoverReply(binding, sid, canRecoverInterrupted) {
   const pending = binding?.pendingDelivery;
-  return Boolean(extractGeminiChatId(binding?.chatUrl) && pending?.id && pending.acknowledged
-    && pending.userHash && !pending.checkpoint && !pending.interrupted);
+  if (!extractGeminiChatId(binding?.chatUrl) || !pending?.id || !pending.acknowledged
+    || !pending.userHash || pending.checkpoint || pending.cancelled) return false;
+  if (!pending.interrupted) return true;
+  return Boolean(pending.userMessageId && !pending.earlier?.length && !isProvisionalUserId(pending.containerId)
+    && canRecoverInterrupted?.(sid, binding));
 }
 
 function attemptMatchesPageTurn(attempt, page, candidate, { checkBaseline = false } = {}) {
@@ -499,10 +502,12 @@ export function createDeliveryJournal({ store, readDsh, flushSession, status, on
       // The Host can dispose the stream before its final yield resumes. A
       // local stop or timeout leaves the confirmed page turn recoverable.
       const localEnd = turn.stoppedWaiting || turn.timedOut;
-      const interrupted = Boolean(turn.webStopped || (!localEnd && (turn.signal?.aborted || turn.disposed)));
-      if (interrupted) store.set(turn.sessionId, { pendingDelivery: { ...pending, interrupted } });
-      else if (localEnd && turn.awaitingPostToolText && turn.lastText && !pending.preToolTextHash) {
-        store.set(turn.sessionId, { pendingDelivery: { ...pending, preToolTextHash: digest(turn.lastText) } });
+      const cancelled = turn.webStopped || (!localEnd && turn.signal?.aborted);
+      const interrupted = Boolean(cancelled || (!localEnd && turn.disposed));
+      const beforeTool = !cancelled && turn.awaitingPostToolText && turn.lastText && !pending.preToolTextHash;
+      if (interrupted || beforeTool) {
+        store.set(turn.sessionId, { pendingDelivery: { ...pending, ...(interrupted && { interrupted }),
+          ...(cancelled && { cancelled: true }), ...(beforeTool && { preToolTextHash: digest(turn.lastText) }) } });
       }
       status(turn.sessionId, interrupted ? 'interrupted' : 'delivery_unknown');
     }

@@ -9,6 +9,10 @@ function identify(turn, chatUrl, index) {
   return { ...turn, userMessageId: `websync_u_${key}`, assistantMessageIds: [`websync_a_${key}`] };
 }
 
+function recoveredMessageId(chatUrl, deliveryId) {
+  return `websync_a_${hashText(JSON.stringify([chatUrl, deliveryId]))}`;
+}
+
 // One atomic batch, one host-owned turn, one closed step per exchange. A new
 // Session needs the same protected empty system head as DSH's first step.
 function buildSteps(turns, turn, empty) {
@@ -43,6 +47,31 @@ export function createWebTurnWriter(ctx, { geminiBindingStore, activeAgentSteps 
   function isSessionTurnOpen(sid, boundary = boundaryOf(live(sid))) {
     return !boundary || boundary.openTurnStartSeq != null || boundary.lastStepBoundary?.kind === 'start'
       || activeAgentSteps.has(sid) || hasActiveTurn(sid) || ctx.agents?.get(sid)?.status === 'running';
+  }
+
+  // Older journals used the same interrupted flag for cancellation and a
+  // failed AgentLoop step. Only the original Host turn can disambiguate it.
+  function canRecoverInterrupted(sid, { chatUrl, pendingDelivery: pending }) {
+    const session = live(sid);
+    const boundary = boundaryOf(session);
+    if (!pending || !session?.eventAt || !session.snapshotEvents
+      || boundary?.lastStepBoundary?.kind !== 'end' || boundary.openTurnStartSeq != null) return false;
+    const { seq } = boundary.lastStepBoundary;
+    const last = session.eventAt(seq - 1);
+    // A previous import may already have appended the answer before a failed flush.
+    if (last?.type === 'assistant/message' && last.data.message.id === recoveredMessageId(chatUrl, pending.id)) return true;
+    const end = session.snapshotEvents(seq).find(e => e.type === 'turn/end' && e.data.turn === boundary.lastTurn);
+    const reason = end?.data.reason;
+    if (reason?.kind !== 'error' || reason.error?.code !== 'UNSUPPORTED_REASONING_EFFORT') return false;
+    let echo = false;
+    for (let i = seq - 1; i >= 0; i--) {
+      const event = session.eventAt(i);
+      if (!event || event.type === 'turn/start') break;
+      if (event.type === 'tool/result' && event.data.turn === boundary.lastTurn
+        && event.data.message.toolCallId?.startsWith('lmcp_echo_')) echo = true;
+      if (event.type === 'user/message' && event.data.id === pending.userMessageId) return echo;
+    }
+    return false;
   }
 
   async function write(sid, session, token, batch, { valid, chatUrl, signal }) {
@@ -103,7 +132,7 @@ export function createWebTurnWriter(ctx, { geminiBindingStore, activeAgentSteps 
       const messages = session.deriveMessages();
       const tail = collectDshConversationTurns(messages, { includeIncomplete: true }).at(-1);
       if (tail?.userMessageId !== userMessageId) return { previewOnly: true };
-      const assistantMessageId = `websync_a_${hashText(JSON.stringify([chatUrl, deliveryId]))}`;
+      const assistantMessageId = recoveredMessageId(chatUrl, deliveryId);
       const saved = messages.some(m => m.id === assistantMessageId);
       if (saved) {
         if (tail.assistantMessageIds.length !== 1 || tail.assistantMessageIds[0] !== assistantMessageId
@@ -153,7 +182,7 @@ export function createWebTurnWriter(ctx, { geminiBindingStore, activeAgentSteps 
     }
   }
   return {
-    getDshConversationTurns, isSessionTurnOpen, appendWebTurnsToDshSession, appendRecoveredReply,
+    getDshConversationTurns, isSessionTurnOpen, appendWebTurnsToDshSession, appendRecoveredReply, canRecoverInterrupted,
     isImporting: agent => writes.get(agent.id)?.agent === agent,
     clearSession: sid => writes.delete(sid),
     dispose() { disposed = true; writes.clear(); },

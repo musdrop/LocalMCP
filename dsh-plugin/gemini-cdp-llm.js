@@ -201,6 +201,7 @@ export function createGeminiCdpLlmAdapter({
   getAuxiliaryRouting = null,
   onWebTurnsPulled = null,
   onReplyRecovered = null,
+  canRecoverInterrupted = null,
   flushSession = null,
   isSessionBusy = null,
   isTabSessionBusy = isSessionBusy,
@@ -251,7 +252,6 @@ export function createGeminiCdpLlmAdapter({
   const modelCatalog = createModelCatalog({
     bindingStore,
     getRuntimeSettings: readRuntimeSettings,
-    getActiveTurns: () => activeTurns,
     onModelsUpdated: (models, verifiedAccount, meta) => notifyModelsUpdated(models, verifiedAccount, meta),
   });
   let discoveredWebModels = modelCatalog.getRawModels();
@@ -728,6 +728,18 @@ export function createGeminiCdpLlmAdapter({
       if (binding?.chatUrl) return normalizeAccountIndex(binding.chatUrl);
     }
     return modelCatalog.activeAccount;
+  }
+
+  // A tool can arrive before the first DOM acknowledgement. Bind the read
+  // to the emitted batch, including when the journal is still sending.
+  function pendingContinuation(sid, account) {
+    const turn = activeTurns.get(sid);
+    if (!turn?.continuationId || turn.disposed || turn.stoppedWaiting || turn.signal?.aborted) return;
+    const binding = bindingStore.get(sid);
+    if (!turn.deliveryId || binding?.pendingDelivery?.id !== turn.deliveryId) return;
+    if (binding.chatUrl && normalizeAccountIndex(binding.chatUrl) !== account) return;
+    if (turn.expectedChatId && extractGeminiChatId(binding.chatUrl) !== turn.expectedChatId) return;
+    return turn.continuationId;
   }
 
   function notifyModelsUpdated(models, verifiedAccount, meta) {
@@ -1451,7 +1463,7 @@ export function createGeminiCdpLlmAdapter({
   const coordinator = createSyncCoordinator({
     store: bindingStore, status: setSyncState, locks: sessionSyncLocks, recover: journal.recover,
     readWeb: createHistoryPort({ acquire: acquireTargetSession, occupied: isTabBusyInActiveTurns, pollIntervalMs, maxWaitMs: maxWaitMs ?? HISTORY_WAIT_MS, managedTabs }),
-    writeReply: onReplyRecovered, stableMs, commitReply: journal.commit,
+    writeReply: onReplyRecovered, stableMs, commitReply: journal.commit, canRecoverInterrupted,
     readDsh: getDshConversationTurns || (() => []), writeDsh: onWebTurnsPulled,
     busy: (sid, inspect) => activeTurns.has(sid) || sessionStartLocks.has(sid) || (!inspect && isSessionBusy?.(sid)),
   });
@@ -1494,7 +1506,8 @@ export function createGeminiCdpLlmAdapter({
         : binding?.syncLedger?.diverged ? 'diverged' : 'in_sync';
       const syncToken = coordinator.token(sid, binding);
       const turn = activeTurns.get(sid);
-      if (pending && (!turn || turn.stoppedWaiting)) return { ...followup, syncToken, syncStatus: fallback, syncMessage: state?.syncMessage || '', canRecoverReply: canRecoverReply(binding) };
+      if (pending && (!turn || turn.stoppedWaiting)) return { ...followup, syncToken, syncStatus: fallback,
+        syncMessage: state?.syncMessage || '', canRecoverReply: canRecoverReply(binding, sid, canRecoverInterrupted) };
       const wait = turn?.wait;
       return { ...followup, syncToken, revisionCount: binding?.syncLedger?.revisions?.length || 0, syncStatus: fallback, ...state,
         ...(wait && !turn.stoppedWaiting ? { responseWait: { id: wait.id, startedAt: wait.startedAt, stage: wait.stage } } : {}) };
@@ -1668,10 +1681,14 @@ export function createGeminiCdpLlmAdapter({
       // DSH checks declared levels before it calls stream(). Revisit an
       // expired or unknown explicit choice while we still know the session.
       const account = resolveRequestedAccount({ sessionId: sid });
-      const check = { account, model, reasoningEffort };
+      const check = { sid, account, model, reasoningEffort };
       if (signal) stepChecks.set(signal, check);
       const label = parseWebModelLabel(model);
-      if (!label || !GEMINI_THINKING_LEVELS.some(e => e.id === reasoningEffort) || activeTurns.has(sid)) return;
+      if (!label || !GEMINI_THINKING_LEVELS.some(e => e.id === reasoningEffort)) return;
+      if (activeTurns.has(sid)) {
+        check.continuationId = pendingContinuation(sid, account);
+        return;
+      }
       if (modelProbes.has(sid)) await modelProbes.get(sid).catch(() => {});
       signal?.throwIfAborted();
       const current = currentModels(account).find(m => m.label === label);
@@ -1912,6 +1929,7 @@ export function createGeminiCdpLlmAdapter({
       const check = stepChecks.get(signal);
       const account = check?.account;
       const sameStep = provider === GEMINI_CDP_PROVIDER_ID && check?.model === model && !!check?.reasoningEffort
+        && (!options?.sessionId || options.sessionId === check.sid)
         && ((!options?.account && !options?.sessionId) || resolveRequestedAccount(options) === account);
       if (sameStep && check.error) throw Object.assign(new Error(check.error), { submitted: false, code: 'MODEL_SELECTION_UNVERIFIED' });
       const resolved = await this.resolveModel(provider, model, signal,
@@ -1921,17 +1939,34 @@ export function createGeminiCdpLlmAdapter({
       if (sameStep && !resolved.reasoning && check.efforts?.includes(check.reasoningEffort)) {
         resolved.reasoning = { efforts: GEMINI_THINKING_LEVELS.filter(e => check.efforts.includes(e.id)).map(e => ({ ...e })) };
       }
+      // AgentLoop validates the latest selection on every step. A tool echo
+      // resumes an existing reply with turn.selection, so the new control is
+      // deferred until the next send. Never publish it in the model catalog.
+      const continuation = sameStep && check.continuationId ? check : undefined;
+      if (continuation && !signal.aborted && pendingContinuation(check.sid, account) === check.continuationId
+        && !resolved.reasoning?.efforts.some(e => e.id === check.reasoningEffort)) {
+        const effort = GEMINI_THINKING_LEVELS.find(e => e.id === check.reasoningEffort);
+        resolved.reasoning = { efforts: [{ ...effort }] };
+      }
       return {
         model: resolved,
-        stream: (streamOptions) => this.stream(streamOptions),
+        stream: (streamOptions) => this.stream(streamOptions, continuation),
       };
     },
-    async *stream(options) {
+    async *stream(options, continuation) {
       const signal = options && options.signal;
       const sessionId = options && options.sessionId ? String(options.sessionId) : '';
       const msgs = Array.isArray(options && options.messages) ? options.messages : [];
       const existingActiveTurn = sessionId ? activeTurns.get(sessionId) : null;
       const isContinuation = Boolean(existingActiveTurn && isToolContinuationMessages(msgs, existingActiveTurn));
+      if (continuation && (!isContinuation || continuation !== stepChecks.get(signal) || signal.aborted
+        || sessionId !== continuation.sid || options.model !== continuation.model
+        || pendingContinuation(sessionId, continuation.account) !== continuation.continuationId
+        || !msgs.some(m => m?.role === 'tool' && (m.toolCallId || m.source?.callId) === continuation.continuationId))) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'STALE_TOOL_CONTINUATION', retryable: false,
+          message: '原网页工具步骤已变化，已停止续读，未发送新消息。' } } };
+        return;
+      }
       const hasTools = Array.isArray(options && options.tools) && options.tools.length > 0;
       const classification = classifyLlmRequest(options, { isMainRequest, isContinuation });
 
@@ -2026,6 +2061,7 @@ export function createGeminiCdpLlmAdapter({
             };
             return;
           }
+          turn.continuationId = undefined;
           turn.signal = signal;
           // Tool approval/execution may legitimately take longer than one
           // response window; a continuation starts a fresh inactivity budget.
@@ -2368,6 +2404,7 @@ export function createGeminiCdpLlmAdapter({
                 block: { type: 'tool-call', id: tc.callId, name: tc.name, arguments: tc.argumentsJson },
               };
             }
+            turn.continuationId = batch[0].callId;
             ownsTurnForCleanup = false;
             yield { type: 'finish', reason: { kind: 'tool-calls' } };
             return;

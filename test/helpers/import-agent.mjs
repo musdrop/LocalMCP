@@ -23,7 +23,9 @@ export function importHost(id, { messages = [], lastTurn = 0, flush = async () =
     id, deriveMessages: () => messages.slice(),
     get seq() { return events.length; },
     surface: { nodes: messages.length ? [0] : [], contentGeneration: 0 },
-    readEvents: async start => events.slice(start).map(([type, data]) => ({ type, data })),
+    eventAt: i => events[i] && { type: events[i][0], data: events[i][1] },
+    snapshotEvents: start => events.slice(start).map(([type, data]) => ({ type, data })),
+    readEvents: async start => session.snapshotEvents(start),
     append(batch) {
       assert.equal(agent.status, 'running');
       assert.notEqual(boundary.openTurnStartSeq, null);

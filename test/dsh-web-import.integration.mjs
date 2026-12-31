@@ -35,6 +35,16 @@ class LocalAdapter extends LlmAdapter {
   }
   async *stream(options) {
     requests.push(options.messages);
+    if (options.model === 'web:Neon') {
+      // Recreate the old adapter's missing levels on the second step.
+      ctx.agents.get(options.sessionId).model.select({ provider: GEMINI_CDP_PROVIDER_ID, model: options.model, reasoningEffort: 'high' });
+      const block = { type: 'tool-call', id: 'lmcp_echo_offline', name: 'offline_echo', arguments: '{}' };
+      yield { type: 'block-start', index: 0, blockType: block.type };
+      yield { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments };
+      yield { type: 'block-end', index: 0, block };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
+    }
     if (options.messages.findLast(m => m.source.kind === 'user')?.id === 'interrupted') {
       yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Fixture timeout', code: 'TIMEOUT' } } };
       return;
@@ -122,6 +132,25 @@ try {
       console.log(`${sessionId}: ${count} continuous turns, restored exact messages, no extra requests`);
     } finally { await handle.dispose(); }
   }
+  const failed = await ctx.agents.create({ sessionId: 'legacy-effort', agentOptions: { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' } });
+  try {
+    const { agent } = failed;
+    const before = requests.length;
+    agent.followup(input('legacy-prompt'));
+    await agent.whenIdle();
+    assert.equal(failures.shift()?.code, 'UNSUPPORTED_REASONING_EFFORT');
+    binding.pendingDelivery = { id: 'legacy-send', userMessageId: 'legacy-prompt', interrupted: true };
+    assert.equal(writer.canRecoverInterrupted(agent.id, binding), true);
+    const saved = await writer.appendRecoveredReply(agent.id, 'finished on web', {
+      chatUrl, deliveryId: 'legacy-send', userMessageId: 'legacy-prompt',
+    });
+    assert.ok(saved.assistantMessageId);
+    assert.equal(writer.canRecoverInterrupted(agent.id, binding), true, 'can still confirm the saved answer');
+    assert.equal(requests.length, before + 1);
+    assert.equal(agent.model.current().reasoningEffort, 'high');
+    assert.equal(await reopen(agent.session), 2);
+    console.log('Neon: identified failed effort check after a tool, recovered once with no replay, strict restore passed');
+  } finally { delete binding.pendingDelivery; await failed.dispose(); }
   writer.dispose();
 
   // Exercise the real claim and pre-step waterfall with a queued question,

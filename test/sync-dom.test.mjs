@@ -1949,6 +1949,29 @@ test('withdrawn selection stops a real adapter stream before text insertion and 
   assert.deepEqual(page.state.clicks, ['Neon']);
 });
 
+test('mid-turn selection defers the latest choice without probing until the web turn is idle', async () => {
+  const events = {}, checked = [];
+  let active = true;
+  const observer = watchModelSelections({ on: (type, fn) => { events[type] = fn; }, effect() {} }, {
+    hasActiveTurn: () => active,
+    probeModelSelection: async (_, selection) => { checked.push(selection); return { status: 'ok' }; },
+  });
+  for (const reasoningEffort of ['medium', 'high']) {
+    events['session/event']({ id: 's' }, { type: 'model/selection', data: { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon', reasoningEffort } });
+  }
+  observer.reconcile([{ label: 'Neon', selected: true, reasoningEfforts: ['low'] }]);
+  assert.equal(observer.snapshot().s.status, 'deferred');
+  assert.equal(observer.snapshot().s.reasoningEffort, 'high');
+  assert.deepEqual(checked, []);
+  active = false;
+  observer.idle('s');
+  assert.equal(observer.snapshot().s.status, 'checking');
+  await new Promise(resolve => setTimeout(resolve, 230));
+  assert.deepEqual(checked, [{ model: 'web:Neon', reasoningEffort: 'high' }]);
+  assert.deepEqual(observer.snapshot(), {});
+  observer.clearAll();
+});
+
 test('selection observer cancels superseded probes, reconciles only verified choices and cleans up per session', async () => {
   const events = {}, pending = [];
   let dispose;
