@@ -67,16 +67,12 @@ window.__ModuleLoader__.load({
         mcpListenFailed: 'MCP 监听失败 :{port}',
         mcpStatusOnline: '监听中 :{port} · {count} 工具',
         mcpStatusOffline: '未就绪',
-        mcpStatusShort: '工具桥接正常 · {count} 工具',
-        mcpStatusErrorShort: '桥接异常 :{port}',
         browserBusyBound: '网页生成中…',
         browserBusy: '浏览器忙碌中…',
         browserNeedsLogin: '请登录 Google / Gemini',
-        browserDiverged: '对话有分叉，点击处理',
         browserBoundDefault: '已绑定网页对话',
-        browserReadyModels: '{count} 个网页模型就绪',
-        browserReady: '调试浏览器已就绪',
-        browserDisconnected: '未连接调试浏览器',
+        browserReady: '浏览器已连接',
+        browserDisconnected: '浏览器未连接',
         chipGenerating: '生成中',
         chipConnected: '已连接',
         chipConnectedLong: '浏览器已连接',
@@ -105,7 +101,7 @@ window.__ModuleLoader__.load({
         modelCheckTabUnresponsive: '网页标签页可能已休眠或无响应，暂未核验当前模型与推理强度。请打开对话唤醒页面后再重试。',
         modelCheckNoLevels: '该模型当前没有可选推理强度，可直接使用',
         webModelsCount: '网页 {turns} 轮',
-        notBoundDesc: '选 Gemini Web 模型发消息后自动 1:1 绑定 · 已发现 {count} 个模型',
+        notBoundDesc: '用 Gemini Web 发出第一条消息后自动关联。',
         notBoundTitle: '当前会话尚未绑定网页对话',
         blankOnboarding: '启动独立浏览器并登录 Gemini，完成 @{name} 连接器配置后即可发送',
         divergeAlertCompact: '检测到 DSH 与网页端对话分叉',
@@ -269,10 +265,12 @@ window.__ModuleLoader__.load({
         advTabCleanupOffTip: '保存后将停止自动清理，已打开的对话页会保留。',
         waitStageWaiting: '等待回复',
         waitStageGenerating: '正在生成',
-        waitStageAfterTool: '工具执行后等待',
+        waitStageAfterTool: '工具已返回，等待回复',
         waitStageChecking: '检查回复',
-        waitStopAction: '停止等待',
-        waitStopTip: '仅停止本机接收，网页会保留，可用 DSH 停止按钮终止生成',
+        waitHeaderHint: '查看进度或停止本机等待',
+        waitElapsed: '已等待',
+        waitStopAction: '停止本机等待',
+        waitStopTip: '仅停止本机接收，网页仍可继续生成。要终止生成，请用 DSH 的停止按钮。',
         syncWaitStopped: '已停止本机接收，网页内容保留',
         syncActionRecoverReply: '找回回复',
         syncReplyRecovered: '已找回回复',
@@ -359,8 +357,6 @@ window.__ModuleLoader__.load({
         tabListAria: 'Gemini Web 会话面板标签',
         configPageAria: 'DSH 原生 Gemini Web 会话设置',
         modelsFooterAria: 'Gemini Web 模型设置',
-        launchTooltip: '启动独立无弹窗调试浏览器',
-        connectedTooltip: '调试浏览器已连接，点击检查或唤起',
         syncLabelInSync: '已同步',
         syncLabelChecking: '检查中…',
         syncLabelWebAhead: '网页有更新',
@@ -404,7 +400,7 @@ window.__ModuleLoader__.load({
         syncAlertWebBusy: '网页正在回复，完成后再检查',
         syncAlertUnavailable: '网页对话暂不可用',
         syncAlertTabUnresponsive: '标签页无响应。请打开对话，等页面加载完成后重新检查。',
-        syncAlertModelUnverified: '暂时读不到网页模型。请打开对话，等页面加载完成后重新检查。',
+        syncAlertModelUnverified: '暂时读不到网页模型。请打开对话，等页面加载后刷新模型。',
         syncAlertDeliveryUnknown: '上条消息投递状态待确认，请先检查网页',
         syncAlertInterrupted: '上次同步或生成已中断',
         syncAlertDraft: '网页输入框有未发草稿，请先处理后再检查',
@@ -436,7 +432,7 @@ window.__ModuleLoader__.load({
         syncQueueCheckHint: '检查通过后会继续发送排队中的输入。',
         syncDescUnavailable: '暂时无法读取或连接对应网页对话。请确认浏览器已启动、已登录且页面仍可访问。',
         syncDescTabUnresponsive: '发送时会自动尝试唤醒原标签页，必要时会切到该页一次。若仍无响应，点「打开对话」，等网页加载完成后点「重新检查」。',
-        syncDescModelUnverified: '暂时读不到网页上的模型和推理等级。请打开对话，确认页面加载完成后刷新模型。',
+        syncDescModelUnverified: '请打开对话，等页面加载后刷新模型，再点「重新检查」核对网页记录。',
         syncDescDeliveryUnknown: '无法确认上条消息是否已送达网页端。为避免重复发送，系统不会自动重发；请先打开网页确认后再解除锁定。',
         syncDescFirstDeliveryUnknown: '首次投递尚未确认，请在独立浏览器核对最近对话。为避免重复发送，系统不会自动重发；确认后再解除锁定或另起新绑定。',
         syncDescInterrupted: '上次同步或回复被中断。可重新检查网页状态或打开网页确认后再继续。',
@@ -484,8 +480,9 @@ window.__ModuleLoader__.load({
         syncStatusModelUnverified: '暂未核验网页模型，请确认网页正常后刷新模型或重新检查',
         syncStatusInterrupted: '上次同步或回复已中断，请重新检查',
         syncStatusDraft: '网页输入框有未发草稿，请先去网页处理后再检查',
-        syncRevBadge: '{count} 处不同',
-        lastSyncedLabel: '同步于 {time}',
+        lastSyncedLabel: '上次同步 {time}',
+        syncedNow: '刚刚同步',
+        modelMatched: '模型（上次核对）',
         webTurnsShort: '网页 {turns} 轮',
         dshTurnsShort: 'DSH {turns} 轮',
         dismissNotice: '关闭提示',
@@ -533,16 +530,12 @@ window.__ModuleLoader__.load({
         mcpListenFailed: 'MCP listen failed :{port}',
         mcpStatusOnline: 'Listening :{port} · {count} tools',
         mcpStatusOffline: 'Not ready',
-        mcpStatusShort: 'Tool bridge ready · {count} tools',
-        mcpStatusErrorShort: 'Bridge error :{port}',
         browserBusyBound: 'Generating on web…',
         browserBusy: 'Browser busy…',
         browserNeedsLogin: 'Sign in to Google / Gemini',
-        browserDiverged: 'Conversation diverged — click to resolve',
         browserBoundDefault: 'Bound to web chat',
-        browserReadyModels: '{count} web model(s) ready',
-        browserReady: 'Debug browser ready',
-        browserDisconnected: 'Debug browser disconnected',
+        browserReady: 'Browser connected',
+        browserDisconnected: 'Browser disconnected',
         chipGenerating: 'Generating',
         chipConnected: 'Connected',
         chipConnectedLong: 'Browser connected',
@@ -571,7 +564,7 @@ window.__ModuleLoader__.load({
         modelCheckTabUnresponsive: 'The web tab may be asleep or unresponsive, so the model and reasoning level could not be verified. Open the chat to wake it, then retry.',
         modelCheckNoLevels: 'This model currently has no selectable reasoning levels and can be used as-is',
         webModelsCount: '{turns} web turns',
-        notBoundDesc: 'Select a Gemini Web model and send to bind 1:1 · {count} models discovered',
+        notBoundDesc: 'Your first message using Gemini Web links this session automatically.',
         notBoundTitle: 'Not bound to a web chat yet',
         blankOnboarding: 'Launch the dedicated browser, sign in to Gemini, and configure the @{name} connector before sending',
         divergeAlertCompact: 'Conversation diverged between DSH and web',
@@ -737,7 +730,9 @@ window.__ModuleLoader__.load({
         waitStageGenerating: 'Generating',
         waitStageAfterTool: 'Waiting after tool',
         waitStageChecking: 'Checking reply',
-        waitStopAction: 'Stop waiting',
+        waitHeaderHint: 'View progress or stop waiting locally',
+        waitElapsed: 'Time waiting',
+        waitStopAction: 'Stop waiting locally',
         waitStopTip: 'Stop waiting locally and keep Gemini running. Use DSH Stop to cancel generation.',
         syncWaitStopped: 'Stopped waiting locally. The web chat stays open.',
         syncActionRecoverReply: 'Recover reply',
@@ -825,8 +820,6 @@ window.__ModuleLoader__.load({
         tabListAria: 'Gemini Web panel tabs',
         configPageAria: 'Gemini Web Native settings',
         modelsFooterAria: 'Gemini Web model settings',
-        launchTooltip: 'Launch dedicated debug browser window',
-        connectedTooltip: 'Debug browser connected — click to focus',
         syncLabelInSync: 'In sync',
         syncLabelChecking: 'Checking…',
         syncLabelWebAhead: 'Web ahead',
@@ -870,7 +863,7 @@ window.__ModuleLoader__.load({
         syncAlertWebBusy: 'Gemini Web is replying. Recheck when it finishes.',
         syncAlertUnavailable: 'Web chat is currently unavailable',
         syncAlertTabUnresponsive: 'Web tab may be asleep or unresponsive — open the chat to wake it, then recheck',
-        syncAlertModelUnverified: 'Could not verify the web model — open the chat to confirm the page, then recheck',
+        syncAlertModelUnverified: 'Could not verify the web model. Open the chat and refresh models once it loads.',
         syncAlertDeliveryUnknown: 'Last delivery is uncertain — check web first',
         syncAlertInterrupted: 'Previous sync or reply was interrupted',
         syncAlertDraft: 'Unsent draft on Gemini Web — handle it, then recheck',
@@ -902,7 +895,7 @@ window.__ModuleLoader__.load({
         syncQueueCheckHint: 'A successful check will send the queued input.',
         syncDescUnavailable: 'The bound web chat is currently unavailable. Verify the browser is running, signed in, and the chat is accessible.',
         syncDescTabUnresponsive: 'When you send, the plugin tries to wake the original tab and may bring it to the front once. If it still doesn’t respond, select Open chat, wait for the page to load, then select Recheck.',
-        syncDescModelUnverified: 'Could not read the model and reasoning level. Open the chat and refresh models once the page has loaded.',
+        syncDescModelUnverified: 'Open the chat and refresh models once it loads. Then select Recheck to verify the chat history.',
         syncDescDeliveryUnknown: 'It is unclear whether the last message reached Gemini Web. It will not be auto-resent — check the web chat first, then unlock.',
         syncDescFirstDeliveryUnknown: 'First delivery is unconfirmed — check recent chats in the dedicated browser. It will not be auto-resent; verify first, then unlock or start a new binding.',
         syncDescInterrupted: 'The last sync or reply was interrupted. Recheck sync status or open the web chat before continuing.',
@@ -950,8 +943,9 @@ window.__ModuleLoader__.load({
         syncStatusModelUnverified: 'Could not verify the web model — confirm the web page, then refresh models or recheck',
         syncStatusInterrupted: 'Previous sync or reply interrupted — please recheck',
         syncStatusDraft: 'Unsent draft on Gemini Web — handle it on the web, then recheck',
-        syncRevBadge: '{count} differences',
-        lastSyncedLabel: 'Synced {time}',
+        lastSyncedLabel: 'Last sync {time}',
+        syncedNow: 'Synced just now',
+        modelMatched: 'Model at last check',
         webTurnsShort: '{turns} web turns',
         dshTurnsShort: '{turns} DSH turns',
         dismissNotice: 'Dismiss notice',
@@ -2144,6 +2138,7 @@ window.__ModuleLoader__.load({
     const WIDGET_CSS = `
 .lmcp-dock-wrap {
   box-sizing: border-box;
+  container-type: inline-size;
   width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
   max-width: calc(var(--dsh-composer-card-max-width, 780px) - 4 * var(--dsh-composer-dock-inset, 8px));
   margin: 0 auto;
@@ -2157,10 +2152,10 @@ window.__ModuleLoader__.load({
 }
 .lmcp-dock-card {
   position: relative;
-  border-radius: 12px;
+  isolation: isolate;
+  border-radius: 10px;
   border: 1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-layer-1);
-  box-shadow: 0 2px 10px color-mix(in srgb, var(--dsw-alias-bg-base) 28%, transparent);
   overflow: hidden;
 }
 .lmcp-dock-card.warn-strip {
@@ -2176,41 +2171,79 @@ window.__ModuleLoader__.load({
   background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1));
 }
 .lmcp-dock-bar {
-  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   min-height: 36px;
-  padding: 4px 6px 4px 6px;
+  padding: 3px 7px 3px 12px;
+}
+/* The disclosure covers the folded card, including notices. Once open,
+   confine its hit area to the summary so the detail pane stays independent. */
+.lmcp-summary[data-expanded="true"] {
+  position: relative;
+  isolation: isolate;
+}
+.lmcp-dock-card > :is(.lmcp-collapsed-notice, .lmcp-config-notice-bar) button,
+.lmcp-summary button:not(.lmcp-dock-toggle-btn) {
+  position: relative;
+  z-index: 2;
 }
 .lmcp-dock-toggle-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1 1 auto;
-  min-height: 28px;
-  padding: 2px 8px;
-  border: none;
-  border-radius: 8px;
+  position: static;
+  padding: 0;
+  border: 0;
   background: transparent;
-  color: var(--dsw-alias-label-primary);
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 20px;
-  text-align: left;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
   cursor: pointer;
+}
+.lmcp-dock-toggle-btn:empty {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.lmcp-dock-toggle-btn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
   transition: background 120ms ease;
 }
 @media (hover: hover) {
-  .lmcp-dock-toggle-btn:hover {
-    background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+  .lmcp-dock-toggle-btn:hover::after {
+    background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
   }
 }
-.lmcp-dock-toggle-btn:active {
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 12%, transparent);
+.lmcp-dock-toggle-btn:active::after {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent);
 }
+.lmcp-summary .lmcp-dock-toggle-btn:focus-visible { outline: none; }
+.lmcp-dock-toggle-btn:focus-visible::after {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+.lmcp-summary .lmcp-chevron-svg {
+  color: var(--dsw-alias-label-secondary);
+  pointer-events: none;
+  flex: none;
+}
+.lmcp-summary .lmcp-dock-right { gap: 4px; }
+.lmcp-summary .lmcp-dock-right .lmcp-btn { min-height: 28px; }
+.lmcp-summary .lmcp-dock-right .lmcp-chevron-svg { margin: 0 4px; }
+.lmcp-dock-bar .lmcp-dock-left { flex: 1 1 0; }
+.lmcp-dock-bar .lmcp-title { font-size: 12.5px; }
+.lmcp-dock-bar .lmcp-meta { min-width: 0; }
+.lmcp-dock-bar .lmcp-wait-stage { color: var(--dsw-alias-label-primary); }
+.lmcp-dock-bar .lmcp-dock-right { flex-wrap: nowrap; }
+.lmcp-dock-bar .lmcp-wait-stop {
+  color: var(--dsw-alias-label-primary);
+  background: transparent;
+}
+.lmcp-open-chat svg { display: none; }
 .lmcp-dock-inline-strip {
   display: flex;
   align-items: center;
@@ -2419,10 +2452,10 @@ window.__ModuleLoader__.load({
 }
 .lmcp-panel {
   border-top: 1px solid var(--dsw-alias-border-l1);
-  padding: 10px 12px 11px;
+  padding: 8px 12px 10px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   max-height: min(60vh, 480px);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2680,6 +2713,32 @@ window.__ModuleLoader__.load({
   background: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
   color: var(--dsw-alias-label-primary);
 }
+.lmcp-header-glyph {
+  display: inline-flex;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+}
+.lmcp-header-toggle-btn.is-waiting {
+  width: auto;
+  min-width: 28px;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  overflow: hidden;
+  font-family: inherit;
+  color: var(--dsw-alias-brand-primary);
+}
+/* In a tight header the entire clock wraps out of view, never half a time. */
+.lmcp-header-toggle-btn .lmcp-wait-elapsed {
+  flex: none;
+  padding-inline-end: 6px;
+  font-size: 11.5px;
+  line-height: 28px;
+}
 .lmcp-header-dot {
   position: absolute;
   top: 4px;
@@ -2885,42 +2944,6 @@ window.__ModuleLoader__.load({
   text-align: center;
   overflow-wrap: anywhere;
 }
-.lmcp-sync-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 18px;
-  font-weight: 500;
-  white-space: nowrap;
-  flex: none;
-  border: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-1);
-  color: var(--dsw-alias-label-secondary);
-}
-.lmcp-sync-pill.ok {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 34%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 11%, transparent);
-  color: var(--dsw-alias-state-success-primary);
-}
-.lmcp-sync-pill.accent,
-.lmcp-sync-pill.busy {
-  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 34%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 11%, transparent);
-  color: var(--dsw-alias-brand-primary);
-}
-.lmcp-sync-pill.warn {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
-  color: var(--dsw-alias-state-warn-primary);
-}
-.lmcp-sync-pill.err {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);
-  color: var(--dsw-alias-state-error-primary);
-}
 .lmcp-chat-title-row {
   display: flex;
   align-items: center;
@@ -2944,14 +2967,6 @@ window.__ModuleLoader__.load({
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1);
-}
-.lmcp-tabs-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
 }
 .lmcp-chat-card {
   display: flex;
@@ -2959,10 +2974,7 @@ window.__ModuleLoader__.load({
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  padding: 8px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-2);
+  padding: 1px 0;
 }
 .lmcp-chat-info {
   display: flex;
@@ -3190,21 +3202,12 @@ window.__ModuleLoader__.load({
 .lmcp-text-input[aria-invalid="true"] {
   border-color: var(--dsw-alias-state-error-primary);
 }
-.lmcp-wait-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 5px 10px 6px 12px;
-  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, var(--dsw-alias-border-l1));
-  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1));
-}
 .lmcp-wait-elapsed {
+  flex: none;
   font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: var(--dsw-alias-brand-primary);
+  color: var(--dsw-alias-label-secondary);
   white-space: nowrap;
 }
 .lmcp-collapsed-notice {
@@ -3255,11 +3258,9 @@ window.__ModuleLoader__.load({
 .lmcp-model-summary {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 14px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l1);
-  background: var(--dsw-alias-bg-layer-2);
+  gap: 4px 14px;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--dsw-alias-border-l1);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -3328,12 +3329,10 @@ window.__ModuleLoader__.load({
   user-select: text;
 }
 .lmcp-detached-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; min-height: 36px; padding: 6px 10px 6px 12px; }
-.lmcp-detached-row.in-callout { padding: 0; min-height: 0; }
+.lmcp-detached-row.in-callout { padding: 0; min-height: 0; flex-wrap: wrap; }
 .lmcp-detached-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }
 .lmcp-detached-text { color: var(--dsw-alias-label-primary); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-button.lmcp-detached-text { text-align: start; padding: 3px 0; border: 0; background: none; font-family: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
-button.lmcp-detached-text:hover { color: var(--dsw-alias-brand-primary); text-decoration-style: solid; }
-button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.lmcp-turn-tools-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
 .lmcp-detached-unverified { flex: none; display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; border: 1px dashed var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 1.4; white-space: nowrap; }
 .lmcp-detached-more { margin-top: 4px; border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 6px; }
 .lmcp-detached-more-summary { cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.4; user-select: none; }
@@ -3526,7 +3525,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
   gap: 6px;
 }
 @media (pointer: coarse) {
-  .lmcp-btn, .lmcp-status-chip, .lmcp-sync-seg-btn, .lmcp-chevron-btn {
+  .lmcp-btn, .lmcp-status-chip, .lmcp-sync-seg-btn, .lmcp-chevron-btn, .lmcp-summary .lmcp-dock-right .lmcp-btn {
     min-height: 36px;
   }
   .lmcp-chevron-btn {
@@ -3536,12 +3535,38 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
     font-size: 16px;
     min-height: 36px;
   }
-  .lmcp-dock-bar, .lmcp-config-card-head {
+  .lmcp-config-card-head {
     flex-wrap: wrap;
   }
 }
+@media (prefers-reduced-motion: reduce) {
+  .lmcp-header-dot.busy, .lmcp-dock-toggle-btn::after { animation: none; transition: none; }
+}
+@media (max-width: 600px) {
+  .lmcp-header-toggle-btn .lmcp-wait-elapsed { display: none; }
+}
+@container (max-width: 520px) {
+  .lmcp-dock-bar, .lmcp-dock-bar .lmcp-dock-left { gap: 6px; }
+  .lmcp-dock-bar { padding-inline: 9px 4px; }
+  .lmcp-dock-bar[data-waiting] .lmcp-title { display: none; }
+  .lmcp-dock-bar[data-waiting] .lmcp-open-chat { min-width: 28px; padding-inline: 4px; }
+  .lmcp-dock-bar[data-waiting] .lmcp-open-chat span { display: none; }
+  .lmcp-dock-bar[data-waiting] .lmcp-open-chat svg { display: block; margin: auto; }
+  .lmcp-detached-row, .lmcp-detached-left { flex-wrap: wrap; }
+  .lmcp-detached-text, .lmcp-summary .lmcp-dock-left .lmcp-meta { white-space: normal; overflow-wrap: anywhere; }
+  .lmcp-dock-bar:not([data-waiting]) .lmcp-dock-left .lmcp-meta { white-space: nowrap; }
+  .lmcp-summary .lmcp-dock-right, .lmcp-detached-row .lmcp-dock-right { max-width: 100%; }
+}
+@container (max-width: 385px) {
+  .lmcp-dock-bar .lmcp-title { display: none; }
+  .lmcp-dock-bar .lmcp-dock-left { min-width: min(100%, 104px); }
+  .lmcp-dock-bar .lmcp-dock-right { gap: 2px; }
+  .lmcp-dock-bar .lmcp-dock-right .lmcp-chevron-svg { margin: 0 2px; }
+  .lmcp-dock-bar .lmcp-wait-stop { padding-inline: 5px; }
+  .lmcp-dock-bar, .lmcp-dock-bar .lmcp-dock-right { flex-wrap: wrap; }
+  .lmcp-dock-bar .lmcp-dock-right { margin-inline-start: auto; }
+}
 @media (max-width: 520px) {
-  .lmcp-dock-bar,
   .lmcp-chat-actions,
   .lmcp-diverge-actions,
   .lmcp-detached-row {
@@ -4217,20 +4242,22 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           const actualLabel = actualWebModel
             ? `${actualWebModel.label}${actualEffortKey ? ` · ${t(actualEffortKey)}` : ''}`
             : t('modelWebUnverified');
+          const matched = isGeminiModel && actualWebModel && (!modelCheck || modelCheck.status === 'no_levels')
+            && selectedModel?.model === `web:${actualWebModel.label}` && dshEffortKey === actualEffortKey;
           const needsVerifyTag = Boolean(
             actualWebModel
             && modelCheck
             && ['checking', 'busy', 'loading_timeout', 'unverified', 'tab_unresponsive'].includes(modelCheck.status)
           );
           return h('div', { className: 'lmcp-model-summary', 'data-model-summary': 'true' },
-            dshLabel
+            dshLabel && !matched
               ? h('div', { className: 'lmcp-model-summary-item' },
                   h('span', { className: 'lmcp-model-summary-label' }, t('modelDshSelection')),
                   h('span', { className: 'lmcp-model-summary-value', 'data-dsh-selection': dshLabel }, dshLabel)
                 )
               : null,
             h('div', { className: 'lmcp-model-summary-item' },
-              h('span', { className: 'lmcp-model-summary-label' }, t('modelWebActual')),
+              h('span', { className: 'lmcp-model-summary-label' }, t(matched ? 'modelMatched' : 'modelWebActual')),
               h('span', { className: 'lmcp-model-summary-value', 'data-web-actual': actualWebModel ? actualLabel : 'unverified' }, actualLabel),
               needsVerifyTag ? h('span', { className: 'lmcp-badge warn' }, t('modelWebUnverifiedTag')) : null
             )
@@ -5135,12 +5162,12 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           } else if (isGeminiModel && info.browserNeedsLogin) {
             dotCls = 'lmcp-header-dot warn';
             statusText = t('headerNeedsLoginStatus');
-          } else if (info.isSyncBusy) {
-            dotCls = 'lmcp-header-dot busy';
-            statusText = t((info.syncMeta && info.syncMeta.headerKey) || 'headerBusyStatus');
           } else if (info.responseWait) {
             dotCls = 'lmcp-header-dot busy';
             statusText = t(WAIT_STAGE_LABEL_KEYS[info.responseWait.stage] || 'waitStageWaiting');
+          } else if (info.isSyncBusy) {
+            dotCls = 'lmcp-header-dot busy';
+            statusText = t((info.syncMeta && info.syncMeta.headerKey) || 'headerBusyStatus');
           } else if (info.browserBusyHere) {
             dotCls = 'lmcp-header-dot busy';
             statusText = t('headerBusyStatus');
@@ -5158,21 +5185,26 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           const baseLabel = dockOpen
             ? t('headerHideLabel', { title: t('shortTitle') })
             : t('headerOpenLabel', { title: t('shortTitle') });
-          const label = statusText ? `${baseLabel} · ${statusText}` : baseLabel;
+          const showClock = !dockOpen && !!info.responseWait;
+          const label = showClock ? `${t('shortTitle')} · ${statusText} · ${t('waitHeaderHint')}`
+            : statusText ? `${baseLabel} · ${statusText}` : baseLabel;
 
           return h(DshTooltip, { label, side: 'bottom', delayMs: 450 },
             h('button', {
-              className: `lmcp-header-toggle-btn${dockOpen ? ' is-open' : ''}`,
+              className: `lmcp-header-toggle-btn${dockOpen ? ' is-open' : ''}${showClock ? ' is-waiting' : ''}`,
               type: 'button',
               'aria-label': label,
               'aria-expanded': dockOpen ? 'true' : 'false',
               onClick: () => {
                 if (dockOpen) setOpen(false);
-                else setOpen(true, { expand: true });
+                else setOpen(true, { expand: true, tab: 'chat' });
               },
             },
-              renderGeminiSparkleIcon(),
-              dotCls ? h('span', { className: dotCls, 'aria-hidden': true }) : null
+              h('span', { className: 'lmcp-header-glyph', 'aria-hidden': true },
+                renderGeminiSparkleIcon(),
+                dotCls ? h('span', { className: dotCls, 'aria-hidden': true }) : null
+              ),
+              showClock ? h(WaitElapsed, { wait: info.responseWait, t }) : null
             )
           );
         }
@@ -5240,8 +5272,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           onRecover,
           onOpenWeb,
           onRecheck,
-          onInspect,
-          showInspect = false,
+          disclosure = null,
         }) {
           if (!detached) return null;
           const visual = getDetachedPhaseVisual(detached);
@@ -5264,6 +5295,12 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               }, t('syncActionOpenWeb'))
             : null;
 
+          const showDetails = !disclosure && canResumeHere && !detached.receiving
+            && (detached.count || detached.running || unverifiedCount);
+          const viewProgress = detached.receiving ? h('button', {
+            className: canRecoverHere ? 'lmcp-btn ghost' : 'lmcp-btn primary',
+            type: 'button', 'aria-haspopup': 'dialog', onClick: onViewProgress,
+          }, t('detachedActionViewProgress')) : null;
           let actions = null;
           if (detached.phase === 'ready') {
             actions = h(React.Fragment, null,
@@ -5275,13 +5312,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                     onClick: canRecoverHere ? onRecover : onResume,
                   }, t(canRecoverHere ? 'syncActionRecoverReply' : 'detachedActionPreview'))
                 : null,
-              detached.receiving
-                ? h('button', {
-                    className: canRecoverHere ? 'lmcp-btn ghost' : 'lmcp-btn',
-                    type: 'button',
-                    onClick: onViewProgress,
-                  }, t('detachedActionViewProgress'))
-                : null,
+              viewProgress,
               openWebAction
             );
           } else if (detached.phase === 'unknown') {
@@ -5294,51 +5325,30 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                     onClick: onRecover,
                   }, t('syncActionRecoverReply'))
                 : null,
+              viewProgress,
               isBoundHere
                 ? h('button', {
-                    className: canRecoverHere ? 'lmcp-btn' : 'lmcp-btn primary',
+                    className: canRecoverHere || viewProgress ? 'lmcp-btn' : 'lmcp-btn primary',
                     type: 'button',
                     disabled: syncDisabled,
                     onClick: onRecheck,
                   }, t('syncActionRecheck'))
                 : null,
-              openWebAction,
-              showInspect
-                ? h('button', {
-                    className: 'lmcp-btn ghost',
-                    type: 'button',
-                    onClick: onInspect,
-                  }, t('syncActionInspect'))
-                : null
+              openWebAction
             );
           } else {
             // working | checking | stalled
-            const primaryAction = detached.receiving
+            const primaryAction = viewProgress || (canResumeHere || isBoundHere
               ? h('button', {
-                  className: 'lmcp-btn primary',
-                  type: 'button',
-                  onClick: onViewProgress,
-                }, t('detachedActionViewProgress'))
-              : (canResumeHere
-                  ? h('button', {
-                      className: 'lmcp-btn primary',
-                      type: 'button',
-                      disabled: syncDisabled,
-                      onClick: onResume,
-                    }, t('detachedActionResume'))
-                  : (isBoundHere
-                      ? h('button', {
-                          className: 'lmcp-btn primary',
-                          type: 'button',
-                          disabled: syncDisabled,
-                          onClick: onRecheck,
-                        }, t('syncActionRecheck'))
-                      : null));
+                  className: 'lmcp-btn primary', type: 'button', disabled: syncDisabled,
+                  onClick: canResumeHere ? onResume : onRecheck,
+                }, t(canResumeHere ? 'detachedActionResume' : 'syncActionRecheck'))
+              : null);
             actions = h(React.Fragment, null, primaryAction, openWebAction);
           }
 
           return h('div', {
-            className: `lmcp-detached-row${inCallout ? ' in-callout' : ''}`,
+            className: `lmcp-detached-row${inCallout ? ' in-callout' : ''}${disclosure ? ' lmcp-summary' : ''}`,
             role: visual.isAlert ? 'alert' : 'status',
             'aria-live': 'polite',
             'data-detached-phase': detached.phase,
@@ -5346,14 +5356,16 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           },
             h('div', { className: 'lmcp-detached-left' },
               h('span', { className: visual.dotCls, 'aria-hidden': true }),
-              canResumeHere && (detached.count || detached.running || detached.receiving || unverifiedCount)
-                ? h('button', { type: 'button', className: 'lmcp-detached-text', 'aria-haspopup': 'dialog',
-                    title: `${summaryText} · ${t(detached.receiving ? 'detachedActionViewProgress' : 'detachedActionDetails')}`,
-                    onClick: detached.receiving ? onViewProgress : onViewDetails }, summaryText)
-                : h('span', { className: 'lmcp-detached-text', title: summaryText }, summaryText),
+              h('span', { className: 'lmcp-detached-text', title: summaryText }, summaryText),
               unverifiedNode
             ),
-            h('div', { className: 'lmcp-dock-right' }, actions)
+            h('div', { className: 'lmcp-dock-right' },
+              actions,
+              showDetails ? h('button', {
+                type: 'button', className: 'lmcp-btn ghost', 'aria-haspopup': 'dialog', onClick: onViewDetails,
+              }, t('detachedActionDetails')) : null,
+              disclosure
+            )
           );
         }
 
@@ -5824,61 +5836,30 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           );
         }
 
-        function ResponseWaitStrip({ wait, t, busy, onStop, className = 'lmcp-dock-inline-strip' }) {
-          const waitId = wait ? wait.id : '';
-          const startedAt = wait ? wait.startedAt : 0;
-          const waitKey = waitId ? `${waitId}:${startedAt}` : '';
+        // Exactly one clock, in the header or in the dock. Seconds never cause
+        // a bridge request or a live-region announcement.
+        function WaitElapsed({ wait, t }) {
           const [nowMs, setNowMs] = useState(() => Date.now());
-          const prevKeyRef = useRef(waitKey);
-
           useEffect(() => {
-            if (!waitId) {
-              prevKeyRef.current = '';
-              return undefined;
-            }
-            if (prevKeyRef.current !== waitKey) {
-              prevKeyRef.current = waitKey;
+            if (!wait.startedAt) return undefined;
+            const doc = typeof document === 'undefined' ? null : document;
+            let timer;
+            const tick = () => {
+              clearTimeout(timer);
+              if (doc?.hidden) return;
               setNowMs(Date.now());
-            }
-            let active = true;
-            let timerId = null;
-            const scheduleTick = () => {
-              timerId = setTimeout(() => {
-                timerId = null;
-                if (!active) return;
-                setNowMs(Date.now());
-                scheduleTick();
-              }, 1000);
+              timer = setTimeout(tick, 1000);
             };
-            scheduleTick();
+            tick();
+            doc?.addEventListener?.('visibilitychange', tick);
             return () => {
-              active = false;
-              if (timerId !== null) {
-                clearTimeout(timerId);
-                timerId = null;
-              }
+              clearTimeout(timer);
+              doc?.removeEventListener?.('visibilitychange', tick);
             };
-          }, [waitId, waitKey]);
-
-          if (!wait) return null;
-          const stageLabel = t(WAIT_STAGE_LABEL_KEYS[wait.stage] || 'waitStageWaiting');
-          const elapsedText = formatWaitElapsed(startedAt, nowMs);
-          return h('div', { className, role: 'status', 'aria-live': 'polite' },
-            h('div', { className: 'lmcp-dock-left' },
-              h('span', { className: 'lmcp-dot pulse', 'aria-hidden': true }),
-              h('span', { className: 'lmcp-meta' }, stageLabel),
-              h('span', { className: 'lmcp-wait-elapsed' }, elapsedText)
-            ),
-            h('div', { className: 'lmcp-dock-right' },
-              h('button', {
-                className: 'lmcp-btn',
-                type: 'button',
-                disabled: busy,
-                title: t('waitStopTip'),
-                onClick: onStop,
-              }, t('waitStopAction'))
-            )
-          );
+          }, [wait.id, wait.startedAt]);
+          if (!wait.startedAt) return null;
+          return h('span', { className: 'lmcp-wait-elapsed', role: 'timer', 'aria-live': 'off',
+            'aria-label': t('waitElapsed') }, formatWaitElapsed(wait.startedAt, nowMs));
         }
 
         // ---- Slot 2: Conversation Input Dock ----
@@ -5887,6 +5868,15 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           const [dockOpen, setDockOpenForSession] = useDockOpen(currentSessionId);
           const [expanded, setExpanded] = useState(() => consumeDockExpandOnOpen(currentSessionId));
           const [activeTab, setActiveTab] = useState(() => consumeDockTabOnOpen(currentSessionId) || 'chat');
+          const toggleRef = useRef(null);
+          const restoreToggleFocus = useRef(null);
+          const detailsOpen = dockOpen && expanded;
+          const detailsId = `lmcp-details-${currentSessionId || 's'}`;
+          // An alert summary may replace the entire bar on either transition.
+          useEffect(() => {
+            if (restoreToggleFocus.current === currentSessionId) toggleRef.current?.focus();
+            restoreToggleFocus.current = null;
+          }, [currentSessionId, detailsOpen]);
           const [replyPreview, setReplyPreview] = useState(null);
           const [activityModal, setActivityModal] = useState({
             open: false,
@@ -5909,7 +5899,9 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           const info = deriveCdpStatus(state, currentSessionId);
           const navAvailable = hasPluginNavigation();
           const modelCheck = resolveMatchingModelCheck(info.cdpInfo, currentSessionId, selectedModel);
-          const modelCheckFeedback = ['tab_unresponsive', 'model_unverified'].includes(info.syncStatus)
+          const quietCheck = (info.responseWait && ['checking', 'busy', 'no_levels'].includes(modelCheck?.status))
+            || (!detailsOpen && modelCheck?.status === 'no_levels');
+          const modelCheckFeedback = quietCheck || ['tab_unresponsive', 'model_unverified'].includes(info.syncStatus)
             ? null : formatModelCheckFeedback(modelCheck, t, ctrl.lang);
           const modelSelectionKey = (selectedModel && selectedModel.provider === GEMINI_PROVIDER_ID && selectedModel.model)
             ? `${selectedModel.provider}::${selectedModel.model}::${selectedModel.reasoningEffort}`
@@ -6020,7 +6012,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
 
           const hideRawSyncDetail = info.syncStatus === 'tab_unresponsive' || info.syncStatus === 'model_unverified' || info.retryQueueCount > 0;
           const safeSyncDetail = hideRawSyncDetail ? '' : pickLocalizedSyncMessage(info.rawSyncMessage, ctrl.lang);
-          const syncDisabled = ctrl.busy || info.isSyncBusy || info.browserBusyHere;
+          const syncDisabled = ctrl.busy || info.isSyncBusy || info.browserBusyHere || !!info.responseWait;
           const isFirstDeliveryUnknown = !info.isBoundHere && info.syncStatus === 'delivery_unknown';
           const isFirstDeliveryAttention = !info.isBoundHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted');
           const canRecoverHere = Boolean(info.canRecoverReply && info.myBinding && currentSessionId);
@@ -6077,7 +6069,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               if (action.status === 'reply_preview') {
                 const previewText = typeof action.replyText === 'string' ? action.replyText : '';
                 setReplyPreview({ key: previewKey, text: previewText, open: true });
-                if (!dockOpen && !activityModal.open) setDockOpenForSession(true, { expand: true, tab: 'chat' });
+                if ((!detailsOpen || activeTab !== 'chat') && !activityModal.open) setDockOpenForSession(true, { expand: true, tab: 'chat' });
               } else if (mode === 'recover_reply' || action.status === 'reply_recovered' || action.status === 'rebound_fresh' || action.status === 'dsh_wins') {
                 setReplyPreview(null);
                 if (action.status === 'reply_recovered') {
@@ -6114,6 +6106,30 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             }));
           };
 
+          // One keyboard target per summary. Concrete actions and the visual
+          // chevron are siblings, never nested inside the disclosure button.
+          const renderDisclosure = (summary, action = null, title = undefined) => {
+            const verb = action || t(detailsOpen ? 'collapseDetails' : 'expandDetails');
+            return h(React.Fragment, null,
+              h('button', {
+                ref: toggleRef,
+                className: 'lmcp-dock-toggle-btn', type: 'button', title,
+                'aria-label': `${verb} · ${summary}`,
+                'aria-expanded': detailsOpen ? 'true' : 'false',
+                'aria-controls': detailsOpen && state ? detailsId : undefined,
+                onClick: (event) => {
+                  if (event?.detail === 0) restoreToggleFocus.current = currentSessionId;
+                  if (!dockOpen) setDockOpenForSession(true, { expand: true, tab: 'chat' });
+                  else {
+                    if (!detailsOpen && (needsAction || modelCheckFeedback?.isAlert)) setActiveTab('chat');
+                    setExpanded(value => !value);
+                  }
+                },
+              }, action),
+              renderChevronIcon(detailsOpen)
+            );
+          };
+
           const renderDockNoticeStrip = () => h(NoticeStrip, {
             notice: ctrl.notice,
             tone: ctrl.noticeTone,
@@ -6141,22 +6157,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             );
           };
 
-          const renderSyncPill = () => {
-            if (!info.syncMeta || (!info.isBoundHere && !info.isSyncAttention && !info.isSyncBusy)) return null;
-            const pillTone = info.syncMeta.tone || 'idle';
-            const dotTone = pillTone === 'busy'
-              ? 'pulse'
-              : (pillTone === 'ok' ? 'ok' : (pillTone === 'warn' ? 'warn' : (pillTone === 'err' ? 'err' : (pillTone === 'accent' ? 'accent' : ''))));
-            const pillLabel = t(info.syncMeta.labelKey);
-            const showRev = info.syncStatus === 'history_edited' && info.revisionCount > 0;
-            return h('span', { className: `lmcp-sync-pill ${pillTone}`, title: safeSyncDetail || pillLabel },
-              h('span', { className: `lmcp-dot ${dotTone}`, 'aria-hidden': true }),
-              pillLabel,
-              showRev ? ` · ${t('syncRevBadge', { count: info.revisionCount })}` : null
-            );
-          };
-
-          const renderDetachedRow = ({ inCallout = false, showInspect = false } = {}) => {
+          const renderDetachedRow = ({ inCallout = false } = {}) => {
             if (!info.detached) return null;
             return h(DetachedStatusRow, {
               detached: info.detached,
@@ -6167,14 +6168,13 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               busy: ctrl.busy,
               t,
               inCallout,
-              showInspect,
+              disclosure: !detailsOpen ? renderDisclosure(buildDetachedSummaryText(info.detached, t)) : null,
               onResume: () => handleSyncAction('resume_reply'),
               onViewProgress: () => openActivityModal(true),
               onViewDetails: () => openActivityModal(false),
               onRecover: () => handleSyncAction('recover_reply'),
               onOpenWeb: () => ctrl.runAction((f) => f.focusCdpTab({ sessionId: currentSessionId })),
               onRecheck: () => handleSyncAction('pull'),
-              onInspect: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
             });
           };
 
@@ -6214,6 +6214,8 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           const waitingForRetryQueue = hasRetryQueue && Boolean(info.myBinding && currentSessionId) && isHealthySyncStatus;
           const waitingForCheck = !hasRetryQueue && info.queuedInput && info.isBoundHere && ['in_sync', 'dsh_ahead', 'unknown'].includes(info.syncStatus);
           const webRecheck = ['incomplete', 'delivery_unmatched', 'web_busy'].includes(info.syncStatus);
+          const needsAction = info.detached || info.isSyncAttention || waitingForRetryQueue || waitingForCheck
+            || (info.syncStatus === 'web_ahead' && info.isBoundHere);
           const getQueuedHintText = () => {
             if (info.retryQueueCount > 1) return t('syncRetryQueueMultiHint', { count: info.retryQueueCount });
             if (info.retryQueueCount === 1) return t('syncRetryQueueSingleBlockedHint');
@@ -6225,6 +6227,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
           };
           const renderSyncCallout = () => {
             const st = info.syncStatus;
+            if (info.responseWait && !info.isSyncAttention && !hasRetryQueue && !info.queuedInput) return null;
             if (waitingForRetryQueue) {
               const isMulti = info.retryQueueCount > 1;
               const desc = isMulti
@@ -6304,7 +6307,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                 className: `lmcp-sync-callout ${calloutTone}`,
                 'data-detached-callout': info.detached.phase,
               },
-                renderDetachedRow({ inCallout: true, showInspect: false }),
+                renderDetachedRow({ inCallout: true }),
                 detachedQueuedHint ? h('div', { className: 'lmcp-sync-queued-note' }, detachedQueuedHint) : null,
                 (isUnknownDetached || (info.detached.phase === 'ready' && (!canRecoverHere || replyPreview)))
                   ? h('details', { className: 'lmcp-detached-more' },
@@ -6518,19 +6521,15 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                   h('span', { className: 'lmcp-dot warn', 'aria-hidden': true }),
                   h('span', { className: 'lmcp-sync-callout-title' }, t(info.syncMeta.labelKey))
                 ),
-                h('div', { className: 'lmcp-sync-callout-desc' }, t(checkModel ? 'syncDescModelUnverified' : 'syncDescTabUnresponsive')),
+                h('div', { className: 'lmcp-sync-callout-desc' },
+                  t(checkModel ? (info.isBoundHere ? 'syncDescModelUnverified' : 'modelCheckUnverified') : 'syncDescTabUnresponsive')),
                 queuedHintNode,
                 h('div', { className: 'lmcp-diverge-actions' },
                   info.isBoundHere
                     ? openWebBtn('openChat', true)
                     : openBrowserBtn('syncActionOpenBrowser', true),
-                  recheckBtn(),
-                  checkModel ? h('button', {
-                    className: 'lmcp-btn',
-                    type: 'button',
-                    disabled: ctrl.busy || info.browserBusy,
-                    onClick: handleRefreshModels,
-                  }, t('refreshModels')) : null
+                  checkModel ? renderRefreshModelsButton() : null,
+                  recheckBtn()
                 )
               );
             }
@@ -6615,8 +6614,10 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             return null;
           };
 
-          // Blank new session: clean 1-line onboarding ONLY if Gemini model selected & disconnected/needs_login.
           const handleRefreshModels = () => ctrl.runAction((f) => f.refreshCdpModels(currentSessionId ? { sessionId: currentSessionId } : {}));
+          const renderRefreshModelsButton = () => h('button', {
+            className: 'lmcp-btn', type: 'button', disabled: ctrl.busy || info.browserBusy, onClick: handleRefreshModels,
+          }, t('refreshModels'));
           const renderModelCheckNotice = (standalone = false) => {
             if (!modelCheckFeedback) return null;
             const dotCls = modelCheckFeedback.tone === 'err' ? 'err' : (modelCheckFeedback.tone === 'warn' ? 'warn' : 'accent');
@@ -6647,12 +6648,13 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                   role: modelCheckFeedback.isAlert ? 'alert' : 'status',
                   'data-model-check-status': modelCheckFeedback.status,
                 },
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: `lmcp-dot ${dotCls}` }),
                       h('span', { className: 'lmcp-meta', title: modelCheckFeedback.text }, modelCheckFeedback.text)
                     ),
-                    noticeActions
+                    noticeActions,
+                    renderDisclosure(modelCheckFeedback.text)
                   ),
                   isBlank ? renderNoticeBar(ctrl) : null
                 )
@@ -6672,7 +6674,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             );
           };
 
-          if (isBlank && !info.responseWait && !info.detached && !canRecoverHere && !info.isSyncAttention && !hasRetryQueue) {
+          if (!dockOpen && isBlank && !info.responseWait && !info.detached && !canRecoverHere && !info.isSyncAttention && !hasRetryQueue) {
             if (!isGeminiModel || !state) {
               return withActivityModal(renderModelCheckNotice(true));
             }
@@ -6681,7 +6683,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: `lmcp-dock-card${info.browserNeedsLogin ? ' warn-strip' : ''}` },
                   renderProgressBar(ctrl.busy),
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: `lmcp-dot ${info.browserNeedsLogin ? 'warn' : ''}` }),
                       h('span', { className: 'lmcp-meta' }, t('blankOnboarding', { name: info.mentionName }))
@@ -6699,7 +6701,8 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                         type: 'button',
                         disabled: ctrl.busy,
                         onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
-                      }, info.browserNeedsLogin ? t('chipLoginLong') : t('launchBrowser'))
+                      }, info.browserNeedsLogin ? t('chipLoginLong') : t('launchBrowser')),
+                      renderDisclosure(t('shortTitle'))
                     )
                   ),
                   renderDockNoticeStrip(),
@@ -6716,7 +6719,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                   'data-connector-guide': info.connectorStatus,
                 },
                   renderProgressBar(ctrl.busy),
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: `lmcp-dot ${isFailed ? 'err' : 'warn'}` }),
                       h('span', { className: 'lmcp-meta' }, t(isFailed ? 'connectorGuideFailed' : 'connectorGuideUnknown', { name: info.mentionName }))
@@ -6729,7 +6732,8 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                             onClick: () => openPluginSettingsPage(),
                           }, t('connectorOpenSetup'))
                         )
-                      : null
+                      : null,
+                    renderDisclosure(t('shortTitle'))
                   ),
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
@@ -6739,8 +6743,9 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             return withActivityModal(renderModelCheckNotice(true));
           }
 
-          // Active session collapsed: show slim sync attention/web_ahead strip or pending-image strip when relevant.
-          if (!dockOpen) {
+          // A hidden dock stays out of the composer while the page is working.
+          // A pinned, folded dock gets the same direct actions as a hidden one.
+          if (!dockOpen || (!expanded && needsAction && !info.responseWait)) {
             const renderCollapsedRetryNotice = () => {
               if (!hasRetryQueue) return null;
               const isMulti = info.retryQueueCount > 1;
@@ -6758,31 +6763,13 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                 )
               );
             };
-            if (info.responseWait) {
-              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
-                h('div', { className: 'lmcp-dock-card info-strip' },
-                  renderProgressBar(true),
-                  h(ResponseWaitStrip, {
-                    wait: info.responseWait,
-                    t,
-                    busy: ctrl.busy,
-                    onStop: handleStopWaiting,
-                  }),
-                  renderDockNoticeStrip(),
-                  renderModelCheckNotice(false)
-                )
-              ));
-            }
             if (info.detached && info.syncStatus !== 'unavailable') {
               const dv = getDetachedPhaseVisual(info.detached);
               const isActiveDetached = info.detached.phase === 'working' || info.detached.phase === 'checking';
               return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: `lmcp-dock-card ${dv.stripCls}` },
                   renderProgressBar(ctrl.busy || isActiveDetached),
-                  renderDetachedRow({
-                    inCallout: false,
-                    showInspect: info.detached.phase === 'unknown',
-                  }),
+                  renderDetachedRow(),
                   renderCollapsedRetryNotice(),
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
@@ -6830,7 +6817,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: `lmcp-dock-card ${isErr ? 'err-strip' : 'warn-strip'}`, role: 'alert' },
                   renderProgressBar(ctrl.busy),
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: `lmcp-dot ${isErr ? 'err' : 'warn'}` }),
                       h('span', { className: 'lmcp-meta', title: safeSyncDetail || alertText }, alertText)
@@ -6851,7 +6838,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                                   disabled: ctrl.busy,
                                   onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
                                 }, t('syncActionOpenBrowser')),
-                            info.isBoundHere && currentSessionId
+                            isModelUnverified ? renderRefreshModelsButton() : info.isBoundHere && currentSessionId
                               ? h('button', {
                                   className: 'lmcp-btn',
                                   type: 'button',
@@ -6869,11 +6856,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                             onClick: () => handleSyncAction('recover_reply'),
                           }, t('syncActionRecoverReply'))
                         : null,
-                      h('button', {
-                        className: isTabUnresponsive || isModelUnverified || (canRecoverHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted')) ? 'lmcp-btn ghost' : 'lmcp-btn',
-                        type: 'button',
-                        onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
-                      }, btnLabel)
+                      renderDisclosure(alertText, btnLabel)
                     )
                   ),
                   renderCollapsedRetryNotice(),
@@ -6894,7 +6877,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                   'data-retry-queue-count': String(info.retryQueueCount),
                 },
                   renderProgressBar(ctrl.busy || info.isSyncBusy),
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: `lmcp-dot ${isMulti ? 'warn' : 'accent'}` }),
                       h('span', { className: 'lmcp-meta', title: queueText }, queueText)
@@ -6916,11 +6899,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                             onClick: () => handleSyncAction('pull'),
                           }, t('syncActionRecheck'))
                         : null,
-                      h('button', {
-                        className: 'lmcp-btn ghost',
-                        type: 'button',
-                        onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
-                      }, t('syncActionInspect'))
+                      renderDisclosure(queueText, t('syncActionInspect'))
                     )
                   ),
                   renderDockNoticeStrip(),
@@ -6938,7 +6917,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: 'lmcp-dock-card info-strip', role: 'status' },
                   renderProgressBar(ctrl.busy || info.isSyncBusy),
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: 'lmcp-dot accent' }),
                       h('span', { className: 'lmcp-meta', title: safeSyncDetail || aheadText }, aheadText)
@@ -6950,11 +6929,7 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                         disabled: syncDisabled,
                         onClick: () => handleSyncAction('pull'),
                       }, t(info.queuedInput && !hasRetryQueue ? 'syncQueueResume' : 'syncActionPull')),
-                      h('button', {
-                        className: 'lmcp-btn ghost',
-                        type: 'button',
-                        onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
-                      }, t('syncActionInspect'))
+                      renderDisclosure(aheadText, t('syncActionInspect'))
                     )
                   ),
                   renderCollapsedRetryNotice(),
@@ -6966,11 +6941,12 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             if (info.pendingImageCount > 0) {
               return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: 'lmcp-dock-card' },
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: 'lmcp-dot accent' }),
                       h('span', { className: 'lmcp-meta' }, t('pendingImages', { count: info.pendingImageCount }))
-                    )
+                    ),
+                    renderDisclosure(t('shortTitle'))
                   ),
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
@@ -6984,17 +6960,13 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               const dotToneCls = isNoticeErr ? 'err' : (isNoticeWarn ? 'warn' : 'accent');
               return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: `lmcp-dock-card ${stripCls}`, role: isNoticeErr ? 'alert' : 'status' },
-                  h('div', { className: 'lmcp-dock-inline-strip' },
+                  h('div', { className: 'lmcp-dock-inline-strip lmcp-summary' },
                     h('div', { className: 'lmcp-dock-left' },
                       h('span', { className: `lmcp-dot ${dotToneCls}` }),
                       h('span', { className: 'lmcp-meta', title: ctrl.notice }, ctrl.notice)
                     ),
                     h('div', { className: 'lmcp-dock-right' },
-                      h('button', {
-                        className: 'lmcp-btn ghost',
-                        type: 'button',
-                        onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
-                      }, t('syncActionInspect')),
+                      renderDisclosure(ctrl.notice, t('syncActionInspect')),
                       isNoticeErr
                         ? h('button', {
                             className: 'lmcp-notice-dismiss',
@@ -7012,6 +6984,13 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             return withActivityModal(renderModelCheckNotice(true));
           }
 
+          const tabs = navAvailable ? ['chat', 'sessions'] : ['chat', 'sessions', 'settings'];
+          const safeActiveTab = tabs.includes(activeTab) ? activeTab : 'chat';
+          const chatVisible = detailsOpen && safeActiveTab === 'chat';
+          const boundTitle = info.myBinding?.title?.replace(/\s*-\s*Google Gemini$/i, '') || t('browserBoundDefault');
+          const hasWebAction = (chatVisible && (info.isSyncAttention || info.syncStatus === 'web_ahead')) || !!info.detached
+            || modelCheckFeedback?.canOpenChat;
+          let titleInSummary = false;
           let dotCls = 'lmcp-dot';
           let statusLabel = t('checkingStatus');
           if (state) {
@@ -7024,10 +7003,15 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             } else if (info.detached) {
               const dv = getDetachedPhaseVisual(info.detached);
               dotCls = dv.dotCls;
-              statusLabel = t(dv.headerKey);
+              titleInSummary = info.isBoundHere;
+              statusLabel = titleInSummary ? boundTitle : t(dv.headerKey);
             } else if (info.isSyncAttention) {
               dotCls = 'lmcp-dot warn';
-              statusLabel = t((info.syncMeta && info.syncMeta.headerKey) || 'browserDiverged');
+              titleInSummary = chatVisible && info.isBoundHere;
+              statusLabel = titleInSummary ? boundTitle : t(info.syncMeta.labelKey);
+            } else if (info.responseWait) {
+              dotCls = 'lmcp-dot accent';
+              statusLabel = t(WAIT_STAGE_LABEL_KEYS[info.responseWait.stage] || 'waitStageWaiting');
             } else if (info.isSyncBusy) {
               dotCls = 'lmcp-dot pulse';
               statusLabel = t((info.syncMeta && info.syncMeta.labelKey) || 'browserBusyBound');
@@ -7042,23 +7026,17 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
               statusLabel = t(info.retryQueueCount > 1 ? 'syncRetryQueueMultiTitle' : 'syncRetryQueueSingleTitle', { count: info.retryQueueCount });
             } else if (info.browserConnected && info.isBoundHere) {
               dotCls = info.syncStatus === 'web_ahead' ? 'lmcp-dot accent' : 'lmcp-dot ok';
-              const boundTitle = (info.myBinding && info.myBinding.title)
-                ? info.myBinding.title.replace(/\s*-\s*Google Gemini$/i, '')
-                : t('browserBoundDefault');
+              titleInSummary = true;
               statusLabel = isGeminiModel ? boundTitle : t('dockBoundNativeStatus', { title: boundTitle });
             } else if (info.browserConnected) {
               dotCls = 'lmcp-dot ok';
-              statusLabel = info.modelCount > 0
-                ? t('browserReadyModels', { count: info.modelCount })
-                : t('browserReady');
+              statusLabel = t('browserReady');
             } else {
               dotCls = 'lmcp-dot';
               statusLabel = t('browserDisconnected');
             }
           }
 
-          const tabs = navAvailable ? ['chat', 'sessions'] : ['chat', 'sessions', 'settings'];
-          const safeActiveTab = tabs.includes(activeTab) ? activeTab : 'chat';
           const handleTabKeyDown = (e) => {
             const idx = tabs.indexOf(safeActiveTab);
             if (idx < 0) return;
@@ -7070,81 +7048,75 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
             else return;
             e.preventDefault();
             setActiveTab(tabs[nextIdx]);
+            e.currentTarget?.querySelectorAll?.('[role="tab"]')[nextIdx]?.focus();
           };
 
           const tabId = (name) => `lmcp-tab-${currentSessionId || 's'}-${name}`;
           const panelId = (name) => `lmcp-tabpanel-${currentSessionId || 's'}-${name}`;
-          const chatTabLabel = info.isDivergedHere
+          const chatTabLabel = chatVisible || info.detached ? t('tabChat') : info.isDivergedHere
             ? t('tabChatDiverged')
             : (info.isSyncAttention
               ? t('tabChatAttention')
               : (info.syncStatus === 'web_ahead' && info.isBoundHere ? t('tabChatAhead') : t('tabChat')));
-          const syncedAtLabel = info.isBoundHere && info.myBinding && info.myBinding.lastSyncedAt
-            ? formatLastActive(info.myBinding.lastSyncedAt, t)
-            : '';
+          const lastSync = info.isBoundHere && parseTimestampMs(info.myBinding.lastSyncedAt);
+          const syncedAtLabel = !lastSync ? (info.syncStatus === 'in_sync' ? t('syncLabelInSync') : '')
+            : Date.now() - lastSync < 60000 ? t('syncedNow')
+            : t('lastSyncedLabel', { time: formatLastActive(lastSync, t) });
           const armedUnbind = isConfirmArmed('unbind_session');
+          const showChatActions = !info.responseWait && !info.detached;
+          const showSyncButton = currentSessionId && info.isBoundHere && !waitingForCheck && !waitingForRetryQueue
+            && info.syncStatus !== 'web_ahead' && (!info.isSyncAttention || info.isDivergedHere);
 
-          return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+          return withActivityModal(h('section', {
+            className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria'),
+            onKeyDown: e => {
+              if (e.key !== 'Escape' || e.defaultPrevented || !detailsOpen || activityModal.open
+                || e.target?.closest?.('input,textarea,select,[contenteditable="true"]')) return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (ctrl.confirmAction) { ctrl.cancelConfirm(); return; }
+              restoreToggleFocus.current = currentSessionId;
+              setExpanded(false);
+            },
+          },
             h('div', { className: 'lmcp-dock-card' },
-              renderProgressBar(ctrl.busy || info.isSyncBusy),
-              h('div', { className: 'lmcp-dock-bar' },
-                h('button', {
-                  className: 'lmcp-dock-toggle-btn',
-                  type: 'button',
-                  'aria-expanded': expanded ? 'true' : 'false',
-                  onClick: () => setExpanded((v) => !v),
-                },
-                  h('span', { className: dotCls }),
+              renderProgressBar(ctrl.busy || (info.isSyncBusy && !info.responseWait)),
+              h('div', { className: 'lmcp-dock-bar lmcp-summary', 'data-expanded': String(detailsOpen), 'data-waiting': info.responseWait?.stage },
+                h('div', { className: 'lmcp-dock-left' },
+                  h('span', { className: dotCls, 'aria-hidden': true }),
                   h('span', { className: 'lmcp-title' }, t('shortTitle')),
-                  h('span', { className: 'lmcp-meta' }, statusLabel)
+                  h('span', { className: `lmcp-meta${info.responseWait ? ' lmcp-wait-stage' : ''}`, role: 'status' }, statusLabel),
+                  info.responseWait ? h(WaitElapsed, { wait: info.responseWait, t }) : null
                 ),
                 h('div', { className: 'lmcp-dock-right' },
-                  !state
-                    ? null
-                    : (info.browserConnected
-                        ? h(DshTooltip, { label: t('connectedTooltip'), side: 'top' },
-                            h('button', {
-                              className: `lmcp-status-chip${info.browserBusy ? ' busy' : ''}`,
-                              type: 'button',
-                              disabled: ctrl.busy,
-                              onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
-                            },
-                              h('span', { className: `lmcp-dot ${info.browserBusy ? 'pulse' : 'ok'}` }),
-                              info.browserBusy ? t('chipGenerating') : t('chipConnected')
-                            )
-                          )
-                        : (info.browserNeedsLogin
-                            ? h('button', {
-                                className: 'lmcp-status-chip warn',
-                                type: 'button',
-                                disabled: ctrl.busy,
-                                onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
-                              }, t('chipLogin'))
-                            : h(DshTooltip, { label: t('launchTooltip'), side: 'top' },
-                                h('button', {
-                                  className: 'lmcp-btn primary',
-                                  type: 'button',
-                                  disabled: ctrl.busy,
-                                  onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
-                                }, t('launchBrowser'))
-                              ))),
-                  currentSessionId && info.isBoundHere
+                  state && !info.browserConnected && !(chatVisible && (info.syncStatus === 'unavailable' || isFirstDeliveryAttention))
                     ? h('button', {
-                        className: 'lmcp-btn',
+                        className: 'lmcp-btn primary', type: 'button', disabled: ctrl.busy,
+                        onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
+                      }, t(info.browserNeedsLogin ? 'chipLogin' : 'launchBrowser'))
+                    : null,
+                  currentSessionId && info.isBoundHere && info.browserConnected && !hasWebAction
+                    ? h('button', {
+                        className: 'lmcp-btn ghost lmcp-open-chat',
                         type: 'button',
+                        'aria-label': t('openChat'),
+                        title: info.responseWait ? t('openChat') : undefined,
                         disabled: ctrl.busy,
                         onClick: () => ctrl.runAction((f) => f.focusCdpTab({ sessionId: currentSessionId })),
-                      }, t('openChat'))
+                      },
+                        h('span', null, t('openChat')),
+                        info.responseWait ? h('svg', { viewBox: '0 0 16 16', width: 16, height: 16, fill: 'none', 'aria-hidden': true },
+                          h('path', { d: 'M9 2h5v5M14 2 7 9M6 3H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-3',
+                            stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' })
+                        ) : null
+                      )
                     : null,
-                  h(DshTooltip, { label: expanded ? t('collapseDetails') : t('expandDetails'), side: 'bottom' },
-                    h('button', {
-                      className: 'lmcp-chevron-btn',
-                      type: 'button',
-                      'aria-label': expanded ? t('collapseDetails') : t('expandDetails'),
-                      'aria-expanded': expanded ? 'true' : 'false',
-                      onClick: () => setExpanded((v) => !v),
-                    }, renderChevronIcon(expanded))
-                  ),
+                  info.responseWait
+                    ? h(DshTooltip, { label: t('waitStopTip'), side: 'top', delayMs: 200 },
+                        h('button', { className: 'lmcp-btn lmcp-wait-stop', type: 'button', disabled: ctrl.busy,
+                          'aria-description': t('waitStopTip'), onClick: handleStopWaiting }, t('waitStopAction')))
+                    : null,
+                  renderDisclosure(`${t('shortTitle')} · ${statusLabel}`, null, titleInSummary ? boundTitle : undefined),
                   h(DshTooltip, { label: t('hideDock'), side: 'bottom' },
                     h('button', {
                       className: 'lmcp-chevron-btn',
@@ -7155,21 +7127,11 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                   )
                 )
               ),
-              info.responseWait
-                ? h(ResponseWaitStrip, {
-                    wait: info.responseWait,
-                    t,
-                    busy: ctrl.busy,
-                    onStop: handleStopWaiting,
-                    className: 'lmcp-wait-strip',
-                  })
-                : (info.detached && info.syncStatus !== 'unavailable' && (!expanded || safeActiveTab !== 'chat')
-                    ? renderDetachedRow({ inCallout: false, showInspect: info.detached.phase === 'unknown' })
-                    : null),
+              info.detached && info.syncStatus !== 'unavailable' && !chatVisible ? renderDetachedRow() : null,
               renderDockNoticeStrip(),
               renderModelCheckNotice(false),
-              expanded && state
-                ? h('div', { className: 'lmcp-panel' },
+              detailsOpen && state
+                ? h('div', { className: 'lmcp-panel', id: detailsId },
                     h('div', { className: 'lmcp-tabs-bar' },
                       h('div', {
                         className: 'lmcp-sync-seg',
@@ -7210,20 +7172,13 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                             }, t('tabSettings'))
                           : null
                       ),
-                      h('div', { className: 'lmcp-tabs-right' },
-                        h('span', { className: 'lmcp-meta' },
-                          state.listening
-                            ? t('mcpStatusShort', { port: state.port, count: state.toolCount || 0 })
-                            : t('mcpStatusErrorShort', { port: state.port })
-                        ),
-                        navAvailable
-                          ? h('button', {
-                              className: 'lmcp-btn ghost',
-                              type: 'button',
-                              onClick: () => openPluginSettingsPage(),
-                            }, t('openPluginSettings'))
-                          : null
-                      )
+                      navAvailable
+                        ? h('button', {
+                            className: 'lmcp-btn ghost',
+                            type: 'button',
+                            onClick: () => openPluginSettingsPage(),
+                          }, t('openPluginSettings'))
+                        : null
                     ),
 
                     safeActiveTab === 'chat'
@@ -7233,38 +7188,37 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                           role: 'tabpanel',
                           'aria-labelledby': tabId('chat'),
                         },
+                          renderSyncCallout(),
+                          replyPreview && !info.detached && info.syncStatus !== 'delivery_unknown' && info.syncStatus !== 'interrupted'
+                            ? h('div', { className: 'lmcp-sync-callout warn', role: 'status' }, renderReplyPreview())
+                            : null,
                           info.pendingImageCount > 0
                             ? h('div', { className: 'lmcp-pending-images', role: 'status' },
                                 h('span', { className: 'lmcp-dot accent' }),
                                 t('pendingImages', { count: info.pendingImageCount })
                               )
                             : null,
-                          h('div', { className: 'lmcp-chat-card' },
+                          (info.isBoundHere || !info.responseWait) ? h('div', { className: 'lmcp-chat-card' },
                             h('div', { className: 'lmcp-chat-info' },
                               h('div', { className: 'lmcp-chat-title-row' },
-                                h('div', { className: 'lmcp-chat-title', title: info.isBoundHere ? info.myBinding.chatUrl : '' },
-                                  info.isBoundHere
-                                    ? (info.myBinding.title ? info.myBinding.title.replace(/\s*-\s*Google Gemini$/i, '') : t('browserBoundDefault'))
-                                    : (isFirstDeliveryAttention ? t('firstDeliveryUnconfirmedTitle') : t('notBoundTitle'))
-                                ),
-                                renderSyncPill()
-                              ),
-                              h('div', { className: 'lmcp-meta' },
+                                !titleInSummary ? h('div', { className: 'lmcp-chat-title', title: info.myBinding?.chatUrl || '' },
+                                  info.isBoundHere ? boundTitle : t(isFirstDeliveryAttention ? 'firstDeliveryUnconfirmedTitle' : 'notBoundTitle')
+                                ) : null,
                                 info.isBoundHere
-                                  ? [
-                                      t('webModelsCount', { count: info.modelCount, turns: info.myBinding.webTurnCount || 0 }),
-                                      syncedAtLabel ? t('lastSyncedLabel', { time: syncedAtLabel }) : null,
-                                    ].filter(Boolean).join(' · ')
-                                  : (isFirstDeliveryAttention ? t('firstDeliveryUnconfirmedDesc') : t('notBoundDesc', { count: info.modelCount }))
+                                  ? h('span', { className: 'lmcp-meta' }, [
+                                      t('webModelsCount', { turns: info.myBinding.webTurnCount || 0 }), syncedAtLabel,
+                                    ].filter(Boolean).join(' · '))
+                                  : null
                               ),
+                              !info.isBoundHere
+                                ? h('div', { className: 'lmcp-bound-native-hint' }, t(isFirstDeliveryAttention ? 'firstDeliveryUnconfirmedDesc' : 'notBoundDesc'))
+                                : null,
                               info.isBoundHere && !isGeminiModel
                                 ? h('div', { className: 'lmcp-bound-native-hint' }, t('boundNativeHint'))
                                 : null
                             ),
-                            h('div', { className: 'lmcp-chat-actions' },
-                              currentSessionId && info.isBoundHere && info.syncStatus !== 'history_edited' && !webRecheck
-                                && !waitingForCheck && !waitingForRetryQueue && !(info.queuedInput && !hasRetryQueue && info.syncStatus === 'web_ahead')
-                                && info.syncStatus !== 'tab_unresponsive' && info.syncStatus !== 'model_unverified'
+                            showChatActions ? h('div', { className: 'lmcp-chat-actions' },
+                              showSyncButton
                                 ? h('button', {
                                     className: 'lmcp-btn',
                                     type: 'button',
@@ -7273,12 +7227,14 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                                     onClick: () => handleSyncAction('pull'),
                                   }, t('syncWeb'))
                                 : null,
-                              h('button', {
-                                className: 'lmcp-btn',
-                                type: 'button',
-                                disabled: ctrl.busy || info.browserBusy,
-                                onClick: handleRefreshModels,
-                              }, t('refreshModels')),
+                              info.syncStatus !== 'model_unverified' && !modelCheckFeedback?.canRefresh
+                                ? h('button', {
+                                    className: 'lmcp-btn ghost',
+                                    type: 'button',
+                                    disabled: ctrl.busy || info.browserBusy,
+                                    onClick: handleRefreshModels,
+                                  }, t('refreshModels'))
+                                : null,
                               currentSessionId && info.isBoundHere
                                 ? h(React.Fragment, null,
                                     h('button', {
@@ -7301,9 +7257,9 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                                       : null
                                   )
                                 : null
-                            )
-                          ),
-                          info.connectorStatus === 'failed' || (!info.isBoundHere && info.connectorStatus === 'unknown' && !info.hasAnyBinding)
+                            ) : null
+                          ) : null,
+                          info.connectorStatus === 'failed' || (!info.responseWait && !info.isBoundHere && info.connectorStatus === 'unknown' && !info.hasAnyBinding)
                             ? h(ConnectorGuidanceStrip, {
                                 status: info.connectorStatus,
                                 mentionName: info.mentionName,
@@ -7332,10 +7288,6 @@ button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible {
                                 armOrRunConfirm: ctrl.armOrRunConfirm,
                                 cancelConfirm: ctrl.cancelConfirm,
                               })
-                            : null,
-                          renderSyncCallout(),
-                          replyPreview && !info.detached && info.syncStatus !== 'delivery_unknown' && info.syncStatus !== 'interrupted'
-                            ? h('div', { className: 'lmcp-sync-callout warn', role: 'status' }, renderReplyPreview())
                             : null
                         )
                       : null,

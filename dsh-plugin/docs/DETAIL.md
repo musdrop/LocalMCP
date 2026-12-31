@@ -7,7 +7,9 @@ Use Gemini Web inside DeepSeek Harness (DSH) and continue the same chat in your 
 1. After enabling the plugin, the activation card lets you launch the dedicated browser right away — or open **Plugins → Gemini Web Native For DSH** (or the compact **Gemini Web** card in **Settings → Models**) and click **Launch browser**. Sign in to Google / Gemini in the isolated Chrome window.
 2. Click **Refresh models**. The available web models appear in the DSH selector. **Web current** marks the last verified web model and its reasoning level when known.
 3. Set up the connector as described below, then pick a Gemini Web model and send a message. The plugin binds the session 1:1 to a web chat, applies the session's DSH tool permissions, and streams responses back into DSH.
-4. Click the Gemini sparkle icon in the conversation header to open the session dock. You can focus the web tab, sync replies, resolve conflicts or open **Settings ↗**. A blank Gemini Web session can prompt you to launch Chrome, sign in or set up the connector. You can still see and dismiss action errors when the dock is collapsed.
+4. Click the Gemini sparkle in the conversation header to open the dock. Click anywhere on the summary to expand or collapse details. The arrow shows the current state. Buttons such as **Open chat** perform their own actions. Click **×** to hide the dock. Errors and alerts that need your attention still appear.
+
+A blank Gemini Web session can prompt you to launch Chrome, sign in or set up the connector. Expand the dock to sync replies, resolve conflicts or open **Settings ↗**.
 
 The plugin detail header also displays a live status badge (`Connected · N models`, `Sign in required`, `Generating`, or `Disconnected`).
 
@@ -19,7 +21,7 @@ The first message waits for the model menu in this session’s new tab. If the m
 
 Each model can offer a different subset of **Low**, **Medium**, and **High**, or no levels at all. **Default** keeps the tab’s level. **Gemini Web (follow web)** keeps both its model and level. If the page is busy or has a draft, click **Refresh models** once it’s idle. The composer warns you when a choice becomes unavailable. The plugin checks again before sending and stops if it cannot confirm an explicit choice.
 
-The dock shows **DSH selection** and **Web current (last read)** separately. Refresh checks the bound tab first. If it is busy or has a draft, another idle tab on the same account can supply the model list. The session’s checkmark always comes from its own tab. It shows **Unverified** when the selection is unknown. If the model stops offering levels, choose **Follow web** and switch back to clear the saved level.
+When the model and reasoning level match, the dock shows them once under **Model at last check**. If they differ or need verification, it shows **DSH selection** and **Web current (last read)** separately. Refresh checks the bound tab first. If it is busy or has a draft, another idle tab on the same account can supply the model list. The session’s checkmark always comes from its own tab. It shows **Unverified** when the selection is unknown. If the model stops offering levels, choose **Follow web** and switch back to clear the saved level.
 
 ## Continuing on Both Sides
 
@@ -63,7 +65,9 @@ Copy the loopback MCP URL and Bearer token from **Plugins → Gemini Web Native 
 
 **Tool exposure automatically follows the web chat binding** — there is no manual attach, remove, rename, or default-target control. Sending the first message with a Gemini Web model binds the session to a web chat and makes its tools available automatically; switching to a native or other model does not detach them, and Gemini Web can keep chatting and calling this session's tools directly from the web. Entering the bound DSH session again also quietly checks for and pulls web-only conversation updates in the background (diverged or busy sessions are left for explicit action). The **Sessions** tab and Plugin Settings show a read-only view of the active bound sessions (most recent up to 5), short IDs, directories, recent calls, and the dormant session count.
 
-The plugin re-attaches `@LocalMCP` to **every new message from DSH** and assigns a tool route to each submission. It remembers the last connector check for each browser configuration, Gemini account slot and connector name. Once a chat is bound, the dock hides the initial setup reminder. Failed checks still appear. If the connector drops when typing directly in Gemini Web, mention `@LocalMCP` manually.
+The plugin re-attaches `@LocalMCP` to **every new message from DSH**. The value after `~lmcp~` in `<dsh-bind>` changes with each submission. This lets the bridge match tool calls to the right question during an interruption and reject late requests that carry an old value. The DSH session ID and web chat binding stay the same.
+
+The plugin remembers the last connector check for each browser configuration, Gemini account slot and connector name. Once a chat is bound, the dock hides the initial setup reminder. Failed checks still appear. If the connector drops when typing directly in Gemini Web, mention `@LocalMCP` manually.
 
 **Upgrading from an older prompt format**. The plugin recognizes only version 3 tags. Before upgrading, verify outstanding deliveries, resolve queued retries and sync any web turns you want to keep in DSH. Run `/gemini unbind` only for chats using the old format. Your next send starts a new web chat with as much recent context as fits. Both sides keep their existing history.
 
@@ -83,9 +87,11 @@ If the plugin detects a switch to another chat, account or site, it stops managi
 
 ## Waiting for and recovering a reply
 
-The session panel shows the current stage and elapsed wait. A preview may pause while Gemini revises a paragraph, reformats a table or extends a code block. DSH saves the final text for each step so earlier drafts do not appear twice. In **Advanced settings**, **Reply timeout** defaults to 15 minutes without progress. **Post-tool timeout** defaults to 10 minutes of idle time without new text after an ordinary tool returns. Set either value to a whole number of minutes from 1 to 1440. Changes apply to the next turn. The bridge keeps waiting while the page shows active generation.
+When the dock is hidden, the elapsed time appears next to the Gemini sparkle if space permits. Click the sparkle to see the stage and elapsed time together in the summary. **Stop waiting locally** ends local reception and background checks. Gemini can keep generating, and manual recovery remains available. To cancel generation, use DSH’s own Stop button while receiving the reply.
 
-If DSH is interrupted or times out, keep the original tab open. The dock continues checking the web reply for a confirmed question. Select the tool status to see call details or **Resume receiving** to open a read-only preview. Pausing the preview or closing the window leaves Gemini running. **Stop waiting** ends local reception and background checks. Manual recovery remains available.
+A preview may pause while Gemini revises a paragraph, reformats a table or extends a code block. DSH saves the final text for each step so earlier drafts do not appear twice. In **Advanced settings**, **Reply timeout** defaults to 15 minutes without progress. **Post-tool timeout** defaults to 10 minutes of idle time without new text after an ordinary tool returns. Set either value to a whole number of minutes from 1 to 1440. Changes apply to the next turn. The bridge keeps waiting while the page shows active generation.
+
+If DSH is interrupted or times out, keep the original tab open. The dock continues checking the web reply for a confirmed question. Expand the summary and choose **Tool details** to inspect calls. **Resume receiving** opens a read-only preview. If you close the window, choose **View progress** to return. Pausing the preview or closing the window leaves Gemini running.
 
 Choose **Recover reply** in the original session when Gemini finishes. The bridge verifies the question and appends just the reply if the last local question is still unanswered. If the conversation has moved on or its order is uncertain, you can preview the verified reply. Recovery never resends the question or runs a tool again. Expand **Tool calls during interruption** below the recovered reply to see verified calls that missed their native cards. This log excludes arguments and output and stays out of model context.
 

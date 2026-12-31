@@ -575,6 +575,10 @@ function createHarness({ lang = 'en', initialState = null, hasNav = true, syncHa
     rpcCalls,
     styleEls,
     docListeners,
+    setDocumentHidden(hidden) {
+      mockDocument.hidden = hidden;
+      for (const listener of [...(docListeners.get('visibilitychange') || [])]) listener();
+    },
     winListeners,
     scheduledTimeouts,
     clearedTimeouts,
@@ -644,6 +648,16 @@ function makeSlotProps(sessionId, provider = 'gemini-web-cdp') {
   };
 }
 
+function getDisclosure(root) {
+  const toggles = collectNodes(root.getTree()).filter((n) => n.tag === 'button' && n.props.className === 'lmcp-dock-toggle-btn');
+  assert.equal(toggles.length, 1, 'The summary has exactly one disclosure');
+  return toggles[0];
+}
+
+function getHeaderButton(root) {
+  return collectNodes(root.getTree()).find((n) => n.tag === 'button');
+}
+
 async function mountDock(harness, sessionId, { expanded = true } = {}) {
   if (expanded) harness.setDockOpenStorage(sessionId, true);
   const { Comp: HeaderComp } = harness.registeredSlots.get('conversation.session.header.utilities');
@@ -660,12 +674,7 @@ async function mountDock(harness, sessionId, { expanded = true } = {}) {
   dockRoot.rerender();
 
   if (expanded) {
-    // Expand panel via chevron/toggle button
-    const toggleBtn = collectNodes(dockRoot.getTree()).find(
-      (n) => n.tag === 'button' && n.props.className === 'lmcp-dock-toggle-btn'
-    );
-    assert.ok(toggleBtn, 'Dock toggle button should exist');
-    toggleBtn.props.onClick();
+    getDisclosure(dockRoot).props.onClick();
     dockRoot.rerender();
   }
 
@@ -715,6 +724,121 @@ test('Sync V2 client.js contract: 7 slots, RPC parity, canonical CSS tokens, and
   assert.ok(h.styleEls.has('localmcp-bridge-dock-css'));
   h.dispose();
   assert.equal(h.styleEls.has('localmcp-bridge-dock-css'), false, 'Style element must be removed on dispose');
+});
+
+test('A single native disclosure covers each summary while chat actions and the decorative arrow stay independent', async () => {
+  const sid = 'sess-summary';
+  for (const lang of ['zh', 'en']) {
+    const zh = lang === 'zh';
+    const h = createHarness({ lang, initialState: makeBaseState(sid, { syncStatus: 'in_sync' }) });
+    const { dockRoot, headerRoot } = await mountDock(h, sid);
+    const checkSummary = (expanded) => {
+      const nodes = collectNodes(dockRoot.getTree());
+      const summary = nodes.find(n => n.props.className?.split(' ').includes('lmcp-summary'));
+      const toggle = getDisclosure(dockRoot);
+      const arrows = collectNodes(summary).filter(n => n.props.className?.startsWith('lmcp-chevron-svg'));
+      assert.equal(summary.props.onClick, undefined, 'No bubbling row handler');
+      assert.equal(summary.props['data-expanded'], String(expanded));
+      assert.equal(toggle.props.type, 'button');
+      assert.equal(toggle.props['aria-expanded'], String(expanded));
+      assert.equal(toggle.props.title, 'Demo Chat');
+      assert.equal(arrows.length, 1);
+      assert.equal(arrows[0].props['aria-hidden'], true);
+      assert.equal(arrows[0].props.onClick, undefined);
+      assert.equal(arrows[0].props.className.includes('is-open'), expanded);
+      assert.equal(collectNodes(summary).some(n => n.tag === 'button' && collectNodes(n.children).some(c => c === arrows[0] || c.tag === 'button')), false);
+      const panel = nodes.find(n => n.props.className === 'lmcp-panel');
+      assert.equal(!!panel, expanded);
+      assert.equal(toggle.props['aria-controls'], panel?.props.id);
+      assert.equal(textOf(dockRoot.getTree()).split('Demo Chat').length, 2);
+      assert.doesNotMatch(textOf(summary), /已连接|工具桥接正常|同步于|Connected|Tool bridge ready|web turns/i);
+      return toggle;
+    };
+    checkSummary(true).props.onClick();
+    dockRoot.rerender();
+    checkSummary(false);
+    findButtons(dockRoot.getTree(), zh ? '打开对话' : 'Open chat')[0].props.onClick();
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+    assert.deepEqual(h.plain(h.rpcCalls.filter(c => c.method === 'focusCdpTab').map(c => c.req)), [{ sessionId: sid }]);
+    checkSummary(false).props.onClick();
+    dockRoot.rerender();
+    checkSummary(true);
+    const hide = collectNodes(dockRoot.getTree()).find(n => n.props['aria-label'] === (zh ? '隐藏面板' : 'Hide panel'));
+    hide.props.onClick();
+    headerRoot.rerender();
+    dockRoot.rerender();
+    assert.equal(h.getDockOpenStorage(sid), false);
+    assert.equal(getHeaderButton(headerRoot).props['aria-expanded'], 'false');
+    assert.equal(collectNodes(dockRoot.getTree()).some(n => n.props.role === 'tabpanel'), false);
+    const css = h.styleEls.get('localmcp-bridge-dock-css').textContent;
+    assert.match(css, /\.lmcp-summary\[data-expanded="true"\]\s*\{[^}]*position:\s*relative/);
+    assert.match(css, /\.lmcp-dock-card > :is\(\.lmcp-collapsed-notice, \.lmcp-config-notice-bar\) button,[^{]*\{[^}]*z-index:\s*2/);
+    assert.match(css, /\.lmcp-dock-toggle-btn::after\s*\{[^}]*position:\s*absolute[^}]*inset:\s*0[^}]*z-index:\s*1/);
+    assert.match(css, /\.lmcp-summary button:not\(\.lmcp-dock-toggle-btn\)\s*\{[^}]*z-index:\s*2/);
+    assert.match(css, /\.lmcp-summary \.lmcp-chevron-svg\s*\{[^}]*pointer-events:\s*none/);
+    assert.match(css, /\.lmcp-dock-toggle-btn:focus-visible::after\s*\{[^}]*outline:/);
+    assert.match(css, /@container \(max-width: 520px\)[\s\S]*?\.lmcp-open-chat svg/);
+    assert.doesNotMatch(css, /\.lmcp-dock-toggle-btn:hover\s*\{|\.lmcp-wait-strip/);
+    headerRoot.unmount(); dockRoot.unmount(); h.dispose();
+  }
+});
+
+test('Keyboard disclosure restores focus, respects form controls and confirmations, and opens alerts on the chat tab', async () => {
+  const sid = 'sess-keys';
+  for (const status of ['in_sync', 'draft', 'history_edited', 'web_ahead']) {
+    const h = createHarness({ initialState: makeBaseState(sid, { syncStatus: status }) });
+    const { dockRoot, headerRoot } = await mountDock(h, sid);
+    const nodes = () => collectNodes(dockRoot.getTree());
+    const escape = (inInput = false) => {
+      let handled = false;
+      nodes().find(n => n.tag === 'section').props.onKeyDown({
+        key: 'Escape', target: { closest: () => inInput }, preventDefault() { handled = true; }, stopPropagation() {},
+      });
+      dockRoot.rerender();
+      assert.equal(handled, !inInput);
+    };
+    escape(true);
+    assert.equal(getDisclosure(dockRoot).props['aria-expanded'], 'true');
+    if (status === 'in_sync') {
+      findButtons(dockRoot.getTree(), 'New web chat')[0].props.onClick();
+      dockRoot.rerender();
+      assert.equal(findButtons(dockRoot.getTree(), 'Confirm new chat?').length, 1);
+      escape();
+      assert.equal(getDisclosure(dockRoot).props['aria-expanded'], 'true');
+      assert.equal(findButtons(dockRoot.getTree(), 'Confirm new chat?').length, 0);
+    }
+    let focused;
+    nodes().find(n => n.props.role === 'tablist').props.onKeyDown({
+      key: 'ArrowRight', preventDefault() {},
+      currentTarget: { querySelectorAll: () => [0, 1].map(i => ({ focus() { focused = i; } })) },
+    });
+    dockRoot.rerender();
+    assert.equal(focused, 1);
+    const selectedTab = () => nodes().find(n => n.props.role === 'tab' && n.props['aria-selected'] === 'true');
+    assert.match(selectedTab().props.id, /-sessions$/);
+    let focusCount = 0;
+    getDisclosure(dockRoot).props.ref.current = { focus() { focusCount++; } };
+    escape();
+    assert.equal(focusCount, 1);
+    assert.equal(getDisclosure(dockRoot).props['aria-expanded'], 'false');
+    getDisclosure(dockRoot).props.onClick({ detail: 0 });
+    dockRoot.rerender();
+    assert.match(selectedTab().props.id, status === 'in_sync' ? /-sessions$/ : /-chat$/);
+    assert.equal(focusCount, 2);
+    dockRoot.rerender();
+    assert.equal(focusCount, 2, 'Later renders must not steal focus');
+    if (status === 'in_sync') {
+      getHeaderButton(headerRoot).props.onClick();
+      headerRoot.rerender(); dockRoot.rerender();
+      assert.equal(dockRoot.getTree(), null);
+      getHeaderButton(headerRoot).props.onClick();
+      headerRoot.rerender(); dockRoot.rerender();
+      assert.match(selectedTab().props.id, /-chat$/, 'The header opens the current chat even after hiding Sessions');
+    }
+    assert.equal(h.rpcCalls.some(c => ['syncCdpSession', 'unbindCdpSession'].includes(c.method)), false);
+    dockRoot.unmount(); headerRoot.unmount(); h.dispose();
+  }
 });
 
 test('All syncStatus states render cleanly in EN without leaking Chinese syncMessage', async () => {
@@ -1381,13 +1505,24 @@ test('tab_unresponsive and model_unverified prioritize wake/recheck actions, hid
     dockRoot.unmount(); headerRoot.unmount(); h.dispose();
 
     const mh = createHarness({ lang, initialState: makeBaseState(sid, { syncStatus: 'model_unverified', syncMessage: rawSecret, queuedInput: true }) });
-    const mm = await mountDock(mh, sid, { expanded: true });
+    const mm = await mountDock(mh, sid, { expanded: false });
+    const refresh = findButtons(mm.dockRoot.getTree(), zh ? '刷新模型' : 'Refresh models');
+    assert.equal(refresh.length, 1);
+    assert.equal(findButtons(mm.dockRoot.getTree(), zh ? '重新检查' : 'Recheck').length, 0);
+    refresh[0].props.onClick();
+    await mh.flushMicrotasks();
+    mm.dockRoot.rerender();
+    assert.deepEqual(mh.plain(mh.rpcCalls.find(c => c.method === 'refreshCdpModels').req), { sessionId: sid });
+    assert.equal(mh.rpcCalls.filter(c => c.method === 'syncCdpSession').length, 0);
+    assert.equal(getDisclosure(mm.dockRoot).props['aria-expanded'], 'false');
+    getDisclosure(mm.dockRoot).props.onClick();
+    mm.dockRoot.rerender();
     const mtree = mm.dockRoot.getTree();
     assert.ok(collectNodes(mtree).find((n) => n.props?.['data-sync-status'] === 'model_unverified'));
     assert.ok(!JSON.stringify(mtree).includes(rawSecret));
-    assert.ok(findButtons(mtree, zh ? '打开对话' : 'Open chat').length >= 1);
+    assert.equal(findButtons(mtree, zh ? '打开对话' : 'Open chat').length, 1);
     assert.equal(findButtons(mtree, zh ? '重新检查' : 'Recheck').length, 1);
-    assert.ok(findButtons(mtree, zh ? '刷新模型' : 'Refresh models').length >= 1);
+    assert.equal(findButtons(mtree, zh ? '刷新模型' : 'Refresh models').length, 1);
     assert.equal(findButtons(mtree, zh ? '检查并继续发送' : 'Recheck and send').length, 0);
     assert.equal(findButtons(mtree, zh ? '检查并发送这条' : 'Check and send this one').length, 0);
     if (!zh) assert.ok(!CJK_RE.test(textOf(mtree)));
@@ -2289,7 +2424,7 @@ test('Persistent dismissible failure notices stay visible on collapsed web_ahead
     h.dispose();
   }
 
-  // 3) Collapsed responseWait: failing Stop waiting keeps wait strip and renders dismissible error
+  // 3) Opening from the clock exposes Stop. A failure leaves the action available and the error dismissible.
   {
     const h = createHarness({
       lang: 'en',
@@ -2301,14 +2436,23 @@ test('Persistent dismissible failure notices stay visible on collapsed web_ahead
         throw new Error('Stop wait failed');
       },
     });
-    const { dockRoot } = await mountDock(h, sidA, { expanded: false });
-    findButtons(dockRoot.getTree(), 'Stop waiting')[0].props.onClick();
+    const { dockRoot, headerRoot } = await mountDock(h, sidA, { expanded: false });
+    assert.equal(dockRoot.getTree(), null);
+    getHeaderButton(headerRoot).props.onClick();
+    headerRoot.rerender();
+    dockRoot.rerender();
+    findButtons(dockRoot.getTree(), 'Stop waiting locally')[0].props.onClick();
     await h.flushMicrotasks();
     dockRoot.rerender();
 
     assert.match(textOf(dockRoot.getTree()), /Generating/);
     assert.match(textOf(dockRoot.getTree()), /Stop wait failed/);
-    assert.ok(collectNodes(dockRoot.getTree()).find((n) => n.tag === 'button' && n.props?.['aria-label'] === 'Dismiss notice'));
+    assert.equal(getDisclosure(dockRoot).props['aria-expanded'], 'true');
+    collectNodes(dockRoot.getTree()).find((n) => n.props?.['aria-label'] === 'Dismiss notice').props.onClick();
+    dockRoot.rerender();
+    assert.doesNotMatch(textOf(dockRoot.getTree()), /Stop wait failed/);
+    assert.equal(findButtons(dockRoot.getTree(), 'Stop waiting locally')[0].props.disabled, false);
+    headerRoot.unmount();
     dockRoot.unmount();
     h.dispose();
   }
@@ -2574,6 +2718,20 @@ test('ModelSelectionSummary distinguishes DSH selection vs unique last-read web 
     useProjection: (key) => (key === 'modelSelection' ? sel : null),
     useSession: (s) => s({ blank: false }),
   });
+
+  // One verified match needs just one model name and reasoning level.
+  for (const lang of ['zh', 'en']) {
+    const webModel = { label: 'Gemini Pro', selected: true, reasoningEffort: 'high' };
+    const h = createHarness({ lang, initialState: makeBaseState(sid, { syncStatus: 'in_sync', webModel }) });
+    const { dockRoot, headerRoot } = await mountDock(h, sid);
+    dockRoot.render(makePropsWithModel(sid, {
+      current: { provider: 'gemini-web-cdp', model: 'web:Gemini Pro', reasoningEffort: 'high' },
+    }));
+    const summary = collectNodes(dockRoot.getTree()).find(n => n.props['data-model-summary']);
+    assert.match(textOf(summary), lang === 'zh' ? /模型（上次核对）Gemini Pro · 高推理强度/ : /Model at last checkGemini Pro · High reasoning/);
+    assert.equal(textOf(summary).split('Gemini Pro').length, 2);
+    dockRoot.unmount(); headerRoot.unmount(); h.dispose();
+  }
 
   // 1) Mismatch clearly shown side by side
   {
@@ -2962,6 +3120,7 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
     {
       entry: { model: 'web:Neon', status: 'no_levels' },
       sel: { current: { provider: 'gemini-web-cdp', model: 'web:Neon' } },
+      detailsOnly: true,
       role: 'status',
       zhMatch: /没有可选推理强度.*直接使用/,
       enMatch: /no selectable reasoning levels.*as-is/,
@@ -2987,11 +3146,19 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
       await h.flushMicrotasks();
       root.rerender();
 
+      if (tc.detailsOnly) {
+        assert.equal(root.getTree(), null, 'Information requiring no action should never force a row');
+        const header = h.createRoot(h.registeredSlots.get('conversation.session.header.utilities').Comp);
+        header.render(makeCheckProps(sid, tc.sel, blank));
+        getHeaderButton(header).props.onClick();
+        root.rerender();
+        header.unmount();
+      }
       const node = findCheckNode(root.getTree());
       if (tc.hidden) {
         assert.equal(node, undefined, `${lang} status=${tc.entry.status} must not render`);
       } else {
-        assert.ok(node, `${lang} status=${tc.entry.status} should render when collapsed`);
+        assert.ok(node, `${lang} status=${tc.entry.status} should render in the requested view`);
         assert.equal(node.props.role, tc.role);
         const txt = textOf(node);
         assert.match(txt, lang === 'zh' ? tc.zhMatch : tc.enMatch);
@@ -3048,7 +3215,7 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
     h.dispose();
   }
 
-  // Does not cover blank onboarding, collapsed wait strip, collapsed sync alert, or open dock bar
+  // Model actions coexist with onboarding, the header clock, sync alerts and the open dock.
   {
     const sel = { current: { provider: 'gemini-web-cdp', model: 'web:Neon' } };
     const check = { [sid]: { model: 'web:Neon', status: 'model_missing' } };
@@ -3073,13 +3240,21 @@ test('cdp.modelChecks renders exact-match status feedback across collapsed, expa
       lang: 'en',
       initialState: makeBaseState(sid, { responseWait: { id: 'w1', startedAt: Date.now() - 3000, stage: 'waiting' } }, { modelChecks: check }),
     });
-    const rWait = hWait.createRoot(hWait.registeredSlots.get('conversation.input.dock').Comp);
+    const { dockRoot: rWait, headerRoot: rHeader } = await mountDock(hWait, sid, { expanded: false });
     rWait.render(makeCheckProps(sid, sel, false));
     await hWait.flushMicrotasks();
     rWait.rerender();
     const waitText = textOf(rWait.getTree());
-    assert.match(waitText, /Waiting for reply/);
+    assert.doesNotMatch(waitText, /Waiting for reply|Stop waiting/);
+    assert.match(getHeaderButton(rHeader).props['aria-label'], /Waiting for reply/);
     assert.match(waitText, /Selected model is no longer available/);
+    getDisclosure(rWait).props.onClick();
+    rHeader.rerender();
+    rWait.rerender();
+    assert.match(textOf(rWait.getTree()), /Waiting for reply/);
+    assert.equal(findButtons(rWait.getTree(), 'Refresh models').length, 1);
+    assert.equal(collectNodes(rHeader.getTree()).filter(n => n.props.role === 'timer').length, 0);
+    rHeader.unmount();
     rWait.unmount();
     hWait.dispose();
 
@@ -3356,13 +3531,26 @@ test('Advanced timeout settings read defaults, validate 1–1440 independently, 
   h2.dispose();
 });
 
-test('Active responseWait renders compact live timer when dock is collapsed, stops waiting, and cleans up timers', async () => {
+test('The first reply can be in flight before the chat URL arrives without prompting the user to send again', async () => {
+  const sid = 'sess-first-wait';
+  const h = createHarness({ initialState: makeBaseState(sid, {
+    chatUrl: '', syncStatus: 'generating', responseWait: { id: 'first', startedAt: Date.now(), stage: 'waiting' },
+  }, { connectorStatus: 'unknown' }) });
+  const { dockRoot, headerRoot } = await mountDock(h, sid);
+  assert.match(textOf(dockRoot.getTree()), /Waiting for reply/);
+  assert.equal(findButtons(dockRoot.getTree(), 'Stop waiting locally').length, 1);
+  assert.doesNotMatch(textOf(dockRoot.getTree()), /your first message|not bound|@LocalMCP/i);
+  assert.equal(collectNodes(dockRoot.getTree()).filter(n => n.props.role === 'progressbar').length, 0);
+  dockRoot.unmount(); headerRoot.unmount(); h.dispose();
+});
+
+test('Active responseWait moves one clock between the header and summary, stops only this wait and cleans up timers', async () => {
   const sid = 'sess-wait';
   let fakeNow = 1_700_000_000_000;
   const stages = [
     ['waiting', 5000, '0:05', '0:06', 'Waiting for reply', '等待回复'],
     ['generating', 65_000, '1:05', '1:06', 'Generating', '正在生成'],
-    ['after_tool', 3_723_000, '1:02:03', '1:02:04', 'Waiting after tool', '工具执行后等待'],
+    ['after_tool', 3_723_000, '1:02:03', '1:02:04', 'Waiting after tool', '工具已返回，等待回复'],
     ['checking', 120_000, '2:00', '2:01', 'Checking reply', '检查回复'],
   ];
 
@@ -3381,42 +3569,75 @@ test('Active responseWait renders compact live timer when dock is collapsed, sto
     });
 
     const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: false });
-    let text = textOf(dockRoot.getTree());
-    assert.ok(text.includes(enStage), `Missing EN stage ${enStage}: ${text}`);
-    assert.ok(text.includes(expectedClock), `Missing elapsed ${expectedClock}: ${text}`);
-    assert.ok(!CJK_RE.test(text), `EN wait strip leaked CJK: ${text}`);
+    assert.equal(dockRoot.getTree(), null, 'An ordinary wait should not add a composer row');
+    const headerLabel = getHeaderButton(headerRoot).props['aria-label'];
+    assert.ok(headerLabel.includes(enStage), `Missing EN stage ${enStage}: ${headerLabel}`);
+    assert.match(headerLabel, /stop waiting locally/);
+    assert.ok(!CJK_RE.test(headerLabel));
+    assert.equal(textOf(headerRoot.getTree()), expectedClock);
+    const timers = () => h.scheduledTimeouts.filter(t => !t.cleared && !t.fired && t.ms === 1000);
+    const clocks = root => collectNodes(root.getTree()).filter(n => n.props.role === 'timer');
+    assert.equal(clocks(headerRoot).length, 1);
+    assert.equal(clocks(headerRoot)[0].props['aria-live'], 'off');
 
     // Fast polling active while waiting
     const fastTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 2500);
     assert.ok(fastTimer, `Expected 2500ms polling during responseWait (${stage})`);
 
     // Advance 1-second tick timer and verify elapsed updates
-    const tickTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 1000);
+    const requestCount = h.rpcCalls.length;
+    const [tickTimer] = timers();
     assert.ok(tickTimer, `Expected 1000ms timer for ${stage}`);
     fakeNow += 1000;
     tickTimer.fired = true;
     tickTimer.fn();
-    dockRoot.rerender();
-    assert.ok(textOf(dockRoot.getTree()).includes(nextClock), `Expected clock to tick to ${nextClock}: ${textOf(dockRoot.getTree())}`);
-    assert.ok(
-      h.scheduledTimeouts.some((t) => !t.cleared && !t.fired && t.ms === 1000),
-      'Next 1000ms tick should be scheduled while waiting'
-    );
+    headerRoot.rerender();
+    assert.equal(textOf(headerRoot.getTree()), nextClock);
+    assert.equal(timers().length, 1);
+    assert.equal(h.rpcCalls.length, requestCount, 'Ticks must not trigger RPCs');
 
-    // Verify ZH localization
+    // Open directly into the current conversation. All actions stay on the same summary.
     h.setLang('zh');
+    headerRoot.rerender();
+    assert.ok(getHeaderButton(headerRoot).props['aria-label'].includes(zhStage));
+    getHeaderButton(headerRoot).props.onClick();
+    headerRoot.rerender();
     dockRoot.rerender();
-    text = textOf(dockRoot.getTree());
-    assert.ok(text.includes(zhStage), `Missing ZH stage ${zhStage}: ${text}`);
-    const stopBtn = findButtons(dockRoot.getTree(), '停止等待')[0];
-    assert.ok(stopBtn, 'Stop waiting button must be rendered in collapsed dock');
+    assert.equal(getDisclosure(dockRoot).props['aria-expanded'], 'true');
+    assert.equal(clocks(headerRoot).length, 0);
+    assert.equal(clocks(dockRoot).length, 1);
+    assert.equal(timers().length, 1);
+    const summary = collectNodes(dockRoot.getTree()).find(n => n.props['data-waiting'] === stage);
+    assert.ok(textOf(summary).includes(zhStage + nextClock));
+    assert.equal(textOf(dockRoot.getTree()).split(zhStage).length, 2);
+    assert.doesNotMatch(textOf(dockRoot.getTree()), /工具桥接正常|已连接|同步网页记录|刷新模型|新开网页对话/);
+    assert.equal(findButtons(summary, '打开对话').length, 1);
+    const stopBtn = findButtons(summary, '停止本机等待')[0];
     assert.equal(stopBtn.props.disabled, false, 'Stop waiting must stay clickable while busy');
-    assert.match(stopBtn.props.title, /仅停止本机接收/);
+    assert.match(stopBtn.props['aria-description'], /仅停止本机接收/);
+    assert.equal(stopBtn.props.title, undefined, 'Do not show a second tooltip');
 
-    // Click Stop waiting -> sends exact RPC payload and shows receipt
-    stopBtn.props.onClick();
+    getDisclosure(dockRoot).props.onClick();
+    dockRoot.rerender();
+    assert.equal(getDisclosure(dockRoot).props['aria-expanded'], 'false');
+    assert.equal(clocks(dockRoot).length, 1);
+    assert.equal(timers().length, 1);
+    h.setDocumentHidden(true);
+    assert.equal(timers().length, 0);
+    fakeNow += 60_000;
+    h.setDocumentHidden(false);
     await h.flushMicrotasks();
     dockRoot.rerender();
+    assert.notEqual(textOf(clocks(dockRoot)[0]), nextClock, 'The clock catches up on return');
+    assert.equal(timers().length, 1);
+
+    // Click Stop waiting -> sends exact RPC payload and shows receipt
+    findButtons(dockRoot.getTree(), '停止本机等待')[0].props.onClick();
+    await h.flushMicrotasks();
+    headerRoot.rerender();
+    dockRoot.rerender();
+    assert.equal(getDisclosure(dockRoot).props['aria-expanded'], 'false');
+    assert.equal(clocks(headerRoot).length + clocks(dockRoot).length, 0);
     const syncCall = h.rpcCalls.find((c) => c.method === 'syncCdpSession');
     assert.deepEqual(h.plain(syncCall?.req), {
       sessionId: sid,
@@ -3862,7 +4083,11 @@ test('Detached compact status row replaces duplicate alerts across phases in zh/
     const dot = collectNodes(headerRoot.getTree()).find((n) => typeof n.props?.className === 'string' && n.props.className.startsWith('lmcp-header-dot'));
     assert.match(dot.props.className, /\bbusy\b/);
 
-    const toolButton = findButtons(dockRoot.getTree(), /pwsh/)[0];
+    assert.equal(findButtons(dockRoot.getTree(), /pwsh/).length, 0, 'Status text belongs to the row disclosure');
+    getDisclosure(dockRoot).props.onClick();
+    dockRoot.rerender();
+    assert.equal(h.rpcCalls.filter(c => c.method === 'getCdpActivity').length, 0);
+    const toolButton = findButtons(dockRoot.getTree(), lang === 'zh' ? '工具详情' : 'Tool details')[0];
     assert.equal(toolButton.props['aria-haspopup'], 'dialog');
     toolButton.props.onClick();
     await h.flushMicrotasks();
@@ -3899,7 +4124,7 @@ test('Detached compact status row replaces duplicate alerts across phases in zh/
     h.dispose();
   }
 
-  // Ready: tool details stay clickable without a third action in the dock.
+  // Ready: tool details live inside the panel. The summary keeps recovery and Open web.
   {
     const h = createHarness({
       lang: 'en',
@@ -3914,8 +4139,11 @@ test('Detached compact status row replaces duplicate alerts across phases in zh/
     const text = textOf(dockRoot.getTree());
     assert.match(text, /Reply ready · Tool calls · 2 · 1 failed/);
     assert.ok(findButtons(dockRoot.getTree(), 'Recover reply')[0]);
-    assert.match(findButtons(dockRoot.getTree(), /Tool calls/)[0].props.title, /Tool details/);
+    assert.equal(findButtons(dockRoot.getTree(), /Tool calls|Tool details/).length, 0);
     assert.ok(findButtons(dockRoot.getTree(), 'Open web')[0]);
+    getDisclosure(dockRoot).props.onClick();
+    dockRoot.rerender();
+    assert.equal(findButtons(dockRoot.getTree(), 'Tool details').length, 1);
     assert.ok(!CJK_RE.test(text));
     headerRoot.unmount();
     dockRoot.unmount();

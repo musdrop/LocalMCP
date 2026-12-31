@@ -3931,7 +3931,7 @@ test('DSH Plugin Host/Client RPC contract parity (19 methods), Client compliance
   assert.match(clientSrc, /ctx\.slots\.inject\('conversation\.session\.header\.utilities'/);
   assert.match(clientSrc, /ctx\.slots\.inject\('plugins\.detail\.badge'/);
   assert.match(clientSrc, /ctx\.slots\.inject\('plugins\.bundle\.activation'/);
-  assert.match(clientSrc, /setOpen\(true,\s*\{\s*expand:\s*true\s*\}\)/);
+  assert.match(clientSrc, /setOpen\(true,\s*\{\s*expand:\s*true,\s*tab:\s*'chat'\s*\}\)/);
   assert.doesNotMatch(clientSrc, /dsh-client-ui-primitives/);
   assert.doesNotMatch(clientSrc, /\bsetInterval\s*\(/);
   assert.doesNotMatch(clientSrc, /autoExposeTools|excludedTools|lmcp-quick-add|lmcp-add-chip/);

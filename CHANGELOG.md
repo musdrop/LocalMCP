@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Gemini Web Native For DSH / DSH 原生 Gemini Web 会话 (`dsh-plugin` v0.3.0)
 
+- Made the entire Gemini Web summary clickable. Its arrow shows the open state and each action works independently. A hidden dock now shows elapsed time in the session header when space permits. Opening the dock brings the stage, timer and **Stop waiting locally** together on the summary. Recovery and sync alerts remain visible.
 - Added read-only progress checks after an interrupted or timed-out reply. **Resume receiving** opens a live preview. **Recover reply** verifies the original question, web response, tool activity and local history before saving a reply on request.
 - Scoped bridge calls to individual submissions. Verified calls that missed native cards appear in a collapsed log under the recovered reply. Arguments, output and error text stay out of the log and the log stays out of model context.
 - Fixed the recurring `@LocalMCP` setup reminder. The plugin remembers real connector checks per browser, account slot and connector name, hides the first-use prompt for bound chats and still checks every send.
@@ -39,7 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added native Gemini Web model discovery and per-account reasoning levels in DSH. An explicit selection must match the web page before submission. Titles and summaries can use a separate model or a temporary tab.
 - Added one-to-one web chat bindings, incremental context receipts and [Sync V2](dsh-plugin/docs/SYNC-V2.md). Web imports now use host-managed turns and survive reopening. The plugin checks for drafts, revisions, diverged chats, missing history and late replies before continuing.
 - Preserved queued inputs across reloads with their original provider and chat binding. Recovering an answer or unlocking an uncertain delivery leaves manually held inputs paused. A successful manual sync can resume eligible input.
-- Added separate idle timeouts for replies and post-tool waits, live progress, local **Stop waiting** and verified **Recover reply** actions. Fixed duplicate text after streaming edits and premature completion after tool calls.
+- Added separate idle timeouts for replies and post-tool waits, live progress, **Stop waiting locally** and verified **Recover reply** actions. Fixed duplicate text after streaming edits and premature completion after tool calls.
 - Pasted images travel with the message. Images read by tools are queued and verified as a batch before a follow-up. Failed follow-ups can be attached once to a later message after review.
 - Added verified migration of dedicated Chrome profiles, including delayed moves while the browser is open, cancellation and retry. Restricted CDP and the session bridge to loopback and redacted unauthenticated health responses.
 - Session tools follow web bindings and show live results in DSH. Multiple active sessions require an explicit `dsh_session`. Dormant bindings remain callable until unbound or expired. Each outgoing message reselects the configured connector, which defaults to `@LocalMCP`.
