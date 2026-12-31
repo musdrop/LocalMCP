@@ -379,10 +379,13 @@ test('read_image delivery notice: queued:false truthfully reports no auto-upload
   });
   const readImgTool = listRes.json.result.tools.find((tool) => tool.name === 'read_image');
   assert.ok(readImgTool);
-  assert.match(readImgTool.description, /\[DSH Gemini Web Visual Delivery Protocol\]/);
+  assert.doesNotMatch(readImgTool.description, /\[DSH Gemini Web Visual Delivery Protocol\]/);
+  assert.match(readImgTool.description, /Gemini Web receives metadata first\./);
   assert.match(readImgTool.description, /status="queued"/);
   assert.match(readImgTool.description, /status="not-queued"/);
-  assert.match(readImgTool.description, /<dsh-image-manifest source="read_image">/);
+  assert.match(readImgTool.description, /<dsh-images source="read_image">/);
+  assert.match(readImgTool.description, /For status="queued", end the turn for originals via <dsh-images source="read_image">\./);
+  assert.match(readImgTool.description, /For status="not-queued", continue without waiting\./);
 
   // Case 1: queued: true -> concise queued notice with queue_position and manifest reference.
   let queuedReplayId;
@@ -402,7 +405,7 @@ test('read_image delivery notice: queued:false truthfully reports no auto-upload
   assert.match(queuedText, /image-metadata-ok/);
   assert.match(queuedText, /<dsh-image-delivery-notice status="queued" queue_position="2" delivery_timing="after-current-turn"/);
   assert.match(queuedText, /path="C:\\tmp\\shot&quot;1\.png"/);
-  assert.match(queuedText, /<dsh-image-manifest source="read_image">/);
+  assert.match(queuedText, /<dsh-images source="read_image">/);
   assert.equal(replayEvents.length, 1);
   assert.equal(queuedReplayId, 'replay-1');
   assert.equal(replayEvents[0].toolName, 'read_image');

@@ -49,7 +49,10 @@ test('30k runtime notification delivers head+tail first, then actually sends the
   assert.match(t1.promptText, /N_HEAD_/);
   assert.match(t1.promptText, /_N_TAIL/);
   assert.doesNotMatch(t1.promptText, new RegExp(middleMarker));
+  assert.match(t1.promptText, /<dsh-notice\b[^>]*source="subagent-settled"/);
   assert.match(t1.promptText, /clipped="true"/);
+  assert.doesNotMatch(t1.promptText, /<dsh-steer\b/);
+  assert.doesNotMatch(t1.promptText, /并非用户本人新输入的普通对话/);
   assert.equal(t1.contextReceipt.injectionClipped, true);
   assert.ok(!t1.contextReceipt.mergedDeliveredMessageIds.includes('n-30k'));
   assert.equal(t1.contextReceipt.partialInjections.length, 1);
@@ -76,7 +79,11 @@ test('30k runtime notification delivers head+tail first, then actually sends the
     sessionAlias: 'proj',
   });
   assert.match(t2.promptText, new RegExp(middleMarker));
-  assert.match(t2.promptText, /continuation="true"/);
+  assert.match(t2.promptText, /<dsh-history>\n<developer continuation="true"/);
+  const noticeRef = t1.promptText.match(/ref="([a-z0-9]+)" part="1"/)[1];
+  assert.ok(t2.promptText.includes(`ref="${noticeRef}" part="2"`));
+  assert.doesNotMatch(t2.promptText, /<dsh-steer\b/);
+  assert.doesNotMatch(t2.promptText, /并非用户本人新输入的普通对话/);
   assert.doesNotMatch(t2.promptText, /N_HEAD_|_N_TAIL/);
   assert.ok(t2.contextReceipt.mergedDeliveredMessageIds.includes('n-30k'));
   assert.equal(t2.contextReceipt.partialInjections, undefined);
@@ -163,6 +170,22 @@ test('escaped notifications make progress within both the request and history bu
   assert.equal((p.promptText + q.promptText).split('&amp;').length - 1, 30000);
 });
 
+test('a notice sends its attachment references once and continues only the missing prose', () => {
+  const item = { id: 'notice', role: 'developer', kind: 'notice', plainText: 'a'.repeat(18000) + '<middle>&' + 'b'.repeat(36000),
+    files: [{ name: 'file&note' }], images: [{ name: 'preview' }] };
+  const first = buildFollowupEnvelope(null, [item]);
+  assert.match(first.promptText, /<gap\/>/);
+  assert.match(first.promptText, /<dsh-file name="file&amp;note"\/>/);
+  assert.match(first.promptText, /<dsh-image name="preview"\/>/);
+  const second = buildFollowupEnvelope(first.contextReceipt, [item]);
+  const third = buildFollowupEnvelope(second.contextReceipt, [item]);
+  assert.match(second.promptText, /part="2".*&lt;middle&gt;&amp;/);
+  assert.match(third.promptText, /part="3"/);
+  assert.equal(/<dsh-(?:file|image)\b/.test(second.promptText + third.promptText), false);
+  assert.equal(third.contextReceipt.partialInjections, undefined);
+  assert.ok(third.contextReceipt.mergedDeliveredMessageIds.includes(item.id));
+});
+
 test('30k notice via buildFollowupEnvelope and piggyback completes middle segment and respects MAX_PARTIAL_CHUNKS bound', () => {
   const head = 'F_HEAD_'.padEnd(16000, 'H');
   const marker = 'FOLLOWUP_MID_30K_UNIQUE';
@@ -185,7 +208,10 @@ test('30k notice via buildFollowupEnvelope and piggyback completes middle segmen
 
   const f2 = buildFollowupEnvelope(f1.contextReceipt, [item]);
   assert.match(f2.promptText, new RegExp(marker));
+  assert.match(f2.promptText, /<dsh-notice\b/);
   assert.match(f2.promptText, /continuation="true"/);
+  assert.doesNotMatch(f2.promptText, /<dsh-steer\b/);
+  assert.doesNotMatch(f2.promptText, /并非用户本人新输入的普通对话/);
   assert.ok(f2.contextReceipt.mergedDeliveredMessageIds.includes('f-30k'));
   assert.equal(f2.contextReceipt.partialInjections, undefined);
 
@@ -230,7 +256,10 @@ test('30k system prompt delivers head+tail then missing middle segment, keeps sy
   assert.match(s1.promptText, /SYS_HEAD_/);
   assert.match(s1.promptText, /_SYS_TAIL/);
   assert.doesNotMatch(s1.promptText, new RegExp(midMarker));
-  assert.match(s1.promptText, /<dsh-system-context mode="update" clipped="true">/);
+  assert.match(s1.promptText, /<dsh-system\b(?=[^>]*\bmode="full")(?=[^>]*\bref="[^"]+")(?=[^>]*\bpart="[^"]+")[^>]*>/);
+  assert.match(s1.promptText, /<gap\s*\/>/);
+  const s1Ref = s1.promptText.match(/<dsh-system\b[^>]*\bref="([^"]+)"/)?.[1];
+  assert.ok(s1Ref);
   assert.equal(s1.contextReceipt.systemClipped, true);
   assert.equal(s1.contextReceipt.systemFullConfirmed, false);
   assert.equal(s1.systemHash, '');
@@ -265,7 +294,8 @@ test('30k system prompt delivers head+tail then missing middle segment, keeps sy
     sessionAlias: 'proj',
   });
   assert.match(s3.promptText, new RegExp(midMarker));
-  assert.match(s3.promptText, /<dsh-system-context mode="update" continuation="true">/);
+  assert.match(s3.promptText, /<dsh-system\b(?=[^>]*\bmode="continue")(?=[^>]*\bref="[^"]+")(?=[^>]*\bpart="[^"]+")[^>]*>/);
+  assert.equal(s3.promptText.match(/<dsh-system\b[^>]*\bref="([^"]+)"/)?.[1], s1Ref);
   assert.equal(s3.contextReceipt.systemFullConfirmed, true);
   assert.equal(s3.contextReceipt.systemDeliveryStatus, 'full');
   assert.equal(s3.contextReceipt.systemPartial, undefined);
@@ -300,9 +330,9 @@ test('compaction checkpoint summaries (>4000 and >8000) are preserved with summa
     binding,
     sessionAlias: 'proj',
   });
-  assert.match(r1.promptText, /<turn role="context" kind="compact-checkpoint">CP_HEAD_/);
-  assert.match(r1.promptText, /_CP_END<\/turn>/);
-  assert.doesNotMatch(r1.promptText, /<turn role="user">CP_HEAD_/);
+  assert.match(r1.promptText, /<context kind="compact-checkpoint">CP_HEAD_/);
+  assert.match(r1.promptText, /_CP_END<\/context>/);
+  assert.doesNotMatch(r1.promptText, /<user>CP_HEAD_/);
   assert.ok(r1.contextReceipt.summaryMessageIds.includes('cp-5500'));
   assert.ok(r1.contextReceipt.mergedSummaryMessageIds.includes('cp-5500'));
   assert.ok(r1.contextReceipt.mergedDeliveredMessageIds.includes('cp-5500'));
@@ -317,8 +347,8 @@ test('compaction checkpoint summaries (>4000 and >8000) are preserved with summa
     binding,
     sessionAlias: 'proj',
   });
-  assert.match(r2.promptText, /<turn role="context" kind="compact-checkpoint" clipped="true">CP12_HEAD_/);
-  assert.match(r2.promptText, /_CP12_TAIL<\/turn>/);
+  assert.match(r2.promptText, /<context kind="compact-checkpoint" clipped="true">CP12_HEAD_/);
+  assert.match(r2.promptText, /_CP12_TAIL<\/context>/);
   assert.ok(r2.contextReceipt.clippedSummaryMessageIds.includes('cp-12k'));
   assert.ok(!r2.contextReceipt.mergedSummaryMessageIds.includes('cp-12k'));
   assert.ok(!r2.contextReceipt.mergedDeliveredMessageIds.includes('cp-12k'));
@@ -347,7 +377,7 @@ test('compaction checkpoint summaries (>4000 and >8000) are preserved with summa
   const merged = mergeContextReceipts(r3.contextReceipt, {}, { assistantMessageId: 'a-final' });
   assert.deepEqual(merged.omittedSyncMessageIds, r3.contextReceipt.omittedSyncMessageIds);
   assert.equal(merged.syncHistoryGap, true);
-  assert.ok(r3.promptText.match(/<dsh-cross-model-sync count="\d+">[\s\S]*?<\/dsh-cross-model-sync>/)[0].length <= MAX_SYNC_CHARS + 128);
+  assert.ok(r3.promptText.match(/<dsh-history>[\s\S]*?<\/dsh-history>/)[0].length <= MAX_SYNC_CHARS + 128);
 });
 
 test('single-layer attachment escaping works across user turns, steering, and mid-turn injections', () => {
@@ -376,9 +406,9 @@ test('single-layer attachment escaping works across user turns, steering, and mi
   });
   // Literal text XML is escaped
   assert.match(out.promptText, /&lt;fake-tag&gt; &amp; note/);
-  // Generated attachment tag is single-layer XML (NOT &lt;dsh-file-attachment and NOT &amp;amp;)
-  assert.match(out.promptText, /<dsh-file-attachment name="report&amp;2026&lt;&quot;v1&quot;&gt;\.txt"/);
-  assert.doesNotMatch(out.promptText, /&lt;dsh-file-attachment|&amp;amp;|&amp;lt;|&amp;quot;/);
+  // Generated attachment tag is single-layer XML (NOT &lt;dsh-file and NOT &amp;amp;, no hint=)
+  assert.match(out.promptText, /<dsh-file\b(?=[^>]*\bname="report&amp;2026&lt;&quot;v1&quot;&gt;\.txt")(?=[^>]*\bpath="D:\\dir&amp;1\\report&amp;2026&lt;&quot;v1&quot;&gt;\.txt")(?=[^>]*\bsession="proj")[^>]*\/>/);
+  assert.doesNotMatch(out.promptText, /&lt;dsh-file|&amp;amp;|&amp;lt;|&amp;quot;|\bhint=/);
   assert.equal(stripDshPromptWrappers(out.promptText), '请看这个文件 &lt;fake-tag&gt; &amp; note');
 
   // Mid-turn injection with file attachment also single-layer escaped
@@ -389,8 +419,8 @@ test('single-layer attachment escaping works across user turns, steering, and mi
     ], { kind: 'user' }),
   ], 0, null, null, resolvePath);
   const injPrompt = formatQueuedInjectionsPrompt(inj.active, { sessionAlias: 'proj' });
-  assert.match(injPrompt, /<dsh-file-attachment name="report&amp;2026&lt;&quot;v1&quot;&gt;\.txt"/);
-  assert.doesNotMatch(injPrompt, /&lt;dsh-file-attachment|&amp;amp;/);
+  assert.match(injPrompt, /<dsh-file\b(?=[^>]*\bname="report&amp;2026&lt;&quot;v1&quot;&gt;\.txt")(?=[^>]*\bpath="D:\\dir&amp;1\\report&amp;2026&lt;&quot;v1&quot;&gt;\.txt")(?=[^>]*\bsession="proj")[^>]*\/>/);
+  assert.doesNotMatch(injPrompt, /&lt;dsh-file|&amp;amp;|\bhint=/);
 });
 
 test('websync_a_ recovered reply with local user or dsh ledger entry is NOT misclassified as a web import', () => {
@@ -476,7 +506,10 @@ test('oversized (>24k) incremental section delta streams middle segment, survive
     binding: { chatUrl, contextReceipt: baseReceipt, lastSystemHash: t1.systemHash },
     sessionAlias: 'proj',
   });
-  assert.match(t2.promptText, /<dsh-system-context mode="update" clipped="true">/);
+  assert.match(t2.promptText, /<dsh-system\b(?=[^>]*\bmode="patch")(?=[^>]*\bref="[^"]+")(?=[^>]*\bpart="[^"]+")[^>]*>/);
+  assert.match(t2.promptText, /<gap\s*\/>/);
+  const t2Ref = t2.promptText.match(/<dsh-system\b[^>]*\bref="([^"]+)"/)?.[1];
+  assert.ok(t2Ref);
   assert.match(t2.promptText, /DOC_HEAD_/);
   assert.match(t2.promptText, /_DOC_TAIL/);
   assert.doesNotMatch(t2.promptText, /DOC_MID_MARKER_/);
@@ -518,7 +551,8 @@ test('oversized (>24k) incremental section delta streams middle segment, survive
     binding: { chatUrl, contextReceipt: afterT3, lastSystemHash: t3Shed.systemHash },
     sessionAlias: 'proj',
   });
-  assert.match(t4.promptText, /<dsh-system-context mode="update" continuation="true">/);
+  assert.match(t4.promptText, /<dsh-system\b(?=[^>]*\bmode="continue")(?=[^>]*\bref="[^"]+")(?=[^>]*\bpart="[^"]+")[^>]*>/);
+  assert.equal(t4.promptText.match(/<dsh-system\b[^>]*\bref="([^"]+)"/)?.[1], t2Ref);
   assert.match(t4.promptText, /DOC_MID_MARKER_/);
   assert.doesNotMatch(t4.promptText, /STATIC_CORE_6K_/);
   assert.equal(t4.contextReceipt.systemFullConfirmed, true);
@@ -552,7 +586,7 @@ test('oversized (>24k) incremental section delta streams middle segment, survive
     binding: { chatUrl, contextReceipt: afterT2, lastSystemHash: t2.systemHash },
     sessionAlias: 'proj',
   });
-  assert.match(mutated.promptText, /<dsh-system-context mode="update">/);
+  assert.match(mutated.promptText, /<dsh-system mode="full">/);
   assert.match(mutated.promptText, /STATIC_CORE_CHANGED_MID_FLIGHT/);
   assert.match(mutated.promptText, /DOC_V3_SHORT/);
   assert.equal(mutated.contextReceipt.systemFullConfirmed, true);

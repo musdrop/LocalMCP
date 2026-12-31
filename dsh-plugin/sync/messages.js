@@ -27,7 +27,7 @@ export function escapeAttr(val) {
 
 export function escapeXmlTagContent(text) {
   // Strictly escape all markup-significant characters. Escaping only
-  // closing </dsh-*> tags still let arbitrary text close <turn> or forge
+  // closing </dsh-*> tags still let arbitrary text close <user> or forge
   // role blocks inside the outbound sync envelope.
   return String(text || '')
     .replace(/&/g, '&amp;')
@@ -186,25 +186,25 @@ export function extractPlainTextFromMessage(msg) {
 }
 
 export function formatFileAttachmentTag(meta, { sessionAlias = '' } = {}) {
-  const sessArg = sessionAlias ? `, dsh_session=${JSON.stringify(String(sessionAlias))}` : '';
+  const session = sessionAlias ? ` session="${escapeAttr(sessionAlias)}"` : '';
   if (meta && meta.hostPath) {
-    return `<dsh-file-attachment name="${escapeAttr(meta.name)}" path="${escapeAttr(meta.hostPath)}" hint="read(file_path=${escapeAttr(JSON.stringify(meta.hostPath))}${escapeAttr(sessArg)})" />`;
+    return `<dsh-file name="${escapeAttr(meta.name)}" path="${escapeAttr(meta.hostPath)}"${session}/>`;
   }
-  return `<dsh-file-attachment name="${escapeAttr((meta && meta.name) || 'file')}" />`;
+  return `<dsh-file name="${escapeAttr(meta?.name || 'file')}"/>`;
 }
 
 export function formatImageAttachmentTag(meta) {
   const dims = (meta && meta.width && meta.height) ? ` size="${escapeAttr(`${meta.width}x${meta.height}`)}"` : '';
   if (meta && meta.hostPath) {
-    return `<dsh-image-attachment name="${escapeAttr(meta.name)}"${dims} mime="${escapeAttr(meta.mimeType)}" path="${escapeAttr(meta.hostPath)}" />`;
+    return `<dsh-image name="${escapeAttr(meta.name)}"${dims} mime="${escapeAttr(meta.mimeType)}" path="${escapeAttr(meta.hostPath)}"/>`;
   }
-  return `<dsh-image-attachment name="${escapeAttr((meta && meta.name) || 'image')}"${dims} />`;
+  return `<dsh-image name="${escapeAttr(meta?.name || 'image')}"${dims}/>`;
 }
 
 /**
  * Render message prose with single-layer-escaped attachment tags.
  * Raw prose is escaped via `escapeText` (so user/runtime text cannot inject XML tags),
- * while generated `<dsh-file-attachment />` / `<dsh-image-attachment />` tags are
+ * while generated `<dsh-file/>` / `<dsh-image/>` tags are
  * attribute-escaped exactly once and never double-escaped.
  */
 export function renderTextWithAttachments(item, {
@@ -323,7 +323,7 @@ export function isPassiveSnapshotInjection(text) {
 }
 
 /**
- * Strip DSH XML envelopes, attachment markers, and legacy bracket wrappers from text.
+ * Strip the current DSH XML envelopes and attachment markers from text.
  */
 export function stripDshPromptWrappers(rawText, { mcpMentionName = DEFAULT_MCP_MENTION_NAME } = {}) {
   let s = String(rawText || '').trim();
@@ -333,20 +333,9 @@ export function stripDshPromptWrappers(rawText, { mcpMentionName = DEFAULT_MCP_M
     const mentionRe = new RegExp(`^@${escapeRegex(cleanMention)}(?=\\s|$)\\s*`, 'iu');
     s = s.replace(mentionRe, '');
   }
-  // Current standardized XML envelopes & attachment markers
-  s = s.replace(/<dsh-session-binding\b[^>]*>[\s\S]*?<\/dsh-session-binding>\s*/gu, '');
-  s = s.replace(/<dsh-system-context\b[^>]*>[\s\S]*?<\/dsh-system-context>\s*/gu, '');
-  s = s.replace(/<dsh-cross-model-sync\b[^>]*>[\s\S]*?<\/dsh-cross-model-sync>\s*/gu, '');
-  s = s.replace(/<dsh-runtime-injection\b[^>]*>[\s\S]*?<\/dsh-runtime-injection>\s*/gu, '');
-  s = s.replace(/<dsh-user-steering\b[^>]*>[\s\S]*?<\/dsh-user-steering>\s*/gu, '');
-  s = s.replace(/<dsh-image-manifest\b[^>]*>[\s\S]*?<\/dsh-image-manifest>\s*/gu, '');
-  s = s.replace(/<dsh-file-attachment\b[^>]*\/?>\s*/gu, '');
-  s = s.replace(/<dsh-image-attachment\b[^>]*\/?>\s*/gu, '');
-  // Legacy bracket wrappers (retained for backward compatibility with existing Gemini Web history)
-  s = s.replace(/^\[DSH 会话绑定:[^\n]*\]\s*/u, '');
-  s = s.replace(/\[DSH 系统上下文(?:更新)?\][\s\S]*?\[DSH 系统上下文(?:更新)?结束\]\s*/gu, '');
-  s = s.replace(/\[此前在其他模型中产生的上下文同步\][\s\S]*?\[上下文同步结束\]\s*/gu, '');
-  s = s.replace(/\[DSH 会话过程上下文注入[\s\S]*?\[DSH 会话过程上下文注入结束\]\s*/gu, '');
+  // Match complete names, never prefixes of unrelated or quoted tags.
+  s = s.replace(/<dsh-(bind|system|history|notices?|steer|images)(?:\s[^<>]*)?>[\s\S]*?<\/dsh-\1>\s*/gu, '');
+  s = s.replace(/<dsh-(?:file|image)\s[^<>]*\/>\s*/gu, '');
   return s.trim();
 }
 

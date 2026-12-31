@@ -148,7 +148,7 @@ test('read_image without a new response node sends once after two idle seconds a
   assert.deepEqual(out.blocks, ['seen']);
   assert.deepEqual(h.state.uploads, [{ at: 2, files: [testImage], queued: 1 }]);
   assert.equal(h.state.sends, 2);
-  assert.match(h.state.prompts[1], /<dsh-image-manifest source="read_image"/);
+  assert.match(h.state.prompts[1], /<dsh-images source="read_image"/);
   const { syncLedger, pendingDelivery } = h.store.get(sid);
   assert.equal(pendingDelivery, undefined);
   assert.deepEqual(syncLedger.entries.map(e => [e.containerId, e.webTurnIdx, e.completion]), [['u2', 1, 'tool_only'], ['u3', 2, undefined]]);

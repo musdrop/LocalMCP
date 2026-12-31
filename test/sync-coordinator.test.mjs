@@ -495,7 +495,7 @@ test('unknown outcome fences sends across restarts; explicit unlock never wakes 
   const h = harness();
   await h.sync('pull');
   const j = h.journal(), turn = h.delivery();
-  const prompt = '<dsh-system-context>private instruction</dsh-system-context>\nC';
+  const prompt = '<dsh-system mode="full">private instruction</dsh-system>\nC';
   j.prepare(turn, prompt, { lastUserId: 'web1' });
   assert.throws(() => j.prepare(h.delivery(), prompt, {}), /未确认/);
   assert.throws(() => j.observe(turn, { lastUserText: `wrong ${prompt}`, userQueryCount: 2, hasNew: true, href: chatUrl }), /不一致/);
@@ -551,7 +551,8 @@ test('tool-step user steering resolves attachments and commits against the lates
   assert.equal(active.length, 1);
   assert.equal(active[0].images[0].hostPath, 'image/image-id');
   const next = buildFollowupEnvelope(first.contextReceipt, active);
-  assert.match(next.promptText, /non_user="false"/);
+  assert.match(next.promptText, /<dsh-steer>also check the screenshot/);
+  assert.doesNotMatch(next.promptText, /<dsh-steer\b[^>]*\bid=|<dsh-notice\b/);
   assert.deepEqual(next.contextReceipt.targetMessageIds, ['user', 'steer']);
   turn.contextReceipt = next.contextReceipt;
   turn.baselineUserCount = 2;

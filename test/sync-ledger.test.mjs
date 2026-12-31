@@ -299,16 +299,17 @@ test('reconcileSyncLedger: distinguishes virtual-scroll head trim from head/midd
   assert.deepEqual(emptyDom.newWebTurns, []);
 });
 
-test('reconcileSyncLedger: origin-aware wrapper stripping preserves native web content and supports legacy DSH', () => {
-  const nativeMarkup = '@LocalMCP <dsh-system-context mode="full">example</dsh-system-context>\n我的原生网页消息';
-  const wrappedDsh = '@LocalMCP <dsh-session-binding session="demo">rules</dsh-session-binding>\n\n来自DSH的问题';
+test('reconcileSyncLedger: origin-aware wrapper stripping preserves native web content and ignores legacy wrappers', () => {
+  const nativeMarkup = '@LocalMCP <dsh-system mode="full">example</dsh-system>\n我的原生网页消息';
+  const wrappedDsh = '@LocalMCP <dsh-bind session="demo">rules</dsh-bind>\n\n来自DSH的问题';
+  const wrappedOmittedOrigin = '@LocalMCP <dsh-bind session="x">rules</dsh-bind>\n\n旧DSH问题';
 
   const ledger = {
     version: SYNC_LEDGER_VERSION,
     watermark: { webTurnCount: 3, dshTurnCount: 3 },
     entries: [
       makeEntry({ idx: 0, cid: 'c0', u: '来自DSH的问题', a: 'A0', origin: 'dsh' }),
-      makeEntry({ idx: 1, cid: 'c1', u: '旧DSH问题', a: 'A1', origin: '' }), // legacy v1 omitted origin
+      makeEntry({ idx: 1, cid: 'c1', u: '旧DSH问题', a: 'A1', origin: '' }), // v1 omitted origin
       makeEntry({ idx: 2, cid: 'c2', u: nativeMarkup, a: 'A2', origin: 'web' }),
     ],
   };
@@ -318,7 +319,7 @@ test('reconcileSyncLedger: origin-aware wrapper stripping preserves native web c
     ledger,
     webTurns: [
       { containerId: 'c0', userText: wrappedDsh, assistantText: 'A0' },
-      { containerId: 'c1', userText: '@LocalMCP [DSH 会话绑定: x]\n\n旧DSH问题', assistantText: 'A1' },
+      { containerId: 'c1', userText: wrappedOmittedOrigin, assistantText: 'A1' },
       { containerId: 'c2', userText: nativeMarkup, assistantText: 'A2' },
       { containerId: 'c3', userText: nativeMarkup, assistantText: 'A3' },
     ],
@@ -339,7 +340,7 @@ test('reconcileSyncLedger: origin-aware wrapper stripping preserves native web c
     ledger,
     webTurns: [
       { containerId: 'c0', userText: wrappedDsh, assistantText: 'A0' },
-      { containerId: 'c1', userText: '@LocalMCP [DSH 会话绑定: x]\n\n旧DSH问题', assistantText: 'A1' },
+      { containerId: 'c1', userText: wrappedOmittedOrigin, assistantText: 'A1' },
       { containerId: 'c2', userText: '我的原生网页消息', assistantText: 'A2' },
     ],
     dshTurns: [
@@ -351,6 +352,23 @@ test('reconcileSyncLedger: origin-aware wrapper stripping preserves native web c
   assert.equal(editedNative.historyEdited, true);
   assert.equal(editedNative.revisions.length, 1);
   assert.equal(editedNative.revisions[0].webTurnIdx, 2);
+
+  // Legacy bracket wrapper is no longer parsed or stripped
+  const legacyUnstripped = reconcileSyncLedger({
+    ledger,
+    webTurns: [
+      { containerId: 'c0', userText: wrappedDsh, assistantText: 'A0' },
+      { containerId: 'c1', userText: '@LocalMCP [DSH 会话绑定: x]\n\n旧DSH问题', assistantText: 'A1' },
+      { containerId: 'c2', userText: nativeMarkup, assistantText: 'A2' },
+    ],
+    dshTurns: [
+      { userText: '来自DSH的问题', assistantText: 'A0' },
+      { userText: '旧DSH问题', assistantText: 'A1' },
+      { userText: nativeMarkup, assistantText: 'A2' },
+    ],
+  });
+  assert.equal(legacyUnstripped.historyEdited, true);
+  assert.equal(legacyUnstripped.revisions.some((r) => r.webTurnIdx === 1), true);
 });
 
 test('reconcileSyncLedger: legacy DSH entries match a bare rendered mention chip without flagging edits', () => {
@@ -644,7 +662,7 @@ test('acceptWebRevisions: editing a DSH-wrapped turn keeps wrapper-aware matchin
     },
   });
   const editedWeb = [
-    { containerId: 'c0', userText: '@LocalMCP <dsh-session-binding session="s">b</dsh-session-binding>\n\n编辑后问题', assistantText: 'A0' },
+    { containerId: 'c0', userText: '@LocalMCP <dsh-bind session="s">b</dsh-bind>\n\n编辑后问题', assistantText: 'A0' },
     { containerId: 'c1', userText: '后续新消息', assistantText: 'A1' },
   ];
   const rec1 = reconcileSyncLedger({
@@ -1274,7 +1292,7 @@ test('ledger & reconcileSyncLedger: verified completion=tool_only empty reply is
   const ok = reconcileSyncLedger({
     ledger: committed.syncLedger,
     webTurns: [
-      { containerId: 'c0', userText: '@LocalMCP <dsh-session-binding session="s">b</dsh-session-binding>\n\nQ0', assistantText: '' },
+      { containerId: 'c0', userText: '@LocalMCP <dsh-bind session="s">b</dsh-bind>\n\nQ0', assistantText: '' },
       { containerId: 'c1', userText: 'follow-up', assistantText: 'Final answer' },
       { containerId: 'c2', userText: 'next', assistantText: 'next answer' },
     ],

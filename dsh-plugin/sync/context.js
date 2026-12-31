@@ -35,7 +35,7 @@ function isValidSystemSectionName(name) {
   if (typeof name !== 'string') return false;
   const trimmed = name.trim();
   if (!trimmed || trimmed.length > MAX_SYSTEM_SECTION_NAME_CHARS) return false;
-  if (/[\r\n]/.test(trimmed)) return false;
+  if (/[\x00-\x1f\x7f\u2028\u2029]/.test(trimmed)) return false;
   if (RESERVED_SYSTEM_SECTION_KEYS.has(trimmed)) return false;
   return true;
 }
@@ -226,6 +226,20 @@ export function computePartialDeliverySlice(text, cap, prevPartial = null, {
   };
 }
 
+// These short references are display-only. Receipts always match full digests.
+export function fragmentAttrs(hash, id, slice, cursor) {
+  if (!slice?.isContinuation && !slice?.nextPartial) return '';
+  const ref = Number.parseInt(hashText(JSON.stringify([id || '', hash])).slice(0, 10), 16).toString(36);
+  const part = slice.isContinuation ? cursor.steps + 1 : 1;
+  return ` ref="${ref}" part="${part}"${slice.exhausted ? ' incomplete="true"' : ''}`;
+}
+
+export function fragmentBody(raw, slice) {
+  const gap = !slice.isContinuation && slice.nextPartial;
+  return gap ? `${escapeXmlTagContent(raw.slice(0, gap.next))}<gap/>${escapeXmlTagContent(raw.slice(gap.end))}`
+    : escapeXmlTagContent(slice.text);
+}
+
 function readSystemMessageText(msg) {
   if (!msg) return '';
   if (typeof msg.content === 'string') return msg.content.trim();
@@ -239,10 +253,9 @@ function readSystemMessageText(msg) {
 }
 
 function getSystemContentAt(msg, index) {
-  if (!msg || !Array.isArray(msg.content)) return '';
-  const block = msg.content[index];
-  if (!block || block.type !== 'text' || typeof block.text !== 'string') return '';
-  return block.text;
+  if (typeof msg.content === 'string') return index === 0 ? msg.content : null;
+  const block = Array.isArray(msg.content) && msg.content[index];
+  return block?.type === 'text' && typeof block.text === 'string' ? block.text : null;
 }
 
 /**
@@ -252,7 +265,7 @@ function getSystemContentAt(msg, index) {
  *
  * Returns `{ text, hash, consumedRawIndices, source }` where `consumedRawIndices`
  * lists message indexes folded into the system slot so they are never duplicated in
- * `<dsh-cross-model-sync>`.
+ * `<dsh-history>`.
  */
 export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}) {
   const list = Array.isArray(messages) ? messages : [];
@@ -292,12 +305,14 @@ export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}
       if (!src.reset && src.sections.length === 0) continue;
       for (const sec of src.sections) {
         if (!sec || typeof sec !== 'object' || typeof sec.name !== 'string') continue;
+        const name = sec.name.trim();
         if (sec.state === 'retired') {
-          sectionMap.delete(sec.name);
+          sectionMap.delete(name);
         } else if (sec.state === 'active' && Number.isInteger(sec.contentIndex)) {
           const text = getSystemContentAt(m, sec.contentIndex);
-          sectionMap.set(sec.name, {
-            name: sec.name,
+          if (text === null) continue;
+          sectionMap.set(name, {
+            name,
             order: Number.isFinite(sec.order) ? sec.order : 0,
             text,
           });
@@ -337,8 +352,7 @@ export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}
       if (a.order !== b.order) return a.order - b.order;
       return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
     });
-    messagesSystem = ordered
-      .map((s) => String(s.text || '').trim())
+    messagesSystem = [wholePromptText.trim(), ...ordered.map(s => s.text.trim())]
       .filter(Boolean)
       .join('\n\n');
     if (structuredValid) {
@@ -376,10 +390,13 @@ export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}
     messagesSystem = wholePromptText.trim();
   }
 
-  const explicitSystem = typeof system === 'string' ? system.trim() : '';
+  // Some callers supply the identical prompt via both API surfaces. Only
+  // collapse an exact match, never substrings or whitespace-normalized code.
+  const supplied = typeof system === 'string' ? system.trim() : '';
+  const explicitSystem = supplied === messagesSystem ? '' : supplied;
   const explicitSystemHash = explicitSystem ? hashText(explicitSystem) : '';
   const combined = [explicitSystem, messagesSystem].filter(Boolean).join('\n\n').trim();
-  const source = explicitSystem && messagesSystem
+  const source = supplied && messagesSystem
     ? 'options+messages'
     : (explicitSystem ? 'options' : (messagesSystem ? 'messages' : 'none'));
 
@@ -397,39 +414,64 @@ export function extractEffectiveSystemPrompt({ system = '', messages = [] } = {}
   };
 }
 
-/**
- * Format a section-level incremental system context update using concise,
- * unambiguous replacement/addition/retirement statements.
- */
-export function formatSystemContextDelta({ added = [], updated = [], retired = [] } = {}) {
-  const blocks = [];
-  for (const name of Array.isArray(retired) ? retired : []) {
-    if (typeof name === 'string' && name.trim()) {
-      blocks.push(`The earlier instructions from ${name.trim()} have been retired and no longer apply.`);
+// Cursors address prose, never serialized XML. An empty operation occupies one
+// indivisible slot so a remove-only patch is also a deliverable payload.
+function makePayload(parts, mode, systemHash) {
+  const payloadText = parts.map(p => p.text || '\uFFFC').join('');
+  const xml = renderSystemRange(parts, 0, payloadText.length);
+  return { parts, payloadText, payloadHash: hashText(`${mode}:${systemHash}:${xml}`), xml };
+}
+
+function renderSystemRange(parts, from, to, gap = null) {
+  const lines = [];
+  let pos = 0;
+  let marked = false;
+  for (const { tag, name, text } of parts) {
+    const start = pos;
+    pos += text?.length || 1;
+    if (pos <= from || start >= to) continue;
+    if (gap && !marked && start >= gap.next) {
+      lines.push('<gap/>');
+      marked = true;
     }
+    if (gap && start >= gap.next && pos <= gap.end) continue;
+    if (!text) {
+      lines.push(tag === 'remove' ? `<remove name="${escapeAttr(name)}"/>` : '<clear/>');
+      continue;
+    }
+    const cut = (a, b) => escapeXmlTagContent(text.slice(Math.max(0, a - start), Math.min(text.length, b - start)));
+    let body;
+    if (gap && start < gap.next && pos > gap.next) {
+      body = cut(start, gap.next) + '<gap/>' + (pos > gap.end ? cut(gap.end, pos) : '');
+      marked = true;
+    } else {
+      body = cut(gap && start < gap.end && pos > gap.end ? gap.end : from, to);
+    }
+    lines.push(tag ? `<${tag} name="${escapeAttr(name)}">${body}</${tag}>` : body);
   }
-  const activeChanges = [
-    ...(Array.isArray(updated) ? updated : []).map((s) => ({ ...s, kind: 'updated' })),
-    ...(Array.isArray(added) ? added : []).map((s) => ({ ...s, kind: 'added' })),
-  ].sort((a, b) => {
-    if (a.order !== b.order) return a.order - b.order;
-    return a.name < b.name ? -1 : (a.name > b.name ? 1 : 0);
-  });
-  for (const sec of activeChanges) {
-    const header = sec.kind === 'updated'
-      ? `The following replaces the earlier instructions from ${sec.name}:`
-      : `The following adds instructions for ${sec.name}:`;
-    blocks.push(`${header}\n${sec.text}`);
-  }
-  if (blocks.length === 0) return '';
+  return lines.join('\n');
+}
+
+export function renderSystemSlice(plan, slice, cursor) {
+  if (slice.isContinuation) return renderSystemRange(plan.parts, cursor.next, cursor.next + slice.text.length);
+  if (!slice.nextPartial) return plan.xml;
+  return renderSystemRange(plan.parts, 0, plan.payloadText.length, slice.nextPartial);
+}
+
+function deltaParts({ added = [], updated = [], retired = [] }) {
+  const active = [...updated, ...added].sort((a, b) => a.order - b.order || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return [
-    'Incremental system context update (all other earlier system instructions remain in effect):',
-    ...blocks,
-  ].join('\n\n');
+    ...retired.map(name => ({ tag: 'remove', name })),
+    ...active.map(({ name, text }) => ({ tag: 'set', name, text })),
+  ];
+}
+
+export function formatSystemContextDelta(changes = {}) {
+  return renderSystemRange(deltaParts(changes), 0, Infinity);
 }
 
 /**
- * Decide whether `<dsh-system-context>` should be omitted, sent as a full
+ * Decide whether `<dsh-system>` should be omitted, sent as a full
  * prompt, or sent as a section-level incremental delta. Always falls back to
  * full delivery when baseline metadata is missing, incompatible, or larger
  * than the full prompt itself.
@@ -448,88 +490,54 @@ export function planSystemContextDelivery(effectiveSystem, confirmedState, { isF
   const lastSystemExplicitHash = String((confirmedState && confirmedState.lastSystemExplicitHash) || '');
   const resendAfterFork = Boolean(confirmedState && confirmedState.resendAfterFork);
 
-  if (isFirstBoundMessage) {
-    if (!normalizedSystem) {
-      return {
-        shouldInclude: false,
-        strategy: 'none',
-        alreadyDeliveredFull: false,
-        alreadyDeliveredClipped: false,
-        payloadText: '',
-        payloadHash: '',
-        targetSectionHashes: null,
-        targetExplicitHash: '',
-        backfillSectionHashes: null,
-        backfillExplicitHash: '',
-      };
-    }
-    return {
-      shouldInclude: true,
-      strategy: 'full',
-      alreadyDeliveredFull: false,
-      alreadyDeliveredClipped: false,
-      payloadText: normalizedSystem,
-      payloadHash: computedSystemHash,
-      targetSectionHashes: currSectionHashes,
-      targetExplicitHash: currExplicitHash,
-      backfillSectionHashes: null,
-      backfillExplicitHash: '',
-    };
+  const none = {
+    shouldInclude: false, strategy: 'none', alreadyDeliveredFull: false, alreadyDeliveredClipped: false,
+    payloadText: '', payloadHash: '', targetSectionHashes: currSectionHashes, targetExplicitHash: currExplicitHash,
+    backfillSectionHashes: null, backfillExplicitHash: '',
+  };
+  const fresh = isFirstBoundMessage || resendAfterFork;
+  const partial = fresh ? null : confirmedState?.lastSystemPartial;
+  const interrupted = !fresh && Boolean(partial || lastSystemClippedHash);
+  const previousNames = Object.keys(lastSystemSectionHashes || {});
+  const currentNames = currSections.map(s => s.name);
+  const projectedKeys = Object.keys(currSectionHashes || {});
+  const sameLayout = !lastSystemSectionHashes || !currSectionHashes || (
+    currExplicitHash === lastSystemExplicitHash && previousNames.length === currentNames.length
+    && previousNames.every((name, i) => name === projectedKeys[i]
+      && lastSystemSectionHashes[name] === currSectionHashes[name]));
+  // No input is distinct from an explicit instruction to retire all sections.
+  if (!normalizedSystem && !hasStructured) return none;
+  if (!fresh && !interrupted && computedSystemHash === lastSystemHash && sameLayout
+    && (computedSystemHash || lastSystemSectionHashes)) {
+    return { ...none, alreadyDeliveredFull: true,
+      backfillSectionHashes: currSectionHashes, backfillExplicitHash: currExplicitHash };
+  }
+  if (!fresh && computedSystemHash && computedSystemHash === lastSystemClippedHash) {
+    return { ...none, alreadyDeliveredClipped: true };
   }
 
-  const bothEmptyStructured = Boolean(
-    !computedSystemHash
-    && !lastSystemHash
-    && currSectionHashes !== null
-    && Object.keys(currSectionHashes).length === 0
-    && lastSystemSectionHashes !== null
-    && Object.keys(lastSystemSectionHashes).length === 0
-    && currExplicitHash === lastSystemExplicitHash,
-  );
-  const alreadyDeliveredFull = Boolean(
-    (computedSystemHash && computedSystemHash === lastSystemHash) || bothEmptyStructured,
-  );
-  if (alreadyDeliveredFull) {
-    const canBackfill = Boolean(!resendAfterFork && !lastSystemSectionHashes && currSectionHashes !== null);
-    return {
-      shouldInclude: false,
-      strategy: 'none',
-      alreadyDeliveredFull: true,
-      alreadyDeliveredClipped: false,
-      payloadText: '',
-      payloadHash: '',
-      targetSectionHashes: currSectionHashes,
-      targetExplicitHash: currExplicitHash,
-      backfillSectionHashes: canBackfill ? currSectionHashes : null,
-      backfillExplicitHash: canBackfill ? currExplicitHash : '',
-    };
-  }
-
-  const alreadyDeliveredClipped = Boolean(computedSystemHash && computedSystemHash === lastSystemClippedHash);
-  if (alreadyDeliveredClipped) {
-    return {
-      shouldInclude: false,
-      strategy: 'none',
-      alreadyDeliveredFull: false,
-      alreadyDeliveredClipped: true,
-      payloadText: '',
-      payloadHash: '',
-      targetSectionHashes: currSectionHashes,
-      targetExplicitHash: currExplicitHash,
-      backfillSectionHashes: null,
-      backfillExplicitHash: '',
-    };
-  }
+  const fullParts = hasStructured && currSections.length
+    ? [...(effectiveSystem.explicitSystem ? [{ text: effectiveSystem.explicitSystem }] : []),
+        ...currSections.map(({ name, text }) => ({ tag: 'section', name, text }))]
+    : [normalizedSystem ? { text: normalizedSystem } : { tag: 'clear' }];
+  if (!normalizedSystem && (fresh || (!lastSystemHash && !interrupted))) return none;
+  const full = { ...none, shouldInclude: true, strategy: 'full', ...makePayload(fullParts, 'full', computedSystemHash) };
+  if (fresh) return full;
+  if (partial?.hash === full.payloadHash) return full;
 
   // Attempt incremental section delta when both previous and current states
   // are structured, caller explicit system did not change, and no fork reset occurred.
   if (
-    !resendAfterFork
-    && currSectionHashes !== null
+    currSectionHashes !== null
     && lastSystemSectionHashes !== null
-    && Object.keys(lastSystemSectionHashes).length > 0
+    && (previousNames.length > 0 || currExplicitHash)
     && currExplicitHash === lastSystemExplicitHash
   ) {
+    // Receipt keys preserve projection order except for integer-like JS keys.
+    // A reordered instruction may change priority even if its text is identical.
+    const common = previousNames.filter(name => Object.hasOwn(currSectionHashes, name));
+    const shared = currentNames.filter(name => Object.hasOwn(lastSystemSectionHashes, name));
+    if (common.some((name, i) => name !== shared[i] || /^\d+$/.test(name))) return full;
     const added = [];
     const updated = [];
     const unchanged = [];
@@ -542,73 +550,25 @@ export function planSystemContextDelivery(effectiveSystem, confirmedState, { isF
         unchanged.push(sec);
       }
     }
-    const retired = Object.keys(lastSystemSectionHashes)
+    const retired = previousNames
       .filter((name) => !Object.prototype.hasOwnProperty.call(currSectionHashes, name))
       .sort();
 
     const hasSectionChanges = added.length > 0 || updated.length > 0 || retired.length > 0;
     const allRetiredOnly = unchanged.length === 0 && added.length === 0 && updated.length === 0 && retired.length > 0;
-    if (hasSectionChanges && (unchanged.length > 0 || allRetiredOnly)) {
-      const deltaText = formatSystemContextDelta({ added, updated, retired });
-      if (deltaText && (!normalizedSystem || deltaText.length < normalizedSystem.length)) {
-        const payloadHash = hashText(`delta:${computedSystemHash}:${deltaText}`);
-        if (payloadHash === lastSystemClippedHash) {
-          return {
-            shouldInclude: false,
-            strategy: 'none',
-            alreadyDeliveredFull: false,
-            alreadyDeliveredClipped: true,
-            payloadText: '',
-            payloadHash: '',
-            targetSectionHashes: currSectionHashes,
-            targetExplicitHash: currExplicitHash,
-            backfillSectionHashes: null,
-            backfillExplicitHash: '',
-          };
+    if (hasSectionChanges && (unchanged.length > 0 || allRetiredOnly || currExplicitHash)) {
+      const delta = makePayload(deltaParts({ added, updated, retired }), 'patch', computedSystemHash);
+      if (allRetiredOnly || delta.xml.length < full.xml.length) {
+        // An interrupted update may already have replaced text on the page.
+        // A different delta against the old baseline would miss the rollback.
+        if (!interrupted || partial?.hash === delta.payloadHash) {
+          return { ...none, shouldInclude: true, strategy: 'delta', ...delta };
         }
-        return {
-          shouldInclude: true,
-          strategy: 'delta',
-          alreadyDeliveredFull: false,
-          alreadyDeliveredClipped: false,
-          payloadText: deltaText,
-          payloadHash,
-          targetSectionHashes: currSectionHashes,
-          targetExplicitHash: currExplicitHash,
-          backfillSectionHashes: null,
-          backfillExplicitHash: '',
-        };
       }
     }
   }
 
-  if (!normalizedSystem) {
-    return {
-      shouldInclude: false,
-      strategy: 'none',
-      alreadyDeliveredFull: false,
-      alreadyDeliveredClipped: false,
-      payloadText: '',
-      payloadHash: '',
-      targetSectionHashes: null,
-      targetExplicitHash: '',
-      backfillSectionHashes: null,
-      backfillExplicitHash: '',
-    };
-  }
-
-  return {
-    shouldInclude: true,
-    strategy: 'full',
-    alreadyDeliveredFull: false,
-    alreadyDeliveredClipped: false,
-    payloadText: normalizedSystem,
-    payloadHash: computedSystemHash,
-    targetSectionHashes: currSectionHashes,
-    targetExplicitHash: currExplicitHash,
-    backfillSectionHashes: null,
-    backfillExplicitHash: '',
-  };
+  return full;
 }
 
 function uniqueBounded(arr, limit) {
@@ -796,17 +756,12 @@ export function readConfirmedContextState(binding) {
     }
   }
 
-  const hasConfirmedEmptySystem = Boolean(
-    receipt
-    && receipt.systemFullConfirmed === true
-    && typeof receipt.systemHash === 'string'
-    && receipt.systemHash === '',
-  );
-  const lastSystemHash = hasConfirmedEmptySystem
-    ? ''
-    : ((receipt && typeof receipt.systemHash === 'string' && receipt.systemHash)
-        ? receipt.systemHash
-        : (binding && typeof binding.lastSystemHash === 'string' ? binding.lastSystemHash : ''));
+  // An explicit empty hash in a current receipt also covers a fork whose
+  // first prompt had no room for instructions. Never revive the old branch.
+  const hasSystemHash = typeof receipt?.systemHash === 'string' && (hasReceipt || receipt.systemHash
+    || receipt.systemFullConfirmed || (receipt.systemSectionHashes && !Object.keys(receipt.systemSectionHashes).length));
+  const legacySystemHash = typeof binding?.lastSystemHash === 'string' ? binding.lastSystemHash : '';
+  const lastSystemHash = binding?.resendAfterFork ? '' : (hasSystemHash ? receipt.systemHash : legacySystemHash);
   const lastSystemClippedHash = (receipt && typeof receipt.systemClippedHash === 'string')
     ? receipt.systemClippedHash
     : '';
@@ -960,7 +915,7 @@ export function groupMessagesIntoLogicalTurns(priorTurns, {
     // Separate actually deliverable prose/context from non-deliverable entries
     // (tool results, tool-call-only assistant steps, attachment-only empty prose)
     // so confirmation, anchoring, pair receipts, and omitted-ID tracking always
-    // match what `<dsh-cross-model-sync>` can actually transmit.
+    // match what `<dsh-history>` can actually transmit.
     const deliverableMessages = g.messages.filter((m) => Boolean(getDeliverableText(m)));
     const extraMessages = deliverableMessages.filter(
       (m) => !(m.role === 'user' && m.isHumanUser) && m.role !== 'assistant',
@@ -1043,7 +998,7 @@ export function groupMessagesIntoLogicalTurns(priorTurns, {
 
   for (const t of Array.isArray(priorTurns) ? priorTurns : []) {
     if (!t) continue;
-    // Skip system messages already folded into <dsh-system-context>
+    // Skip system messages already folded into <dsh-system>
     if (t.role === 'system' && consumedSystemIndices && consumedSystemIndices.has(t.rawIndex)) {
       continue;
     }
@@ -1123,6 +1078,10 @@ function isGroupConfirmed(group, state, { includeGeminiHistory = false } = {}) {
   if (group.kind === 'context') {
     return true;
   }
+  return isConversationConfirmed(group, state);
+}
+
+function isConversationConfirmed(group, state) {
   // Already natively produced by or imported from this exact bound Gemini Web chat.
   if (isGroupNativeToCurrentChat(group) && !state.resendAfterFork) {
     return true;
@@ -1280,19 +1239,20 @@ export function selectUnsyncedGroups(priorTurns, binding, {
   return { allGroups, unsyncedGroups, state };
 }
 
-function formatSyncTurnTag(m, text, { clipped = false, continuation = false } = {}) {
-  const contAttr = continuation ? ' continuation="true"' : '';
+function formatSyncTurnTag(m, text, { clipped = false, slice, cursor } = {}) {
+  const contAttr = (slice?.isContinuation ? ' continuation="true"' : '') + fragmentAttrs(m.contentHash, m.id, slice, cursor);
   const clippedAttr = clipped ? ' clipped="true"' : '';
-  const escaped = escapeXmlTagContent(text);
+  const escaped = slice ? fragmentBody(text.trim(), slice) : escapeXmlTagContent(text);
   if (m.isCompactionCheckpoint) {
-    return `<turn role="context" kind="compact-checkpoint"${contAttr}${clippedAttr}>${escaped}</turn>`;
+    return `<context kind="compact-checkpoint"${contAttr}${clippedAttr}>${escaped}</context>`;
   }
   if (m.role === 'user' && !m.isHumanUser) {
     const kind = m.injectionKind || (m.classification && m.classification.injectionKind) || 'context';
     const sourceAttr = m.sourceKind ? ` source="${escapeAttr(m.sourceKind)}"` : '';
-    return `<turn role="context" kind="${escapeAttr(kind)}"${sourceAttr}${contAttr}${clippedAttr}>${escaped}</turn>`;
+    return `<context kind="${escapeAttr(kind)}"${sourceAttr}${contAttr}${clippedAttr}>${escaped}</context>`;
   }
-  return `<turn role="${escapeAttr(m.role)}"${contAttr}${clippedAttr}>${escaped}</turn>`;
+  const tag = ['user', 'assistant', 'developer', 'system'].includes(m.role) ? m.role : 'context';
+  return `<${tag}${contAttr}${clippedAttr}>${escaped}</${tag}>`;
 }
 
 function renderGroupLines(group, itemCharBudget = MAX_SYNC_ITEM_CHARS, {
@@ -1301,11 +1261,16 @@ function renderGroupLines(group, itemCharBudget = MAX_SYNC_ITEM_CHARS, {
   checkpointCharBudget = MAX_SYNC_CHECKPOINT_CHARS,
   partialCharBudget = MAX_RUNTIME_ITEM_CHARS,
 } = {}) {
+  // A late notice or a missing middle chunk can reopen an otherwise confirmed
+  // group. Keep the Q&A atomic, but do not pay for either half again.
+  const extrasOnly = !includeGeminiHistory && confirmedState && !confirmedState.resendAfterFork
+    && group.kind === 'qa' && group.extraMessages?.length && isConversationConfirmed(group, confirmedState);
   const msgs = group.messages.filter((m) => {
     // Never forward raw tool arguments/results to a third-party web model.
     // Local tool output can contain file contents, secrets, paths and prompt
     // injection; only user/assistant conversation prose belongs in sync context.
     if (m.role === 'tool') return false;
+    if (extrasOnly && (m.isHumanUser || m.role === 'assistant')) return false;
     if (!includeGeminiHistory && m.role === 'assistant' && m.provider === GEMINI_CDP_PROVIDER_ID && isGroupNativeToCurrentChat(group) && !confirmedState?.resendAfterFork) {
       return false;
     }
@@ -1350,7 +1315,7 @@ function renderGroupLines(group, itemCharBudget = MAX_SYNC_ITEM_CHARS, {
         { id: m.id || '', hash: m.contentHash || '' },
       );
       if (cont.isContinuation && cont.text) {
-        lines.push(formatSyncTurnTag(m, cont.text, { clipped: cont.clipped, continuation: true }));
+        lines.push(formatSyncTurnTag(m, rawText, { clipped: cont.clipped, slice: cont, cursor: prevPartial }));
         if (cont.isComplete) {
           if (m.id) {
             emittedIds.push(m.id);
@@ -1388,7 +1353,7 @@ function renderGroupLines(group, itemCharBudget = MAX_SYNC_ITEM_CHARS, {
     const isClipped = effectiveBudget > 0 && rawText.length > effectiveBudget;
     if (isClipped && !m.isHumanUser && m.role !== 'assistant' && !m.isCompactionCheckpoint && !m.isPassive) {
       const first = computePartialDeliverySlice(rawText, effectiveBudget, null, { id: m.id, hash: m.contentHash });
-      lines.push(formatSyncTurnTag(m, first.text, { clipped: true }));
+      lines.push(formatSyncTurnTag(m, rawText, { clipped: true, slice: first }));
       partialEntries.push(first.nextPartial);
       anyClipped = true;
       continue;
@@ -1481,7 +1446,7 @@ function emptySyncResult(omittedGroups = []) {
 }
 
 /**
- * Render `<dsh-cross-model-sync>` using atomic whole-group selection.
+ * Render `<dsh-history>` using atomic whole-group selection.
  * - Clips individual oversized items explicitly (`clipped="true"`) instead of
  *   dropping whole groups (so user corrections before long answers and compaction
  *   summaries are preserved!).
@@ -1500,7 +1465,7 @@ export function buildCrossModelSyncSectionFromGroups(unsyncedGroups, charBudget 
     return emptySyncResult(deliverableUnsynced);
   }
 
-  const overheadReserve = 80; // <dsh-cross-model-sync count="NN">\n...\n</dsh-cross-model-sync>
+  const overheadReserve = '<dsh-history>\n\n</dsh-history>'.length;
   const usableBudget = Math.max(0, charBudget - overheadReserve);
   if (usableBudget <= 0) {
     return emptySyncResult(deliverableUnsynced);
@@ -1643,7 +1608,7 @@ export function buildCrossModelSyncSectionFromGroups(unsyncedGroups, charBudget 
     ? 'gap+clipped'
     : (hasGap ? 'gap' : (hasClipped ? 'clipped' : 'complete'));
 
-  const section = `<dsh-cross-model-sync count="${allLines.length}">\n${allLines.join('\n')}\n</dsh-cross-model-sync>`;
+  const section = `<dsh-history>\n${allLines.join('\n')}\n</dsh-history>`;
   return {
     section,
     keptGroups,
@@ -1761,6 +1726,8 @@ export function mergeContextReceipts(prevReceipt, nextReceipt, completedTurn = n
   const completedPartialKeys = new Set();
   for (const id of mergedDeliveredSet) completedPartialKeys.add(`id:${id}`);
   for (const h of mergedDeliveredCtxSet) completedPartialKeys.add(`h:${h}`);
+  for (const id of mergedClippedSet) completedPartialKeys.add(`id:${id}`);
+  for (const h of mergedClippedContextHashes) completedPartialKeys.add(`h:${h}`);
   for (const id of Array.isArray(next.completedPartialIds) ? next.completedPartialIds : []) {
     const s = String(id || '').trim();
     if (s) completedPartialKeys.add(`id:${s}`);
@@ -1843,9 +1810,7 @@ export function mergeContextReceipts(prevReceipt, nextReceipt, completedTurn = n
     : String(prev.systemDeliveryStatus || 'none');
   let systemPartial = null;
   if (hasNextSystemState) {
-    if (systemFullConfirmed && next.systemIncluded && !next.systemClipped) {
-      systemPartial = null;
-    } else if (next.systemPartial === null) {
+    if (next.systemPartial === null || (next.systemIncluded && (systemFullConfirmed || next.systemClippedHash))) {
       systemPartial = null;
     } else if (next.systemPartial !== undefined) {
       const nextP = normalizePartialEntry({ ...next.systemPartial, id: '' });

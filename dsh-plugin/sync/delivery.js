@@ -39,7 +39,7 @@ function isConfirmedAttempt(attempt, isEarlier = false) {
 
 // Only store the IDs and digests actually included in this physical request.
 // A late confirmation must not replace a newer system hash or context anchor.
-function receiptDelta(receipt) {
+function receiptDelta(receipt, includeSystem = true) {
   if (!receipt) return undefined;
   const delta = {};
   for (const key of ['includedMessageIds', 'deliveredPairs', 'deliveredContextHashes', 'clippedSyncMessageIds',
@@ -47,14 +47,33 @@ function receiptDelta(receipt) {
     'clippedSummaryMessageIds', 'omittedSyncMessageIds', 'partialInjections']) {
     if (Array.isArray(receipt[key]) && receipt[key].length) delta[key] = receipt[key];
   }
-  if (receipt.systemIncluded) {
-    for (const key of ['systemIncluded', 'systemHash', 'systemFullConfirmed', 'systemClipped', 'systemClippedHash',
+  if (includeSystem && (receipt.systemIncluded || receipt.systemSectionHashes || receipt.systemShed)) {
+    for (const key of ['systemIncluded', 'systemShed', 'systemHash', 'systemFullConfirmed', 'systemClipped', 'systemClippedHash',
       'systemPendingHash', 'systemPartial', 'systemSentChars', 'systemDeliveryStatus',
       'systemSectionHashes', 'systemExplicitHash']) {
       if (receipt[key] !== undefined) delta[key] = receipt[key];
     }
   }
   return Object.keys(delta).length ? delta : undefined;
+}
+
+// A delayed acknowledgement can advance only the state it was built from.
+// The fingerprint covers the anchor and exact cursor, including A → B → A.
+function receiptBase(receipt) {
+  return hashText(JSON.stringify(receipt || null));
+}
+
+function restoreDeliveryReceipt(current, attempt) {
+  const incoming = attempt.checkpoint?.contextReceipt || attempt.proposedContext;
+  if (!incoming) return current;
+  if (attempt.receiptBase ? attempt.receiptBase === receiptBase(current) : !current) {
+    return mergeContextReceipts(current, incoming);
+  }
+  if (!current) return current; // A fork cleared the original baseline.
+  // Older records lack a baseline. Recover proven message IDs, never a
+  // superseded system state or anchor. Prefer the current partial offsets.
+  const evidence = receiptDelta(incoming, false);
+  return evidence ? mergeContextReceipts(evidence, current) : current;
 }
 
 function toDeferredEvidence(attempt) {
@@ -81,6 +100,7 @@ function toDeferredEvidence(attempt) {
     ...(baselineCount !== undefined ? { baselineCount } : {}),
     ...(attempt.userMessageId ? { userMessageId: String(attempt.userMessageId) } : {}),
     ...(attempt.proposedContext ? { proposedContext: attempt.proposedContext } : {}),
+    ...(attempt.receiptBase ? { receiptBase: attempt.receiptBase } : {}),
     deferred: true,
     deferredAt: Date.now(),
   };
@@ -232,12 +252,7 @@ export function settleReviewedDelivery(store, sid, binding, rec, webTurns, {
     // The prompt provably reached the page (hash matched). Preserve the
     // context receipt captured at finish time so later sends do not resend
     // the same cross-model block merely because this send was reviewed later.
-    const attemptReceipt = attempt.checkpoint && attempt.checkpoint.contextReceipt;
-    if (attemptReceipt && typeof attemptReceipt === 'object') {
-      restoredReceipt = mergeContextReceipts(restoredReceipt, attemptReceipt);
-    } else if (attempt.proposedContext) {
-      restoredReceipt = mergeContextReceipts(attempt.proposedContext, restoredReceipt);
-    }
+    restoredReceipt = restoreDeliveryReceipt(restoredReceipt, attempt);
     mutated = true;
   };
 
@@ -316,7 +331,7 @@ export function planWebPull(binding, candidates, pages) {
     const match = remaining.findIndex(attempt => attemptMatchesPageTurn(attempt, page, candidate, { checkBaseline: true }));
     if (match < 0) return true;
     const [attempt] = remaining.splice(match, 1);
-    if (attempt.proposedContext) restoredReceipt = mergeContextReceipts(attempt.proposedContext, restoredReceipt || binding.contextReceipt);
+    if (attempt.proposedContext) restoredReceipt = restoreDeliveryReceipt(restoredReceipt || binding.contextReceipt, attempt);
     claims.set(candidate.webTurnIdx, { origin: 'dsh', completion: 'interrupted', deliveryId: attempt.id || attempt.deliveryId,
       userHash: digest(page.userText), assistantHash: digest(page.assistantText), containerId: page.containerId,
       webTurnIdx: candidate.webTurnIdx });
@@ -355,9 +370,10 @@ export function createDeliveryJournal({ store, readDsh, flushSession, status, on
     }
     const entry = {
       id: randomUUID(), at: Date.now(), tabId: turn.tab.id, promptHash,
-      mention: turn.mentionName, attachments: Number.isInteger(turn.uploadedCount) ? turn.uploadedCount > 0 : prompt.includes('<dsh-image-manifest'),
+      mention: turn.mentionName, attachments: Number.isInteger(turn.uploadedCount) ? turn.uploadedCount > 0 : prompt.includes('<dsh-images '),
       attachmentCount: turn.uploadedCount,
       proposedContext: receiptDelta(turn.contextReceipt),
+      receiptBase: receiptBase(binding?.contextReceipt),
       earlier: turn.drainedSubTurns?.map(t => ({ userHash: t.userHash, containerId: t.containerId, deliveryId: t.deliveryId })),
       userMessageId: turn.contextReceipt?.targetMessageIds?.at(-1) || '',
       baselineId: baseline.lastUserId || '', baselineCount: turn.baselineUserCount,
@@ -420,7 +436,8 @@ export function createDeliveryJournal({ store, readDsh, flushSession, status, on
       // reply recovery failures must never cause the same huge context block
       // to be sent again on the next turn.
       ...(turn.contextReceipt && typeof turn.contextReceipt === 'object'
-        ? { contextReceipt: turn.contextReceipt }
+        ? { contextReceipt: turn.contextReceipt, resendAfterFork: undefined,
+            ...(turn.contextReceipt.systemFullConfirmed ? { lastSystemHash: turn.contextReceipt.systemHash } : {}) }
         : {}),
     });
     advance(turn, 'acknowledged');

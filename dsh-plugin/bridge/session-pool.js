@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { BRIDGE_VERSION, createSessionMcpHttpServer } from '../mcp-server.js';
+import { PROMPT_FORMAT_VERSION } from '../sync/envelope.js';
 
 const ALIAS_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u;
 
@@ -179,7 +180,7 @@ function projectDshToolToMcp(toolDef) {
 
   const desc = typeof toolDef.description === 'string' ? toolDef.description : '';
   const finalDesc = toolDef.name === 'read_image'
-    ? `${desc ? `${desc}\n\n` : ''}[DSH Gemini Web Visual Delivery Protocol] Gemini Web receives metadata, not inline pixels. End the turn to wait only when the result reports status="queued" (uploaded via CDP after the turn with <dsh-image-manifest source="read_image">). If status="not-queued", it will not auto-upload; continue without waiting.`
+    ? `${desc ? `${desc}\n\n` : ''}Gemini Web receives metadata first. For status="queued", end the turn for originals via <dsh-images source="read_image">. For status="not-queued", continue without waiting.`
     : desc;
 
   return {
@@ -197,7 +198,7 @@ function buildImageDeliveryNotice({ queued, position = 0, callId, displayPath })
     return [
       `<dsh-image-delivery-notice status="queued" queue_position="${position}" delivery_timing="after-current-turn" call_id="${escapedCallId}">`,
       `path="${escapedPath}"`,
-      `已加入本轮 CDP 上传队列（第 ${position} 张）。请结束本轮且勿猜测内容；本轮结束后将按序上传原图并附带 <dsh-image-manifest source="read_image">。`,
+      '请结束本轮，等待原图和 <dsh-images source="read_image">，勿猜测内容。',
       '</dsh-image-delivery-notice>',
     ].join('\n');
   }
@@ -894,6 +895,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       const exposed = pool.active;
       const base = {
         mode: 'multi-session-pool',
+        promptFormatVersion: PROMPT_FORMAT_VERSION,
         exposedCount: exposed.length,
         dormantCount: pool.dormant.length,
         boundCount: pool.callable.length,
@@ -1210,7 +1212,7 @@ export function createBridgeRuntime(ctx, config = {}) {
    * Binding-driven exposure entry point used at the start of every Gemini Web turn.
    * - Existing binding: touch activity and persist alias if missing; returns the bound record.
    * - No binding yet (first turn): create a provisional entry with a stable alias so the
-   *   prompt's <dsh-session-binding> can route tool calls before the chat URL is committed.
+   *   prompt's <dsh-bind> can route tool calls before the chat URL is committed.
    */
   function ensureSessionExposed(sessionId, { alias = '' } = {}) {
     const sid = String(sessionId || '').trim();

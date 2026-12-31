@@ -78,7 +78,7 @@ test('unlocking an unconfirmed send with no new web turn unblocks preflight/pull
   const j = h.journal();
   const turn = h.delivery();
   turn.drainedSubTurns = []; // matches real runtime empty array shape
-  const prompt = '<dsh-system-context>private</dsh-system-context>\nHello';
+  const prompt = '<dsh-system mode="full">private</dsh-system>\nHello';
   j.prepare(turn, prompt, { lastUserId: 'web1' });
   j.interrupt(turn);
 
@@ -136,7 +136,7 @@ test('legacy stuck unconfirmed reviewedDelivery is automatically deferred out of
   const h = harness();
   await h.sync('pull');
   h.resetCounters();
-  const prompt = '<dsh-system-context>legacy</dsh-system-context>\nQ1';
+  const prompt = '<dsh-system mode="full">legacy</dsh-system>\nQ1';
   h.store.set(sid, {
     reviewedDelivery: {
       id: 'legacy-unconfirmed',
@@ -174,7 +174,7 @@ test('late arrival followed by a native web turn claims the late send as DSH and
   h.resetCounters();
   const j = h.journal();
   const turn = h.delivery();
-  const prompt = '<dsh-system-context>secret</dsh-system-context>\nFirst';
+  const prompt = '<dsh-system mode="full">secret</dsh-system>\nFirst';
   j.prepare(turn, prompt, { lastUserId: 'web1' });
   assert.equal((await h.sync('retry_delivery')).status, 'delivery_cleared');
   assert.equal((await h.sync('preflight')).status, 'in_sync');
@@ -205,7 +205,7 @@ test('out-of-order late arrival behind a native web turn refuses to import the D
   const j = h.journal();
   const turn = h.delivery();
   turn.contextReceipt.includedMessageIds = ['old-user', 'old-answer'];
-  const prompt = '<dsh-system-context>secret</dsh-system-context>\nLate';
+  const prompt = '<dsh-system mode="full">secret</dsh-system>\nLate';
   j.prepare(turn, prompt, { lastUserId: 'web1' });
   assert.equal((await h.sync('retry_delivery')).status, 'delivery_cleared');
   assert.equal(h.store.get(sid).contextReceipt, undefined);
@@ -338,7 +338,7 @@ test('multi-turn tool follow-up preserves earlier confirmed sub-turns and unbloc
     deliveryId: turn.deliveryId,
   }];
   turn.baselineUserCount = 2;
-  const followup = '<dsh-system-context>tool</dsh-system-context>\nFollow-up';
+  const followup = '<dsh-system mode="full">tool</dsh-system>\nFollow-up';
   j.prepare(turn, followup, { lastUserId: 'web2' });
 
   // Unlock while neither web2 nor follow-up is visible in page.turns yet.

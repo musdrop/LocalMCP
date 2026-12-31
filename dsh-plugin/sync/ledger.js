@@ -443,7 +443,7 @@ export function acceptWebRevisions(bindingStore, sessionId, binding, rec) {
     // A truncated web branch no longer contains turns after the fork point:
     // invalidate the outbound receipt and allow native Gemini groups from the
     // removed branch to be re-sent as cross-model context on the next turn.
-    ...(truncatedFork ? { contextReceipt: undefined, resendAfterFork: true } : {}),
+    ...(truncatedFork ? { contextReceipt: undefined, lastSystemHash: '', resendAfterFork: true } : {}),
   });
 
   return {
@@ -609,7 +609,8 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
     createdAt,
     lastActiveAt: now,
     lastSyncedCount: syncedCount,
-    ...(systemHash ? { lastSystemHash: systemHash } : {}),
+    ...(contextReceipt?.systemFullConfirmed && typeof contextReceipt.systemHash === 'string'
+      ? { lastSystemHash: contextReceipt.systemHash } : (systemHash ? { lastSystemHash: systemHash } : {})),
     ...(contextReceipt !== undefined ? { contextReceipt: cloneValue(contextReceipt), resendAfterFork: undefined } : {}),
     // Always clear pendingDelivery on completed turn commit.
     pendingDelivery: undefined,

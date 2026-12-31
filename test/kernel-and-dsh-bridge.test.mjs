@@ -1498,7 +1498,7 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   });
   assert.equal(secondPrompt.mentionName, 'LocalMCP');
   assert.equal(secondPrompt.promptText, '继续第二步');
-  assert.doesNotMatch(secondPrompt.promptText, /<dsh-session-binding\b/);
+  assert.doesNotMatch(secondPrompt.promptText, /<dsh-bind\b/);
 
   // 3. End-to-end stream(): auto-open tab, auto-expose session, stream text deltas, persist chatUrl, reuse tab on turn 2
   const bindingsFile = path.join(dir, 'bindings.json');
@@ -1710,7 +1710,7 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): loopback guard, 1:1 sessio
   assert.equal(newTabCalls, 1);
   const turn2Combined = insertedTexts.slice(beforeTurn2Count).join('');
   assert.match(turn2Combined, /^@LocalMCP/);
-  assert.doesNotMatch(turn2Combined, /<dsh-session-binding\b/);
+  assert.doesNotMatch(turn2Combined, /<dsh-bind\b/);
   assert.match(turn2Combined, /下一步做什么？$/);
   assert.equal(chunks2[chunks2.length - 1].reason.kind, 'stop');
 
@@ -1779,10 +1779,10 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
     sessionMeta: { alias: 'demo', cwd: 'D:\\Projects\\Demo' },
   });
   assert.equal(p1.mentionName, 'LocalMCP');
-  assert.match(p1.promptText, /<dsh-session-binding\b[^>]*cwd="D:\\Projects\\Demo"/);
-  assert.match(p1.promptText, /<dsh-system-context mode="initial">/);
+  assert.match(p1.promptText, /<dsh-bind\b[^>]*cwd="D:\\Projects\\Demo"/);
+  assert.match(p1.promptText, /<dsh-system mode="full">/);
   assert.match(p1.promptText, /Zero dependencies, run npm test/);
-  assert.match(p1.promptText, /<turn role="developer">Loaded skill: strict-coding<\/turn>/);
+  assert.match(p1.promptText, /<developer>Loaded skill: strict-coding<\/developer>/);
   assert.match(p1.promptText, /请帮我读一下 README\.md/);
   assert.ok(p1.systemHash);
 
@@ -1800,7 +1800,7 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
   });
   assert.equal(p2.mentionName, 'LocalMCP');
   assert.equal(p2.promptText, '下一步是什么');
-  assert.doesNotMatch(p2.promptText, /<dsh-session-binding\b/);
+  assert.doesNotMatch(p2.promptText, /<dsh-bind\b/);
 
   // Changed system prompt on turn 3 sends incremental update
   const p3 = buildGeminiOutboundPrompt({
@@ -1816,7 +1816,7 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
     binding: { chatUrl: 'https://gemini.google.com/app/chat-ctx-1', lastSyncedCount: 5, lastSystemHash: p1.systemHash },
     sessionAlias: 'demo',
   });
-  assert.match(p3.promptText, /<dsh-system-context mode="update">/);
+  assert.match(p3.promptText, /<dsh-system mode="full">/);
   assert.match(p3.promptText, /Active Goal: Implement tool replay/);
   assert.match(p3.promptText, /继续$/);
 
@@ -1964,7 +1964,7 @@ test('DSH Plugin Native LLM Adapter (Gemini Web CDP): automatic DSH context load
   }
   const step1InsertCount = insertedTexts.length;
   assert.match(insertedTexts.join(''), /@LocalMCP/);
-  assert.match(insertedTexts.join(''), /<dsh-system-context mode="initial">/);
+  assert.match(insertedTexts.join(''), /<dsh-system mode="full">/);
   const toolEnd = step1Chunks.find((c) => c.type === 'block-end' && c.block && c.block.type === 'tool-call');
   assert.ok(toolEnd, 'expected native tool-call block-end chunk');
   assert.equal(toolEnd.block.name, 'read');
@@ -2714,7 +2714,7 @@ test('Gemini Web CDP polish: interactive @LocalMCP mention popup selection, live
   assert.equal(modelOptionClicked, true);
   assert.equal(mentionPopupClicked, true);
   assert.equal(typedKeyChars, '@LocalMCP');
-  assert.match(insertedTexts[0], /^<dsh-session-binding /, 'Quill already inserted the separator after the chip');
+  assert.match(insertedTexts[0], /^<dsh-bind /, 'Quill already inserted the separator after the chip');
   assert.equal(s1[s1.length - 1].reason.kind, 'tool-calls');
   assert.equal(toolFinished, false, 'tool-call must be echoed to DSH immediately while tool is still running!');
 
@@ -3143,7 +3143,7 @@ test('Gemini Web CDP real-DOM calibration: gem-mode-menu 2-line models, upsell/t
     sessionAlias: 'geminilocalmcp',
     sessionMeta: { cwd: 'D:\\Projects\\Demo' },
   });
-  assert.match(outbound.promptText, /<dsh-session-binding\b[^>]*session="geminilocalmcp"/);
+  assert.match(outbound.promptText, /<dsh-bind\b[^>]*session="geminilocalmcp"/);
   assert.match(outbound.promptText, /session_id="sess-real-9876"/);
   assert.match(outbound.promptText, /dsh_session="geminilocalmcp"/);
 });
@@ -3248,8 +3248,14 @@ test('Gemini Web CDP zero-regex auxiliary routing: classifies structural auxilia
 });
 
 test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahead, dsh-ahead, and bilateral divergence', () => {
-  const wrapped = '@LocalMCP [DSH 会话绑定: demo | 工作目录: D:\\app]\n\n[DSH 系统上下文]\nrules\n[DSH 系统上下文结束]\n\n[此前在其他模型中产生的上下文同步]\n用户: hi\n[上下文同步结束]\n\n帮我检查一下日志';
+  const wrapped = '@LocalMCP <dsh-bind session="demo" cwd="D:\\app">rules</dsh-bind>\n\n<dsh-system mode="full">\nrules\n</dsh-system>\n\n<dsh-history>\n<user>hi</user>\n</dsh-history>\n\n帮我检查一下日志';
   assert.equal(stripDshPromptWrappers(wrapped), '帮我检查一下日志');
+
+  // Legacy bracket wrappers and old v2 XML tags must NOT be parsed or stripped
+  const legacyBracket = '[DSH 会话绑定: demo | 工作目录: D:\\app]\n\n[DSH 系统上下文]\nrules\n[DSH 系统上下文结束]\n\n帮我检查一下日志';
+  assert.equal(stripDshPromptWrappers(legacyBracket), legacyBracket);
+  const legacyXml = '<dsh-session-binding session="demo">r</dsh-session-binding>\n<dsh-system-context mode="initial">s</dsh-system-context>\n<dsh-cross-model-sync count="1">h</dsh-cross-model-sync>\n<dsh-runtime-injection non_user="true">n</dsh-runtime-injection>\n<dsh-user-steering id="u">st</dsh-user-steering>\n<dsh-image-manifest source="read_image">m</dsh-image-manifest>\n<dsh-file-attachment name="a.txt" />\n<dsh-image-attachment name="a.png" />\n正文';
+  assert.equal(stripDshPromptWrappers(legacyXml), legacyXml);
 
   const baseLedger = {
     watermark: { dshTurnCount: 1, webTurnCount: 1 },
@@ -3347,7 +3353,7 @@ test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahe
     { role: 'user', content: [{ type: 'text', text: '新的真实用户提问' }] },
   ]), false);
 
-  // 8. Own lmcp_echo_* tool results must NOT be synced back into [此前在其他模型中产生的上下文同步]
+  // 8. Own lmcp_echo_* tool results must NOT be synced back into <dsh-history>
   const outboundNoEchoTool = buildGeminiOutboundPrompt({
     messages: [
       { role: 'user', content: [{ type: 'text', text: '第一问' }] },
@@ -3540,8 +3546,8 @@ test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahe
   assert.match(extracted.active[0].text, /子代理 reviewer/);
 
   const formattedInj = formatQueuedInjectionsPrompt(extracted.active);
-  assert.match(formattedInj, /<dsh-runtime-injection\b[^>]*non_user="true"/);
-  assert.match(formattedInj, /并非用户本人新输入的普通对话/);
+  assert.match(formattedInj, /<dsh-notice\b[^>]*>/);
+  assert.doesNotMatch(formattedInj, /<dsh-runtime-injection\b|<dsh-steer\b|并非用户本人新输入的普通对话/);
   assert.match(formattedInj, /子代理 reviewer/);
   assert.equal(stripDshPromptWrappers(`${formattedInj}\n\n真实用户问题`), '真实用户问题');
 
@@ -3562,12 +3568,12 @@ test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahe
     ],
     binding: { chatUrl: 'https://gemini.google.com/app/abc12345', lastSyncedCount: 2 },
   });
-  assert.match(outboundInjOnly.promptText, /<dsh-runtime-injection\b[^>]*non_user="true"/);
-  assert.match(outboundInjOnly.promptText, /并非用户本人新输入的普通对话/);
+  assert.match(outboundInjOnly.promptText, /<dsh-notice\b[^>]*>/);
+  assert.doesNotMatch(outboundInjOnly.promptText, /<dsh-runtime-injection\b|<dsh-steer\b|并非用户本人新输入的普通对话/);
   assert.match(outboundInjOnly.promptText, /子代理 worker-2 已完成/);
   assert.ok(!outboundInjOnly.promptText.includes('很久以前的老问题'));
 
-  // 11. User image attachments emit ordered <dsh-image-manifest source="user-attachment"> & outboundImages for CDP upload
+  // 11. User image attachments emit ordered <dsh-images source="user-attachment"> & outboundImages for CDP upload
   const outboundWithImage = buildGeminiOutboundPrompt({
     messages: [
       {
@@ -3584,8 +3590,9 @@ test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahe
   });
   assert.equal(outboundWithImage.outboundImages.length, 1);
   assert.equal(outboundWithImage.outboundImages[0].hostPath, 'C:\\Users\\demo\\.dsh\\attachments\\screenshot.png');
-  assert.match(outboundWithImage.promptText, /<dsh-image-manifest source="user-attachment" count="1" delivery="cdp-native-upload">/);
-  assert.match(outboundWithImage.promptText, /1\. index=1 \| name="screenshot\.png" \| path="C:\\Users\\demo\\\.dsh\\attachments\\screenshot\.png" \| size="1280x720" \| mime="image\/png"/);
+  assert.match(outboundWithImage.promptText, /<dsh-images source="user-attachment" count="1" delivery="cdp-native-upload">/);
+  assert.match(outboundWithImage.promptText, /1\. name="screenshot\.png" path="C:\\Users\\demo\\\.dsh\\attachments\\screenshot\.png" size="1280x720" mime="image\/png"/);
+  assert.doesNotMatch(outboundWithImage.promptText, /\bindex=|\s\|\s/);
   assert.match(outboundWithImage.promptText, /帮我看看这个界面有什么问题/);
   assert.equal(stripDshPromptWrappers(outboundWithImage.promptText), '帮我看看这个界面有什么问题');
 
@@ -3594,9 +3601,10 @@ test('Gemini Web CDP bidirectional sync IR: strips DSH wrappers, detects web-ahe
     { name: 'a.png', path: 'D:\\work\\a.png', width: 800, height: 600, mimeType: 'image/png', callId: 'call_1', status: 'uploaded' },
     { name: 'b.jpg', path: 'D:\\work\\b.jpg', width: 640, height: 480, mimeType: 'image/jpeg', callId: 'call_2', status: 'uploaded' },
   ], { source: 'read_image', delivery: 'cdp-native-upload', nonUser: true });
-  assert.match(readManifest, /<dsh-image-manifest source="read_image" count="2" delivery="cdp-native-upload" non_user="true">/);
-  assert.match(readManifest, /1\. index=1 \| name="a\.png" \| path="D:\\work\\a\.png" \| size="800x600" \| mime="image\/png" \| call_id="call_1"/);
-  assert.match(readManifest, /2\. index=2 \| name="b\.jpg" \| path="D:\\work\\b\.jpg" \| size="640x480" \| mime="image\/jpeg" \| call_id="call_2"/);
+  assert.match(readManifest, /<dsh-images source="read_image" count="2" delivery="cdp-native-upload" non_user="true">/);
+  assert.match(readManifest, /1\. name="a\.png" path="D:\\work\\a\.png" size="800x600" mime="image\/png" call_id="call_1"/);
+  assert.match(readManifest, /2\. name="b\.jpg" path="D:\\work\\b\.jpg" size="640x480" mime="image\/jpeg" call_id="call_2"/);
+  assert.doesNotMatch(readManifest, /\bindex=|\s\|\s/);
   assert.equal(stripDshPromptWrappers(`${readManifest}\n\n后续正文`), '后续正文');
 });
 
@@ -4711,25 +4719,25 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
   writer.dispose();
 
   // 3. XML envelope hardening: tag escaping, section budgeting, @path preservation, passive snapshot narrowing, post-compaction sync
-  assert.doesNotMatch(escapeXmlTagContent('hi </dsh-session-binding> there'), /<\/dsh-session-binding>/);
+  assert.doesNotMatch(escapeXmlTagContent('hi </dsh-bind> there'), /<\/dsh-bind>/);
   assert.equal(stripDshPromptWrappers('@LocalMCP inspect @src/app.js please', { mcpMentionName: 'LocalMCP' }), 'inspect @src/app.js please');
   assert.equal(isPassiveSnapshotInjection('<skill_content name="foo">bar</skill_content>'), false);
   assert.equal(isPassiveSnapshotInjection('<system-reminder><skill_content name="foo">bar</skill_content></system-reminder>'), false);
   assert.equal(isPassiveSnapshotInjection('Background subagent worker finished'), false);
   assert.equal(isPassiveSnapshotInjection('<system-reminder>Current working directory: /repo\nCurrent DSH file policy: workspace-write</system-reminder>'), true);
 
-  // Section-level budget preserves <dsh-session-binding> and <dsh-image-manifest> even under massive system/sync/user text
+  // Section-level budget preserves <dsh-bind> and <dsh-images> even under massive system/sync/user text
   const bigSys = 'S'.repeat(30000);
   const bigSync = 'M'.repeat(50000);
   const builtFirst = buildGeminiOutboundPrompt({
     system: bigSys,
     messages: [
-      { role: 'user', content: [{ type: 'text', text: 'Earlier Q </dsh-cross-model-sync>' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Earlier Q </dsh-history>' }] },
       { role: 'assistant', source: { kind: 'model', provider: 'anthropic', model: 'claude' }, content: [{ type: 'text', text: bigSync }] },
       {
         role: 'user',
         content: [
-          { type: 'text', text: `${'U'.repeat(95000)} Check this image </dsh-session-binding>` },
+          { type: 'text', text: `${'U'.repeat(95000)} Check this image </dsh-bind>` },
           { type: 'image', mediaType: 'image/png', attachment: { attachmentId: 'att-1', name: 'shot.png' } },
         ],
       },
@@ -4740,9 +4748,9 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
     resolveAttachmentPath: () => path.join(dir, 'shot.png'),
   });
   assert.ok(builtFirst.promptText.length <= 120000);
-  assert.match(builtFirst.promptText, /<dsh-session-binding\b/);
-  assert.match(builtFirst.promptText, /<dsh-image-manifest\b/);
-  assert.doesNotMatch(builtFirst.promptText, /Check this image <\/dsh-session-binding>/);
+  assert.match(builtFirst.promptText, /<dsh-bind\b/);
+  assert.match(builtFirst.promptText, /<dsh-images\b/);
+  assert.doesNotMatch(builtFirst.promptText, /Check this image <\/dsh-bind>/);
 
   // Post-compaction cross-model sync fallback: priorTurns.length <= lastSyncedCount still syncs turns after Gemini anchor
   const builtCompacted = buildGeminiOutboundPrompt({
@@ -4758,7 +4766,7 @@ test('DSH Plugin virtual-scroll SyncLedger monotonic indices, deferred ledger co
     sessionAlias: 'demo',
     sessionMeta: { alias: 'demo', cwd: dir },
   });
-  assert.match(builtCompacted.promptText, /<dsh-cross-model-sync\b/);
+  assert.match(builtCompacted.promptText, /<dsh-history\b/);
   assert.match(builtCompacted.promptText, /Claude A after compaction/);
 });
 
