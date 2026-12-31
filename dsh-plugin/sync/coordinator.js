@@ -26,7 +26,7 @@ const inspectOnly = new Set(['preflight', 'peek', 'before_send']);
 const modes = new Set([...inspectOnly, 'pull', 'auto_pull', 'merge', 'pull_only', 'accept_revision', 'retry_delivery', 'recover_reply', 'dsh_wins', 'rebind_fresh']);
 
 export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy, status, locks, recover,
-  writeReply, commitReply, canRecoverInterrupted, stableMs = 2000 }) {
+  writeReply, commitReply, canRecoverInterrupted, recoveryGuard, hostTurnCancelled, stableMs = 2000 }) {
   const observations = new Map();
   // The Host already accepted a local message. If the web tail is still
   // generating, persist that ordering constraint until it can be inspected.
@@ -40,22 +40,28 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
     sid, binding.chatUrl, binding.createdAt, binding.pendingDelivery?.id, binding.reviewedDelivery?.id,
     binding.syncLedger?.watermark, binding.syncLedger?.entries?.at(-1)?.deliveryId,
     binding.pendingDelivery ? [binding.pendingDelivery.containerId, binding.pendingDelivery.userHash,
-      binding.pendingDelivery.userMessageId, !!binding.pendingDelivery.interrupted, !!binding.pendingDelivery.checkpoint] : observations.get(sid),
+      binding.pendingDelivery.userMessageId, binding.pendingDelivery.hostTurn, !!binding.pendingDelivery.interrupted,
+      !!binding.pendingDelivery.cancelled, !!binding.pendingDelivery.stoppedWaiting, !!binding.pendingDelivery.checkpoint] : observations.get(sid),
   ]));
 
   async function receiveLateReply(sid, binding, { signal, syncToken, guarded, report, committedImport }) {
     const pending = binding.pendingDelivery;
-    const valid = () => syncToken && syncToken === token(sid) && canRecoverReply(store.get(sid), sid, canRecoverInterrupted);
+    const valid = () => syncToken && syncToken === token(sid) && canRecoverReply(store.get(sid), sid, canRecoverInterrupted)
+      && (pending.stoppedWaiting || !hostTurnCancelled?.(sid, binding));
     if (!valid()) return report('stale_confirmation');
+    const isCurrent = recoveryGuard ? recoveryGuard(sid, binding) : () => true;
+    if (!isCurrent()) return report('reply_pending');
     let first, page, reply;
     for (let i = 0; i < 2; i++) {
       if (i) await delay(stableMs, undefined, { signal });
       if (!valid()) return report('stale_confirmation');
       if (guarded()) return report('busy');
+      if (!isCurrent()) return report('reply_pending');
       page = await readWeb(sid, binding, { mode: 'recover_reply', signal });
       signal?.throwIfAborted();
       if (!valid()) return report('stale_confirmation');
       if (guarded()) return report('busy');
+      if (!isCurrent()) return report('reply_pending');
       if (page.status && !['web_busy', 'incomplete'].includes(page.status)) return report(page.status);
       reply = findRecoverableReply(pending, page);
       if (!reply || (first && (first.containerId !== reply.containerId || first.assistantText !== reply.assistantText))) {
@@ -68,6 +74,7 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
     const dshTurns = await readDsh(sid);
     signal?.throwIfAborted();
     if (!valid()) return report('stale_confirmation');
+    if (!isCurrent()) return report('reply_pending');
     if (guarded()) return report('busy');
     const rec = reconcileSyncLedger({ ledger: binding.syncLedger, webTurns: page.turns, dshTurns });
     const next = rec.newWebTurns[0];
@@ -76,10 +83,11 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
 
     // The host rechecks its unanswered tail immediately before appending. It
     // also recognizes a previous successful append whose disk flush failed.
-    const written = await writeReply(sid, reply.assistantText, { signal, chatUrl: binding.chatUrl,
+    const written = await writeReply(sid, reply.assistantText, { signal, chatUrl: binding.chatUrl, isCurrent,
       userMessageId: pending.userMessageId, deliveryId: pending.id });
     signal?.throwIfAborted();
     if (!valid()) return report('stale_confirmation');
+    if (!isCurrent()) return report('reply_pending');
     if (guarded() || written?.skippedBusy) return report('busy');
     if (!written?.assistantMessageId) return preview();
     const committed = commitReply(sid, {

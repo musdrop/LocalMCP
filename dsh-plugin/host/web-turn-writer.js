@@ -13,6 +13,119 @@ function recoveredMessageId(chatUrl, deliveryId) {
   return `websync_a_${hashText(JSON.stringify([chatUrl, deliveryId]))}`;
 }
 
+const isSeq = value => Number.isSafeInteger(value) && value >= 0;
+const isPositiveTurn = value => Number.isSafeInteger(value) && value > 0;
+const eventMatchesSeq = (event, seq) => Boolean(event) && (event.seq === undefined || event.seq === seq);
+const isAbnormalTurnEnd = reason => reason?.kind === 'interrupted'
+  || (reason?.kind === 'error' && Boolean(reason.error && typeof reason.error === 'object'));
+const isActiveCancelReason = reason => reason?.kind === 'aborted'
+  && ['user', 'parent', 'hook'].includes(reason.reason?.kind);
+const hasOwnHostTurn = pending => Object.hasOwn(pending, 'hostTurn') && pending.hostTurn !== undefined;
+const hasNonEmptyText = content => Array.isArray(content)
+  && content.some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '');
+const isStructuralTurnEvent = type => type.startsWith('step/') || type.startsWith('turn/')
+  || type.startsWith('tool/') || type.startsWith('assistant/') || type.startsWith('llm/retry')
+  || type === 'user/message' || type === 'system/message' || type === 'developer/message';
+
+function readHostTurn(value) {
+  if (!value || typeof value !== 'object') return null;
+  const { turn, startSeq } = value;
+  return isPositiveTurn(turn) && isSeq(startSeq) ? { turn, startSeq } : null;
+}
+
+function inspectHostTurn(session, { hostTurn, userMessageId }) {
+  const binding = readHostTurn(hostTurn);
+  if (!binding || !userMessageId || typeof session?.eventAt !== 'function') return null;
+  const start = session.eventAt(binding.startSeq);
+  if (start?.type !== 'turn/start' || start.data?.turn !== binding.turn
+    || !eventMatchesSeq(start, binding.startSeq)) return null;
+  const limit = isSeq(session.seq) ? session.seq : Infinity;
+  let sawUser = false;
+  for (let i = binding.startSeq + 1; i < limit; i++) {
+    const event = session.eventAt(i);
+    if (!event || !eventMatchesSeq(event, i)) return null;
+    if (event.type === 'turn/start') return null;
+    if (event.type === 'turn/end') {
+      if (!sawUser || event.data?.turn !== binding.turn) return null;
+      return { ...binding, end: event, endSeq: i };
+    }
+    if (event.type === 'user/message' && event.data?.id === userMessageId) sawUser = true;
+  }
+  return null;
+}
+
+function isRecoveredAssistantEvent(event, turn, assistantMessageId) {
+  if (event?.type !== 'assistant/message' || event.data?.turn !== turn || event.data?.step !== 1) return false;
+  if (event.data.interrupted === true) return false;
+  if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return false;
+  const message = event.data.message;
+  return message?.id === assistantMessageId && message.role === 'assistant'
+    && message.source?.kind === 'model' && message.source?.provider === GEMINI_CDP_PROVIDER_ID
+    && message.source?.model === 'gemini-web-sync' && hasNonEmptyText(message.content);
+}
+
+function readRecoveredLocation(value) {
+  if (!value || typeof value !== 'object') return null;
+  const { turn, seq } = value;
+  return isPositiveTurn(turn) && isSeq(seq) ? { turn, seq } : null;
+}
+
+// O(1) verification around an archived { turn, seq } hint using eventAt().
+function verifyRecoveredAt(session, assistantMessageId, location) {
+  const hint = readRecoveredLocation(location);
+  if (!hint || typeof assistantMessageId !== 'string' || !assistantMessageId.startsWith('websync_a_')
+    || typeof session?.eventAt !== 'function') return null;
+  const limit = isSeq(session.seq) ? session.seq : Infinity;
+  if (hint.seq < 2 || hint.seq + 2 >= limit) return null;
+  const msg = session.eventAt(hint.seq);
+  const stepStart = session.eventAt(hint.seq - 1);
+  const stepEnd = session.eventAt(hint.seq + 1);
+  if (!eventMatchesSeq(msg, hint.seq) || !isRecoveredAssistantEvent(msg, hint.turn, assistantMessageId)) return null;
+  if (!eventMatchesSeq(stepStart, hint.seq - 1) || stepStart.type !== 'step/start'
+    || stepStart.data?.turn !== hint.turn || stepStart.data?.step !== 1) return null;
+  if (!eventMatchesSeq(stepEnd, hint.seq + 1) || stepEnd.type !== 'step/end'
+    || stepEnd.data?.turn !== hint.turn || stepEnd.data?.step !== 1) return null;
+  let turnStartSeq = null;
+  for (let i = hint.seq - 2; i >= 0; i--) {
+    const event = session.eventAt(i);
+    if (!event || !eventMatchesSeq(event, i)) return null;
+    if (event.type === 'turn/start') {
+      if (event.data?.turn !== hint.turn) return null;
+      turnStartSeq = i;
+      break;
+    }
+    if (isStructuralTurnEvent(event.type)) return null;
+  }
+  if (turnStartSeq === null) return null;
+  let endSeq = null;
+  for (let i = hint.seq + 2; i < limit; i++) {
+    const event = session.eventAt(i);
+    if (!event || !eventMatchesSeq(event, i)) return null;
+    if (event.type === 'turn/end') {
+      if (event.data?.turn !== hint.turn || event.data?.reason?.kind !== 'completed') return null;
+      endSeq = i;
+      break;
+    }
+    if (isStructuralTurnEvent(event.type)) return null;
+  }
+  if (endSeq === null) return null;
+  return { turn: hint.turn, turnStartSeq, msgSeq: hint.seq, stepEndSeq: hint.seq + 1, endSeq };
+}
+
+function findRecoveredTurn(session, assistantMessageId) {
+  if (!session || typeof assistantMessageId !== 'string' || !assistantMessageId.startsWith('websync_a_')
+    || typeof session.eventAt !== 'function' || !isSeq(session.seq)) return null;
+  let location = null;
+  for (let seq = session.seq - 1; seq >= 0; seq--) {
+    const event = session.eventAt(seq);
+    if (!eventMatchesSeq(event, seq)) return null;
+    if (event.type !== 'assistant/message' || event.data?.message?.id !== assistantMessageId) continue;
+    if (location) return null;
+    location = { turn: event.data.turn, seq };
+  }
+  return verifyRecoveredAt(session, assistantMessageId, location);
+}
+
 // One atomic batch, one host-owned turn, one closed step per exchange. A new
 // Session needs the same protected empty system head as DSH's first step.
 function buildSteps(turns, turn, empty) {
@@ -49,13 +162,69 @@ export function createWebTurnWriter(ctx, { geminiBindingStore, activeAgentSteps 
       || activeAgentSteps.has(sid) || hasActiveTurn(sid) || ctx.agents?.get(sid)?.status === 'running';
   }
 
+  function captureHostTurn(sid) {
+    if (disposed) return undefined;
+    const session = live(sid);
+    const boundary = boundaryOf(session);
+    const turn = boundary?.lastTurn;
+    const startSeq = boundary?.openTurnStartSeq;
+    if (!isPositiveTurn(turn) || !isSeq(startSeq)) return undefined;
+    if (typeof session?.eventAt === 'function') {
+      const start = session.eventAt(startSeq);
+      if (start?.type !== 'turn/start' || start.data?.turn !== turn || !eventMatchesSeq(start, startSeq)) {
+        return undefined;
+      }
+    }
+    return { turn, startSeq };
+  }
+
+  function hostTurnCancelled(sid, { pendingDelivery: pending } = {}) {
+    if (disposed || !pending || !hasOwnHostTurn(pending)) return false;
+    const session = live(sid);
+    return isActiveCancelReason(inspectHostTurn(session, pending)?.end.data?.reason);
+  }
+
+  // Matches DSH conversation.chat.turnTail's owner { turn, seq } where seq is
+  // the closing assistant/message event seq for a completed recovery import turn.
+  // Passing an archived { turn, seq } enables O(1) verification via eventAt().
+  function recoveredLocation(sid, assistantMessageId, location) {
+    if (disposed) return undefined;
+    const session = live(sid);
+    const match = location === undefined
+      ? findRecoveredTurn(session, assistantMessageId)
+      : verifyRecoveredAt(session, assistantMessageId, location);
+    return match ? { turn: match.turn, seq: match.msgSeq } : undefined;
+  }
+
   // Older journals used the same interrupted flag for cancellation and a
   // failed AgentLoop step. Only the original Host turn can disambiguate it.
-  function canRecoverInterrupted(sid, { chatUrl, pendingDelivery: pending }) {
+  function canRecoverInterrupted(sid, { chatUrl, pendingDelivery: pending } = {}) {
     const session = live(sid);
     const boundary = boundaryOf(session);
     if (!pending || !session?.eventAt || !session.snapshotEvents
-      || boundary?.lastStepBoundary?.kind !== 'end' || boundary.openTurnStartSeq != null) return false;
+      || boundary?.openTurnStartSeq != null) return false;
+    if (hasOwnHostTurn(pending)) {
+      const inspected = inspectHostTurn(session, pending);
+      if (!inspected || !isAbnormalTurnEnd(inspected.end.data?.reason)) return false;
+      if (boundary.lastTurn === inspected.turn) {
+        return boundary.lastStepBoundary?.kind === 'end'
+          && boundary.lastStepBoundary.seq > inspected.startSeq
+          && boundary.lastStepBoundary.seq < inspected.endSeq;
+      }
+      // Allow retrying a failed flush after this exact recovery turn was appended.
+      const recovered = chatUrl && pending.id
+        ? findRecoveredTurn(session, recoveredMessageId(chatUrl, pending.id))
+        : null;
+      if (!recovered || boundary.lastTurn !== recovered.turn || recovered.turn !== inspected.turn + 1
+        || boundary.lastStepBoundary?.kind !== 'end'
+        || boundary.lastStepBoundary.seq !== recovered.stepEndSeq) return false;
+      for (let i = inspected.endSeq + 1; i < recovered.turnStartSeq; i++) {
+        const event = session.eventAt(i);
+        if (!event || !eventMatchesSeq(event, i) || isStructuralTurnEvent(event.type)) return false;
+      }
+      return true;
+    }
+    if (boundary?.lastStepBoundary?.kind !== 'end') return false;
     const { seq } = boundary.lastStepBoundary;
     const last = session.eventAt(seq - 1);
     // A previous import may already have appended the answer before a failed flush.
@@ -114,7 +283,7 @@ export function createWebTurnWriter(ctx, { geminiBindingStore, activeAgentSteps 
     };
   }
 
-  async function appendRecoveredReply(sid, assistantText, { chatUrl, deliveryId, userMessageId, signal }) {
+  async function appendRecoveredReply(sid, assistantText, { chatUrl, deliveryId, userMessageId, signal, isCurrent } = {}) {
     const session = live(sid);
     const boundary = boundaryOf(session);
     const token = {};
@@ -122,7 +291,8 @@ export function createWebTurnWriter(ctx, { geminiBindingStore, activeAgentSteps 
       const binding = geminiBindingStore?.get(sid);
       const pending = binding?.pendingDelivery;
       return !disposed && session && session === live(sid) && chatUrl && binding?.chatUrl === chatUrl
-        && deliveryId && pending?.id === deliveryId && pending.userMessageId === userMessageId;
+        && deliveryId && pending?.id === deliveryId && pending.userMessageId === userMessageId
+        && (isCurrent === undefined || (typeof isCurrent === 'function' && isCurrent() === true));
     };
     if (!matchesDelivery() || !userMessageId || !assistantText?.trim()) throw new Error('原提问或绑定已改变。');
     if (writes.has(sid) || isSessionTurnOpen(sid, boundary)) return { skippedBusy: true };
@@ -182,7 +352,8 @@ export function createWebTurnWriter(ctx, { geminiBindingStore, activeAgentSteps 
     }
   }
   return {
-    getDshConversationTurns, isSessionTurnOpen, appendWebTurnsToDshSession, appendRecoveredReply, canRecoverInterrupted,
+    getDshConversationTurns, isSessionTurnOpen, appendWebTurnsToDshSession, appendRecoveredReply,
+    canRecoverInterrupted, captureHostTurn, hostTurnCancelled, recoveredLocation,
     isImporting: agent => writes.get(agent.id)?.agent === agent,
     clearSession: sid => writes.delete(sid),
     dispose() { disposed = true; writes.clear(); },

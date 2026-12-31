@@ -160,50 +160,26 @@ const DOM_RESPONSE_STATUS = `
       return '';
     };`;
 
-export function buildReadConversationTurnsScript({ recovery = false } = {}) {
-  return `(() => {
-    const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
-    const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
-    const respSels = ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)};
-    const bodySels = ${JSON.stringify(GEMINI_RESPONSE_BODY_SELECTORS)};
-    const noiseAncestorSel = ${JSON.stringify(GEMINI_NOISE_ANCESTOR_SELECTOR)};
-    const userSels = ${JSON.stringify(GEMINI_USER_SELECTORS)};
-    const userTextSels = ${JSON.stringify(GEMINI_USER_TEXT_SELECTORS)};
-    const userAttachmentSels = ${JSON.stringify(GEMINI_USER_ATTACHMENT_SELECTORS)};
-    ${ASSISTANT_ATTACHMENTS}
-    const thoughtSel = ${JSON.stringify(GEMINI_THOUGHT_SELECTORS.join(', '))};
-    const containerSel = ${JSON.stringify(GEMINI_CONVERSATION_CONTAINER_SELECTORS.join(', '))};
-    ${DOM_IS_VISIBLE_PREAMBLE}
-    ${DOM_IS_INSIDE_EL_PREAMBLE}
-    ${DOM_IS_BUSY_PREAMBLE}
-    ${DOM_IS_NOISE_EL_PREAMBLE}
-    ${DOM_GET_RESP_ID_PREAMBLE}
-    ${DOM_GET_USER_ID_PREAMBLE}
-    ${DOM_COMPARE_DOC_ORDER_PREAMBLE}
-    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
-    ${DOM_EXTRACT_ATTACHMENTS_PREAMBLE}
-    ${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
-    ${DOM_EXTRACT_PLAIN_PREAMBLE}
-    ${DOM_EXTRACT_USER_TEXT_PREAMBLE}
-    ${DOM_EXTRACT_THOUGHTS_PREAMBLE}
-    ${DOM_EXTRACT_BODY_PANELS_PREAMBLE}
-    ${DOM_EXTRACT_ASSISTANT_CONTENT_PREAMBLE}
-    ${DOM_HISTORY_EDIT_PREAMBLE}
-    ${DOM_RESPONSE_STATUS}
-
-    const extractPair = (uNode, rNode, idx, turnNode) => {
-      const { text: userText, plain: userPlainText, attachmentCount: userAttachmentCount } = extractUserParts(uNode);
-      let assistantText = '';
-      if (rNode) {
-        assistantText = extractAssistantContent(rNode, { skipEmptyInnerText: false }).text;
-      }
-      const userId = uNode ? getUserId(uNode) : '';
-      const containerId = getRespId(turnNode) || getRespId(rNode) || userId || '';
+// Shared read-only turn pairing and extraction helpers reused by both full
+// history reads and lightweight watch_reply polling.
+const DOM_CONVERSATION_TURNS_PREAMBLE = `
+    const extractAssistantWithTerminal = (rNode) => {
+      let assistantText = rNode
+        ? extractAssistantContent(rNode, { skipEmptyInnerText: false }).text
+        : '';
       const terminal = terminalStatus(rNode);
       if (terminal) {
         const note = terminal === 'stopped' ? '[用户已停止生成]' : '[Gemini 生成失败]';
         assistantText = assistantText ? assistantText + '\\n\\n' + note : note;
       }
+      return { assistantText, terminal };
+    };
+
+    const extractPair = (uNode, rNode, idx, turnNode) => {
+      const { text: userText, plain: userPlainText, attachmentCount: userAttachmentCount } = extractUserParts(uNode);
+      const { assistantText, terminal } = extractAssistantWithTerminal(rNode);
+      const userId = uNode ? getUserId(uNode) : '';
+      const containerId = getRespId(turnNode) || getRespId(rNode) || userId || '';
       return { index: idx, containerId, userId, userText, userPlainText, userAttachmentCount, assistantText,
         ...(terminal ? { terminal } : {}) };
     };
@@ -273,42 +249,101 @@ export function buildReadConversationTurnsScript({ recovery = false } = {}) {
       return pairs;
     };
 
-    const respNodes = selectRoleNodes(document, respSels);
-    const busy = isPageBusy(respNodes.length > 0 ? respNodes[respNodes.length - 1] : null, respNodes.length > 0);
-    const orderMap = buildDocOrderMap();
+    const isProvisionalTurnId = (id) => {
+      const s = String(id || '').trim();
+      return !s || /^(?:undefined|null|user-query-content-(?:undefined|null)?)$/i.test(s);
+    };
 
-    const turns = [];
-    const containers = Array.from(document.querySelectorAll(containerSel));
-    if (containers.length > 0) {
-      for (let i = 0; i < containers.length; i += 1) {
-        const c = containers[i];
-        let uNodes = selectRoleNodes(c, userSels);
-        let rNodes = selectRoleNodes(c, respSels);
-        if (uNodes.length === 0 && typeof c.querySelector === 'function') {
-          const uFallback = userSels.map((s) => c.querySelector(s)).find(Boolean) || null;
-          if (uFallback) uNodes = [uFallback];
-        }
-        if (rNodes.length === 0 && typeof c.querySelector === 'function') {
-          const rFallback = respSels.map((s) => c.querySelector(s)).find(Boolean) || null;
-          if (rFallback) rNodes = [rFallback];
-        }
-        const pairs = pairNodesInDocOrder(uNodes, rNodes, orderMap, c);
-        if (pairs.length > 0) {
-          for (const p of pairs) {
-            turns.push(extractPair(p.uNode, p.rNode, turns.length, p.turnNode));
+    const collectTurnPairs = (orderMap, { detectDuplicateIds = false } = {}) => {
+      const respNodes = selectRoleNodes(document, respSels);
+      const collected = [];
+      let duplicate = false;
+      const containers = Array.from(document.querySelectorAll(containerSel));
+      if (containers.length > 0) {
+        const seenIds = detectDuplicateIds ? new Set() : null;
+        for (let i = 0; i < containers.length; i += 1) {
+          const c = containers[i];
+          if (seenIds) {
+            const cid = getRespId(c);
+            if (!isProvisionalTurnId(cid)) {
+              if (seenIds.has(cid)) { duplicate = true; break; }
+              seenIds.add(cid);
+            }
           }
-        } else if (getRespId(c)) {
-          // Preserve identified empty container slot so ledger can detect the gap.
-          turns.push(extractPair(null, null, turns.length, c));
+          let uNodes = selectRoleNodes(c, userSels);
+          let rNodes = selectRoleNodes(c, respSels);
+          if (uNodes.length === 0 && typeof c.querySelector === 'function') {
+            const uFallback = userSels.map((s) => c.querySelector(s)).find(Boolean) || null;
+            if (uFallback) uNodes = [uFallback];
+          }
+          if (rNodes.length === 0 && typeof c.querySelector === 'function') {
+            const rFallback = respSels.map((s) => c.querySelector(s)).find(Boolean) || null;
+            if (rFallback) rNodes = [rFallback];
+          }
+          const pairs = pairNodesInDocOrder(uNodes, rNodes, orderMap, c);
+          if (pairs.length > 0) {
+            for (const p of pairs) collected.push(p);
+          } else if (getRespId(c)) {
+            // Preserve identified empty container slot so ledger can detect the gap.
+            collected.push({ uNode: null, rNode: null, turnNode: c });
+          }
+        }
+      } else {
+        const userNodes = selectRoleNodes(document, userSels);
+        if (detectDuplicateIds) {
+          const seenIds = new Set();
+          for (const u of userNodes) {
+            const uid = getUserId(u);
+            if (!isProvisionalTurnId(uid)) {
+              if (seenIds.has(uid)) { duplicate = true; break; }
+              seenIds.add(uid);
+            }
+          }
+        }
+        if (!duplicate) {
+          const pairs = pairNodesInDocOrder(userNodes, respNodes, orderMap, null);
+          for (const p of pairs) collected.push(p);
         }
       }
-    } else {
-      const userNodes = selectRoleNodes(document, userSels);
-      const pairs = pairNodesInDocOrder(userNodes, respNodes, orderMap, null);
-      for (const p of pairs) {
-        turns.push(extractPair(p.uNode, p.rNode, turns.length, p.turnNode));
-      }
-    }
+      return { respNodes, pairs: collected, duplicate };
+    };`;
+
+export function buildReadConversationTurnsScript({ recovery = false } = {}) {
+  return `(() => {
+    const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
+    const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
+    const respSels = ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)};
+    const bodySels = ${JSON.stringify(GEMINI_RESPONSE_BODY_SELECTORS)};
+    const noiseAncestorSel = ${JSON.stringify(GEMINI_NOISE_ANCESTOR_SELECTOR)};
+    const userSels = ${JSON.stringify(GEMINI_USER_SELECTORS)};
+    const userTextSels = ${JSON.stringify(GEMINI_USER_TEXT_SELECTORS)};
+    const userAttachmentSels = ${JSON.stringify(GEMINI_USER_ATTACHMENT_SELECTORS)};
+    ${ASSISTANT_ATTACHMENTS}
+    const thoughtSel = ${JSON.stringify(GEMINI_THOUGHT_SELECTORS.join(', '))};
+    const containerSel = ${JSON.stringify(GEMINI_CONVERSATION_CONTAINER_SELECTORS.join(', '))};
+    ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_IS_BUSY_PREAMBLE}
+    ${DOM_IS_NOISE_EL_PREAMBLE}
+    ${DOM_GET_RESP_ID_PREAMBLE}
+    ${DOM_GET_USER_ID_PREAMBLE}
+    ${DOM_COMPARE_DOC_ORDER_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_ATTACHMENTS_PREAMBLE}
+    ${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_PLAIN_PREAMBLE}
+    ${DOM_EXTRACT_USER_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_THOUGHTS_PREAMBLE}
+    ${DOM_EXTRACT_BODY_PANELS_PREAMBLE}
+    ${DOM_EXTRACT_ASSISTANT_CONTENT_PREAMBLE}
+    ${DOM_HISTORY_EDIT_PREAMBLE}
+    ${DOM_RESPONSE_STATUS}
+    ${DOM_CONVERSATION_TURNS_PREAMBLE}
+
+    const orderMap = buildDocOrderMap();
+    const { respNodes, pairs } = collectTurnPairs(orderMap);
+    const busy = isPageBusy(respNodes.length > 0 ? respNodes[respNodes.length - 1] : null, respNodes.length > 0);
+    const turns = pairs.map((p, idx) => extractPair(p.uNode, p.rNode, idx, p.turnNode));
     ${recovery ? `${DOM_NORM_FINGERPRINT_PREAMBLE}
     const seen = new Set();
     for (const turn of turns) {
@@ -319,6 +354,141 @@ export function buildReadConversationTurnsScript({ recovery = false } = {}) {
     const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
     const title = (typeof document !== 'undefined' && document.title) || '';
     return { busy, href, title, turns, editing: historyEditing() };
+  })()`;
+}
+
+// Strictly read-only polling script for watch_reply. Never registers observers,
+// clicks, focuses, touches storage, or reads composer/edit draft contents.
+export function buildWatchReplyScript({ expectedChatId, expectedAccountIndex } = {}) {
+  const { enforce, target } = normalizeExpectedChatId(expectedChatId);
+  const enforceAccount = enforce || expectedAccountIndex !== undefined;
+  const expectedAcct = expectedAccountIndex !== undefined ? String(expectedAccountIndex || '') : '';
+  return `(() => {
+    const inputSels = ${JSON.stringify(GEMINI_INPUT_SELECTORS)};
+    const excludedComposerAncestors = ${JSON.stringify(GEMINI_EXCLUDED_COMPOSER_ANCESTORS)};
+    const globalBusySels = ${JSON.stringify(GEMINI_GLOBAL_BUSY_SELECTORS)};
+    const lastRespBusySels = ${JSON.stringify(GEMINI_LAST_RESPONSE_BUSY_SELECTORS)};
+    const respSels = ${JSON.stringify(GEMINI_RESPONSE_SELECTORS)};
+    const bodySels = ${JSON.stringify(GEMINI_RESPONSE_BODY_SELECTORS)};
+    const noiseAncestorSel = ${JSON.stringify(GEMINI_NOISE_ANCESTOR_SELECTOR)};
+    const userSels = ${JSON.stringify(GEMINI_USER_SELECTORS)};
+    const userTextSels = ${JSON.stringify(GEMINI_USER_TEXT_SELECTORS)};
+    const userAttachmentSels = ${JSON.stringify(GEMINI_USER_ATTACHMENT_SELECTORS)};
+    ${ASSISTANT_ATTACHMENTS}
+    const thoughtSel = ${JSON.stringify(GEMINI_THOUGHT_SELECTORS.join(', '))};
+    const containerSel = ${JSON.stringify(GEMINI_CONVERSATION_CONTAINER_SELECTORS.join(', '))};
+    const enforceTarget = ${JSON.stringify(enforce)};
+    const targetChatId = ${JSON.stringify(target)};
+    const enforceAccount = ${JSON.stringify(enforceAccount)};
+    const targetAccountIndex = ${JSON.stringify(expectedAcct)};
+    ${DOM_IS_VISIBLE_PREAMBLE}
+    ${DOM_DETECT_NEEDS_LOGIN_PREAMBLE}
+    ${DOM_EXTRACT_CHAT_ID_PREAMBLE}
+    ${DOM_HISTORY_EDIT_PREAMBLE}
+
+    const extractAccountIndexInPage = (urlStr) => {
+      try {
+        const u = new URL(String(urlStr || ''));
+        if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'gemini.google.com') return '';
+        const m = u.pathname.match(/^\\/u\\/(\\d+)(?:\\/|$)/);
+        return m ? m[1] : '';
+      } catch (_) {
+        return '';
+      }
+    };
+    const matchesExpectedAccount = (urlStr) => {
+      if (!enforceAccount) return true;
+      const actual = extractAccountIndexInPage(urlStr);
+      return targetAccountIndex ? actual === targetAccountIndex : (!actual || actual === '0');
+    };
+
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    let inputFound = false;
+    for (const sel of inputSels) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isVisible(el) && !el.closest?.(excludedComposerAncestors)) {
+          inputFound = true;
+          break;
+        }
+      }
+      if (inputFound) break;
+    }
+    if (detectNeedsLogin(inputFound)) {
+      return { status: 'needs_login', needsLogin: true, ready: false, href };
+    }
+    if (enforceTarget && (!targetChatId || extractGeminiChatIdInPage(href) !== targetChatId)) {
+      return { status: 'tab_navigated', needsLogin: false, ready: inputFound, href };
+    }
+    if (!matchesExpectedAccount(href)) {
+      return { status: 'tab_navigated', needsLogin: false, ready: inputFound, href };
+    }
+    if (historyEditing()) {
+      return { status: 'editing', needsLogin: false, editing: true, ready: inputFound, href };
+    }
+    if (!inputFound) {
+      return { status: 'unavailable', needsLogin: false, editing: false, ready: false, href };
+    }
+
+    ${DOM_IS_INSIDE_EL_PREAMBLE}
+    ${DOM_IS_BUSY_PREAMBLE}
+    ${DOM_IS_NOISE_EL_PREAMBLE}
+    ${DOM_GET_RESP_ID_PREAMBLE}
+    ${DOM_GET_USER_ID_PREAMBLE}
+    ${DOM_COMPARE_DOC_ORDER_PREAMBLE}
+    ${DOM_SELECT_ROLE_NODES_PREAMBLE}
+    ${DOM_EXTRACT_ATTACHMENTS_PREAMBLE}
+    ${DOM_EXTRACT_CLEAN_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_PLAIN_PREAMBLE}
+    ${DOM_EXTRACT_USER_TEXT_PREAMBLE}
+    ${DOM_EXTRACT_THOUGHTS_PREAMBLE}
+    ${DOM_EXTRACT_BODY_PANELS_PREAMBLE}
+    ${DOM_EXTRACT_ASSISTANT_CONTENT_PREAMBLE}
+    ${DOM_NORM_FINGERPRINT_PREAMBLE}
+    ${DOM_RESPONSE_STATUS}
+    ${DOM_CONVERSATION_TURNS_PREAMBLE}
+
+    const orderMap = buildDocOrderMap();
+    const { respNodes, pairs, duplicate } = collectTurnPairs(orderMap, { detectDuplicateIds: true });
+    if (duplicate) {
+      return { status: 'ambiguous', needsLogin: false, editing: false, ready: true, href };
+    }
+    const busy = isPageBusy(respNodes.length > 0 ? respNodes[respNodes.length - 1] : null, respNodes.length > 0);
+    const seen = new Set();
+    const startIdx = Math.max(0, pairs.length - 2);
+    for (let i = 0; i < startIdx; i += 1) {
+      const p = pairs[i];
+      if (!p.rNode) continue;
+      const fingerprint = normalizeFingerprint(extractAssistantWithTerminal(p.rNode).assistantText);
+      if (fingerprint) seen.add(fingerprint);
+    }
+    const turns = [];
+    for (let i = startIdx; i < pairs.length; i += 1) {
+      const p = pairs[i];
+      const turn = extractPair(p.uNode, p.rNode, i, p.turnNode);
+      const fingerprint = normalizeFingerprint(turn.assistantText);
+      if (fingerprint.length > 24 && seen.has(fingerprint)) turn.recycledText = true;
+      if (fingerprint) seen.add(fingerprint);
+      turns.push(turn);
+    }
+    const countActivityNodes = (node) => {
+      if (!node || node.nodeType !== 1) return 0;
+      if (isNoiseEl(node)) return 0;
+      if (typeof node.matches === 'function') {
+        try { if (node.matches(thoughtSel)) return 0; } catch (_) {}
+      }
+      if (!isVisible(node)) return 0;
+      let count = 1;
+      for (const child of Array.from(node.childNodes || [])) {
+        if (child && child.nodeType === 1) count += countActivityNodes(child);
+      }
+      return count;
+    };
+    const lastPair = pairs.length > 0 ? pairs[pairs.length - 1] : null;
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+    const activity = lastPair && lastPair.rNode
+      ? countActivityNodes(lastPair.rNode) + (lastTurn && typeof lastTurn.assistantText === 'string' ? lastTurn.assistantText.length : 0)
+      : 0;
+    return { status: 'ok', ready: true, needsLogin: false, editing: false, busy, href, turns, activity };
   })()`;
 }
 

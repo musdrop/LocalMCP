@@ -22,9 +22,10 @@ const { Session } = await load('dsh-session-store');
 const ctx = new Context();
 const temp = await realpath(tmpdir());
 let testRoot;
-const requests = [], failures = [];
+const requests = [], failures = [], capturedTurns = new Map();
 const chatUrl = 'https://gemini.google.com/app/offline';
 const binding = { chatUrl };
+let activeWriter = null;
 const web = i => ({ userText: `web ${i}`, assistantText: `answer ${i}`, webTurnIdx: i });
 const input = id => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: id }] });
 
@@ -35,6 +36,10 @@ class LocalAdapter extends LlmAdapter {
   }
   async *stream(options) {
     requests.push(options.messages);
+    const lastUser = options.messages.findLast(m => m.source.kind === 'user')?.id;
+    if (lastUser && activeWriter) {
+      capturedTurns.set(`${options.sessionId}:${lastUser}`, activeWriter.captureHostTurn(options.sessionId));
+    }
     if (options.model === 'web:Neon') {
       // Recreate the old adapter's missing levels on the second step.
       ctx.agents.get(options.sessionId).model.select({ provider: GEMINI_CDP_PROVIDER_ID, model: options.model, reasoningEffort: 'high' });
@@ -45,8 +50,16 @@ class LocalAdapter extends LlmAdapter {
       yield { type: 'finish', reason: { kind: 'tool-calls' } };
       return;
     }
-    if (options.messages.findLast(m => m.source.kind === 'user')?.id === 'interrupted') {
+    if (lastUser === 'interrupted') {
       yield { type: 'finish', reason: { kind: 'error', failure: { message: 'Fixture timeout', code: 'TIMEOUT' } } };
+      return;
+    }
+    if (lastUser === 'cancelled') {
+      ctx.agents.get(options.sessionId).cancel({ kind: 'user' });
+      if (!options.signal?.aborted) {
+        await new Promise(resolve => options.signal?.addEventListener('abort', resolve, { once: true }));
+      }
+      yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Cancelled', code: 'ABORTED' } } };
       return;
     }
     yield { type: 'block-start', index: 0, blockType: 'text' };
@@ -90,6 +103,7 @@ try {
     return next();
   });
   const writer = createWebTurnWriter(ctx, { geminiBindingStore: { get: () => binding } });
+  activeWriter = writer;
   for (const blank of [false, true]) {
     const sessionId = blank ? 'web-first' : 'local-first';
     const handle = await ctx.agents.create({ sessionId, agentOptions: { provider: 'fixture', model: 'local' } });
@@ -117,21 +131,47 @@ try {
       assert.deepEqual(requests.at(-1).filter(m => m.id.startsWith('websync_')).map(m => m.content[0].text),
         ['web 1', 'answer 1', 'web 2', 'answer 2', 'web 3', 'answer 3']);
       await send('interrupted');
-      binding.pendingDelivery = { id: 'delivery', userMessageId: 'interrupted' };
+      const hostTurn = capturedTurns.get(`${sessionId}:interrupted`);
+      assert.ok(hostTurn && Number.isSafeInteger(hostTurn.turn) && Number.isSafeInteger(hostTurn.startSeq));
+      assert.equal(writer.captureHostTurn(sessionId), undefined);
+      binding.pendingDelivery = { id: 'delivery', userMessageId: 'interrupted', hostTurn };
+      assert.equal(writer.canRecoverInterrupted(sessionId, binding), true);
+      assert.equal(writer.hostTurnCancelled(sessionId, binding), false);
       const restored = await writer.appendRecoveredReply(sessionId, 'late', {
-        chatUrl, deliveryId: 'delivery', userMessageId: 'interrupted',
+        chatUrl, deliveryId: 'delivery', userMessageId: 'interrupted', isCurrent: () => true,
       });
       assert.ok(restored.assistantMessageId);
-      delete binding.pendingDelivery;
+      assert.equal(writer.canRecoverInterrupted(sessionId, binding), true, 'can still confirm the saved answer after flush');
+      const loc = writer.recoveredLocation(sessionId, restored.assistantMessageId);
+      assert.ok(loc);
+      assert.deepEqual(writer.recoveredLocation(sessionId, restored.assistantMessageId, loc), loc);
+      assert.equal(agent.session.eventAt(loc.seq)?.type, 'assistant/message');
+      assert.equal(agent.session.eventAt(loc.seq)?.data.message.id, restored.assistantMessageId);
+      assert.equal(writer.recoveredLocation(sessionId, restored.assistantMessageId, { turn: loc.turn + 1, seq: loc.seq }), undefined);
       assert.equal(requests.length, initial + 2);
       await send('last');
+      assert.equal(writer.canRecoverInterrupted(sessionId, binding), false, 'cannot recover after a later turn');
+      delete binding.pendingDelivery;
       assert.equal(requests.at(-1).filter(m => m.id === restored.assistantMessageId).length, 1);
       assert.equal(agent.inbox.nextStep.length + agent.inbox.nextTurn.length, 0);
       const count = await reopen(agent.session);
       assert.equal(count, blank ? 6 : 7);
-      console.log(`${sessionId}: ${count} continuous turns, restored exact messages, no extra requests`);
+      console.log(`${sessionId}: ${count} continuous turns, restored exact messages, hostTurn + recoveredLocation verified, no extra requests`);
     } finally { await handle.dispose(); }
   }
+  const cancelled = await ctx.agents.create({ sessionId: 'user-cancelled', agentOptions: { provider: 'fixture', model: 'local' } });
+  try {
+    const { agent } = cancelled;
+    agent.followup(input('cancelled'));
+    await agent.whenIdle();
+    const hostTurn = capturedTurns.get(`${agent.id}:cancelled`);
+    assert.ok(hostTurn);
+    binding.pendingDelivery = { id: 'cancel-send', userMessageId: 'cancelled', interrupted: true, hostTurn };
+    assert.equal(writer.canRecoverInterrupted(agent.id, binding), false);
+    assert.equal(writer.hostTurnCancelled(agent.id, binding), true);
+    assert.equal(await reopen(agent.session), 1);
+    console.log('user-cancelled: rejected recovery and identified active user cancellation, strict restore passed');
+  } finally { delete binding.pendingDelivery; await cancelled.dispose(); }
   const failed = await ctx.agents.create({ sessionId: 'legacy-effort', agentOptions: { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Neon' } });
   try {
     const { agent } = failed;
@@ -146,11 +186,15 @@ try {
     });
     assert.ok(saved.assistantMessageId);
     assert.equal(writer.canRecoverInterrupted(agent.id, binding), true, 'can still confirm the saved answer');
+    const loc = writer.recoveredLocation(agent.id, saved.assistantMessageId);
+    assert.ok(loc);
+    assert.deepEqual(writer.recoveredLocation(agent.id, saved.assistantMessageId, loc), loc);
     assert.equal(requests.length, before + 1);
     assert.equal(agent.model.current().reasoningEffort, 'high');
     assert.equal(await reopen(agent.session), 2);
     console.log('Neon: identified failed effort check after a tool, recovered once with no replay, strict restore passed');
   } finally { delete binding.pendingDelivery; await failed.dispose(); }
+  activeWriter = null;
   writer.dispose();
 
   // Exercise the real claim and pre-step waterfall with a queued question,

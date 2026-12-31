@@ -200,14 +200,14 @@ function attemptMatchesPageTurn(attempt, page, candidate, { checkBaseline = fals
   });
 }
 
-// A stable container identifies an occurrence even when identical questions
-// were asked twice. A provisional ID needs the original predecessor as proof.
-export function findRecoverableReply(pending, page) {
-  if (page?.status || page?.busy || page?.editing || !Array.isArray(page?.turns)) return null;
+// Progress and final recovery use identical occurrence checks. Only the final
+// reader requires a settled, non-empty answer, and it may find an older turn.
+export function findDeliveryTurn(pending, page) {
+  if (page?.status || page?.editing || !Array.isArray(page?.turns)) return null;
   const candidates = page.turns.filter((turn, i) => {
     if (isProvisionalUserId(turn.containerId) || turn.containerId === pending.baselineId) return false;
     if (isProvisionalUserId(pending.containerId)) {
-      const followsBaseline = pending.baselineCount === 0 ? i === 0
+      const followsBaseline = pending.baselineCount === 0 ? (turn.index ?? i) === 0
         : !isProvisionalUserId(pending.baselineId) && page.turns[i - 1]?.containerId === pending.baselineId;
       if (!followsBaseline) return false;
     }
@@ -215,9 +215,16 @@ export function findRecoverableReply(pending, page) {
   });
   if (candidates.length !== 1) return null;
   const [turn] = candidates;
+  if (Number.isInteger(pending.attachmentCount) && pending.attachmentCount !== (turn.userAttachmentCount ?? 0)) return null;
+  return turn;
+}
+
+export function findRecoverableReply(pending, page) {
+  if (page?.busy) return null;
+  const turn = findDeliveryTurn(pending, page);
+  if (!turn) return null;
   if (turn.terminal || turn.recycledText || turn.streaming || turn.incomplete || !turn.assistantText?.trim()) return null;
   if (pending.preToolTextHash && pending.preToolTextHash === digest(turn.assistantText)) return null;
-  if (Number.isInteger(pending.attachmentCount) && pending.attachmentCount !== (turn.userAttachmentCount ?? 0)) return null;
   return turn;
 }
 
@@ -373,6 +380,8 @@ export function createDeliveryJournal({ store, readDsh, flushSession, status, on
     }
     const entry = {
       id: randomUUID(), at: Date.now(), tabId: turn.tab.id, promptHash,
+      ...(turn.hostTurn && { hostTurn: turn.hostTurn }),
+      ...(turn.toolRoute && { toolRoute: turn.toolRoute }),
       mention: turn.mentionName, attachments: Number.isInteger(turn.uploadedCount) ? turn.uploadedCount > 0 : prompt.includes('<dsh-images '),
       attachmentCount: turn.uploadedCount,
       proposedContext: receiptDelta(turn.contextReceipt),
@@ -504,9 +513,11 @@ export function createDeliveryJournal({ store, readDsh, flushSession, status, on
       const localEnd = turn.stoppedWaiting || turn.timedOut;
       const cancelled = turn.webStopped || (!localEnd && turn.signal?.aborted);
       const interrupted = Boolean(cancelled || (!localEnd && turn.disposed));
-      const beforeTool = !cancelled && turn.awaitingPostToolText && turn.lastText && !pending.preToolTextHash;
-      if (interrupted || beforeTool) {
+      const beforeTool = !cancelled && (turn.awaitingPostToolText || turn.pendingToolCalls?.length)
+        && turn.lastText && !pending.preToolTextHash;
+      if (interrupted || beforeTool || turn.stoppedWaiting) {
         store.set(turn.sessionId, { pendingDelivery: { ...pending, ...(interrupted && { interrupted }),
+          ...(turn.stoppedWaiting && { stoppedWaiting: true }),
           ...(cancelled && { cancelled: true }), ...(beforeTool && { preToolTextHash: digest(turn.lastText) }) } });
       }
       status(turn.sessionId, interrupted ? 'interrupted' : 'delivery_unknown');

@@ -8,6 +8,9 @@ import { BRIDGE_VERSION, createSessionMcpHttpServer } from '../mcp-server.js';
 import { PROMPT_FORMAT_VERSION } from '../sync/envelope.js';
 
 const ALIAS_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u;
+const DELIVERY_ROUTE_SEP = '~lmcp~';
+const DELIVERY_ROUTE_TOKEN_RE = /^[0-9a-f]{24}$/;
+const STALE_DELIVERY_ROUTE_ERROR = '该 dsh_session 投递路由标记已失效或不属于当前会话，工具未执行。请使用当前提问对应的 dsh_session。';
 
 const READONLY_DSH_TOOLS = new Set([
   'read',
@@ -116,6 +119,38 @@ function summarizeArgs(args) {
   }
 }
 
+function parseDeliveryRouteSelector(rawTarget) {
+  const raw = typeof rawTarget === 'string' ? rawTarget : '';
+  const lower = raw.toLowerCase();
+  const sepIdx = lower.indexOf(DELIVERY_ROUTE_SEP);
+  if (sepIdx === -1) {
+    return { hasRouteMarker: false, selector: raw, routeToken: '', malformed: false };
+  }
+  // Only accept exact lowercase separator, non-empty base selector without outer whitespace,
+  // and an exact 24-char lowercase hex route token.
+  if (raw.slice(sepIdx, sepIdx + DELIVERY_ROUTE_SEP.length) !== DELIVERY_ROUTE_SEP) {
+    return { hasRouteMarker: true, selector: '', routeToken: '', malformed: true };
+  }
+  const selector = raw.slice(0, sepIdx);
+  const routeToken = raw.slice(sepIdx + DELIVERY_ROUTE_SEP.length);
+  if (!selector || selector !== selector.trim() || !DELIVERY_ROUTE_TOKEN_RE.test(routeToken)) {
+    return { hasRouteMarker: true, selector: '', routeToken: '', malformed: true };
+  }
+  return { hasRouteMarker: true, selector, routeToken, malformed: false };
+}
+
+function routeTokensEqual(expected, actual) {
+  if (typeof expected !== 'string' || typeof actual !== 'string') return false;
+  if (!DELIVERY_ROUTE_TOKEN_RE.test(expected) || !DELIVERY_ROUTE_TOKEN_RE.test(actual)) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected, 'ascii'), Buffer.from(actual, 'ascii'));
+}
+
+function redactRouteToken(text, routeToken) {
+  const msg = String(text ?? '');
+  if (!routeToken) return msg;
+  return msg.split(routeToken).join('[redacted]');
+}
+
 function basenameAny(p) {
   const s = String(p || '').replace(/[\\/]+$/, '');
   if (!s) return '';
@@ -155,7 +190,7 @@ function inferAnnotations(toolDef) {
 }
 
 // Keep the schema stable when sessions change so clients retain per-tool approvals.
-const STATIC_DSH_SESSION_HINT = 'Optional target DSH session alias, short ID, or full session ID. Required when more than one bound session is active; dormant sessions can be woken by their historical alias or ID. Omit only when a single session is active.';
+const STATIC_DSH_SESSION_HINT = 'Use the exact dsh_session from the current DSH prompt, including its delivery suffix. Never reuse an earlier suffix. For direct web requests use the session alias, short ID, or full ID. Omit only when a single session is active.';
 
 function projectDshToolToMcp(toolDef) {
   const rawParams = (toolDef && toolDef.parameters && typeof toolDef.parameters === 'object')
@@ -752,7 +787,18 @@ export function createBridgeRuntime(ctx, config = {}) {
     bumpEpoch();
   }
 
-  function resolveExposedTarget(selector) {
+  function getLiveBinding(sessionId) {
+    if (!bindingStore || typeof bindingStore.get !== 'function') {
+      return { ok: false, binding: null };
+    }
+    try {
+      return { ok: true, binding: bindingStore.get(sessionId) || null };
+    } catch (_) {
+      return { ok: false, binding: null };
+    }
+  }
+
+  function resolveExposedTarget(selector, { wake = true } = {}) {
     const pool = refreshBoundPool();
     const list = pool.callable;
     const active = pool.active;
@@ -842,7 +888,7 @@ export function createBridgeRuntime(ctx, config = {}) {
 
     if (found) {
       // Dormant bound sessions stay callable by name and automatically wake on use.
-      if (found.state === 'dormant') wakeRecord(found);
+      if (wake && found.state === 'dormant') wakeRecord(found);
       return { record: found, list, active, error: null };
     }
 
@@ -923,6 +969,7 @@ export function createBridgeRuntime(ctx, config = {}) {
     executeTool: async (toolName, toolArgs, { signal }) => {
       const argsObj = (toolArgs && typeof toolArgs === 'object' && !Array.isArray(toolArgs)) ? toolArgs : {};
       const rawTarget = typeof argsObj.dsh_session === 'string' ? argsObj.dsh_session.trim() : '';
+      const parsedTarget = parseDeliveryRouteSelector(rawTarget);
 
       if (excludedSet.has(toolName)) {
         return {
@@ -931,15 +978,64 @@ export function createBridgeRuntime(ctx, config = {}) {
         };
       }
 
-      const { record, list, error } = resolveExposedTarget(rawTarget);
-      if (list.length === 0) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: '当前没有已绑定且可用的 DSH 会话。请在 DSH 中选择 Gemini Web 模型并发送一条消息来绑定网页对话；绑定后工具会自动接入，无需手动开关。' }],
-        };
-      }
-      if (error || !record) {
-        return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
+      let record = null;
+      let list = [];
+      let error = null;
+      let matchedDeliveryId;
+      let matchedRouteToken = '';
+      let redactRecentCall = parsedTarget.hasRouteMarker;
+
+      if (parsedTarget.hasRouteMarker) {
+        if (parsedTarget.malformed || !bindingStore || typeof bindingStore.get !== 'function') {
+          return { isError: true, content: [{ type: 'text', text: STALE_DELIVERY_ROUTE_ERROR }] };
+        }
+        const resolved = resolveExposedTarget(parsedTarget.selector, { wake: false });
+        list = resolved.list;
+        if (list.length === 0 || resolved.error || !resolved.record) {
+          return { isError: true, content: [{ type: 'text', text: STALE_DELIVERY_ROUTE_ERROR }] };
+        }
+        const live = getLiveBinding(resolved.record.sessionId);
+        const pending = live.ok && live.binding && typeof live.binding === 'object'
+          ? live.binding.pendingDelivery
+          : null;
+        const validPending = Boolean(
+          pending
+          && typeof pending === 'object'
+          && typeof pending.id === 'string'
+          && pending.id.trim().length > 0
+          && !pending.cancelled
+          && !pending.checkpoint
+          && routeTokensEqual(pending.toolRoute, parsedTarget.routeToken),
+        );
+        if (!validPending) {
+          return { isError: true, content: [{ type: 'text', text: STALE_DELIVERY_ROUTE_ERROR }] };
+        }
+        record = resolved.record;
+        matchedDeliveryId = pending.id;
+        matchedRouteToken = pending.toolRoute;
+        if (record.state === 'dormant') wakeRecord(record);
+      } else {
+        const resolved = resolveExposedTarget(rawTarget);
+        record = resolved.record;
+        list = resolved.list;
+        error = resolved.error;
+        if (list.length === 0) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: '当前没有已绑定且可用的 DSH 会话。请在 DSH 中选择 Gemini Web 模型并发送一条消息来绑定网页对话；绑定后工具会自动接入，无需手动开关。' }],
+          };
+        }
+        if (error || !record) {
+          return { isError: true, content: [{ type: 'text', text: error || 'Target session not found.' }] };
+        }
+        if (bindingStore) {
+          const live = getLiveBinding(record.sessionId);
+          redactRecentCall = Boolean(
+            (record.binding && record.binding.pendingDelivery)
+            || !live.ok
+            || (live.binding && live.binding.pendingDelivery),
+          );
+        }
       }
 
       // Web-side tool use is real activity: refresh lastActiveAt so the session stays awake in the LRU window.
@@ -966,6 +1062,12 @@ export function createBridgeRuntime(ctx, config = {}) {
       } catch (_) { targetHasTool = false; }
 
       if (!targetHasTool) {
+        if (parsedTarget.hasRouteMarker) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `Tool "${toolName}" is not available in DSH session "${record.alias}". 请使用当前提问对应的 dsh_session。` }],
+          };
+        }
         const owners = [];
         for (const s of list) {
           try {
@@ -988,18 +1090,25 @@ export function createBridgeRuntime(ctx, config = {}) {
 
       const callId = `localmcp_${crypto.randomBytes(6).toString('hex')}`;
       const startedAt = Date.now();
-      const argsSummary = summarizeArgs(cleanArgs);
-      const callRecord = {
-        id: callId,
-        sessionId: record.sessionId,
-        sessionAlias: record.alias,
-        tool: toolName,
-        argsSummary,
-        startedAt,
-        durationMs: 0,
-        status: 'running',
-        error: null,
-      };
+      const callRecord = redactRecentCall
+        ? {
+            id: callId,
+            tool: toolName,
+            startedAt,
+            durationMs: 0,
+            status: 'running',
+          }
+        : {
+            id: callId,
+            sessionId: record.sessionId,
+            sessionAlias: record.alias,
+            tool: toolName,
+            argsSummary: summarizeArgs(cleanArgs),
+            startedAt,
+            durationMs: 0,
+            status: 'running',
+            error: null,
+          };
       recordCall(callRecord);
 
       try {
@@ -1013,9 +1122,15 @@ export function createBridgeRuntime(ctx, config = {}) {
           agent: record.agent,
           signal,
         });
-        const rawExecPromise = (ctx.agents && typeof ctx.agents.withInitiator === 'function')
-          ? ctx.agents.withInitiator(record.agent, runExecute)
-          : runExecute();
+        let rawExecPromise;
+        try {
+          const rawResult = (ctx.agents && typeof ctx.agents.withInitiator === 'function')
+            ? ctx.agents.withInitiator(record.agent, runExecute)
+            : runExecute();
+          rawExecPromise = Promise.resolve(rawResult);
+        } catch (syncErr) {
+          rawExecPromise = Promise.reject(syncErr);
+        }
         const replayPromise = rawExecPromise.then(
           (batch) => {
             const first = batch && Array.isArray(batch.results) ? batch.results[0] : null;
@@ -1027,7 +1142,7 @@ export function createBridgeRuntime(ctx, config = {}) {
             };
           },
           (err) => {
-            const msg = (err && err.message) || String(err);
+            const msg = redactRouteToken((err && err.message) || String(err), matchedRouteToken);
             return {
               isError: true,
               error: { message: msg },
@@ -1046,6 +1161,9 @@ export function createBridgeRuntime(ctx, config = {}) {
               toolName,
               args: cleanArgs,
               resultPromise: replayPromise,
+              callId,
+              startedAt,
+              deliveryId: matchedDeliveryId,
             });
           } catch (_) { /* non-fatal replay hook */ }
         }
@@ -1056,12 +1174,19 @@ export function createBridgeRuntime(ctx, config = {}) {
         if (!execResult) {
           callRecord.durationMs = Date.now() - startedAt;
           callRecord.status = 'error';
-          callRecord.error = 'Empty tool batch result';
+          if (!redactRecentCall) callRecord.error = 'Empty tool batch result';
           return { isError: true, content: [{ type: 'text', text: 'DSH tool executor returned no result.' }] };
         }
 
         const attachmentsSvc = getService('attachments');
         const mcpContent = await convertDshBlocksToMcpContent(execResult.content, attachmentsSvc, signal);
+        if (execResult.isError && matchedRouteToken) {
+          for (const block of mcpContent) {
+            if (block && block.type === 'text' && typeof block.text === 'string') {
+              block.text = redactRouteToken(block.text, matchedRouteToken);
+            }
+          }
+        }
 
         // Deferred native CDP image delivery for `read_image`:
         // Gemini Web's MCP client drops inline MCP image blocks, so queue the resolved local file
@@ -1121,16 +1246,18 @@ export function createBridgeRuntime(ctx, config = {}) {
 
         callRecord.durationMs = Date.now() - startedAt;
         callRecord.status = execResult.isError ? 'error' : 'ok';
-        callRecord.error = execResult.isError && execResult.error ? execResult.error.message : null;
+        if (!redactRecentCall) {
+          callRecord.error = execResult.isError && execResult.error ? execResult.error.message : null;
+        }
         return {
           content: mcpContent,
           ...(execResult.isError ? { isError: true } : {}),
         };
       } catch (err) {
-        const msg = (err && err.message) || String(err);
+        const msg = redactRouteToken((err && err.message) || String(err), matchedRouteToken);
         callRecord.durationMs = Date.now() - startedAt;
         callRecord.status = 'error';
-        callRecord.error = msg;
+        if (!redactRecentCall) callRecord.error = msg;
         return {
           isError: true,
           content: [{ type: 'text', text: msg }],

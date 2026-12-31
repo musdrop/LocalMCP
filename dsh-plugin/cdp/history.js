@@ -1,5 +1,5 @@
-import { evalJson, extractGeminiChatId, matchesGeminiAccount, sleep } from './transport.js';
-import { buildReadConversationTurnsScript, buildReadyAndBaselineScript } from './dom-scripts.js';
+import { evalJson, extractGeminiAccountIndex, extractGeminiChatId, matchesGeminiAccount, sleep } from './transport.js';
+import { buildReadConversationTurnsScript, buildReadyAndBaselineScript, buildWatchReplyScript } from './dom-scripts.js';
 import { createHash } from 'node:crypto';
 
 const LOAD_TIMEOUT_MS = 15000;
@@ -117,9 +117,56 @@ export function createHistoryPort({ acquire, occupied, pollIntervalMs, maxWaitMs
     } while (Date.now() < deadline);
     return result({ status: previous ? 'incomplete' : 'web_busy' });
   }
+  async function watchReply(sid, binding, { signal, target } = {}) {
+    signal?.throwIfAborted();
+    const expected = extractGeminiChatId(binding?.chatUrl);
+    if (!expected) return { status: 'tab_navigated' };
+    const expectedAccountIndex = extractGeminiAccountIndex(binding.chatUrl);
+    let handle = target || null;
+    try {
+      if (!handle) {
+        handle = await acquire(binding, signal, { existingOnly: true, watchOnly: true, sid, preflight: false });
+      }
+      signal?.throwIfAborted();
+      if (!handle) return { status: 'tab_not_open' };
+      if (!handle.client && typeof handle.status === 'string' && handle.status) return { status: handle.status };
+      if (!handle.client || handle.created || handle.resumedTab) return { status: 'unavailable' };
+      if (typeof handle.tab?.url === 'string' && handle.tab.url
+          && (extractGeminiChatId(handle.tab.url) !== expected || !matchesGeminiAccount(handle.tab.url, binding.chatUrl))) {
+        return { status: 'tab_navigated' };
+      }
+      if (!target && occupied(handle.tab, sid)) return { status: 'busy' };
+      signal?.throwIfAborted();
+      const page = await evalJson(
+        handle.client,
+        buildWatchReplyScript({ expectedChatId: expected, expectedAccountIndex }),
+        handle.cdpSessionId,
+        { signal, timeoutMs: 2500 },
+      );
+      signal?.throwIfAborted();
+      if (!page || typeof page !== 'object') return { status: 'unavailable' };
+      if (page.status === 'needs_login' || page.needsLogin === true) return { status: 'needs_login' };
+      if (page.status === 'tab_navigated' || extractGeminiChatId(page.href) !== expected || !matchesGeminiAccount(page.href, binding.chatUrl)) {
+        return { status: 'tab_navigated' };
+      }
+      if (page.status === 'editing' || page.editing === true) return { status: 'editing' };
+      if (page.status === 'ambiguous' || page.status === 'duplicate') return { status: page.status };
+      if (page.status === 'unavailable' || page.ready === false) return { status: 'unavailable' };
+      if (!Array.isArray(page.turns) || page.turns.length === 0) return { status: 'incomplete' };
+      return {
+        busy: Boolean(page.busy),
+        turns: page.turns,
+        ...(Number.isSafeInteger(page.activity) && page.activity >= 0 ? { activity: page.activity } : {}),
+      };
+    } finally {
+      if (!target && handle && typeof handle.release === 'function') await handle.release().catch(() => {});
+    }
+  }
   return async function read(sid, binding, { mode, signal, target }) {
+    if (mode === 'watch_reply') return watchReply(sid, binding, { signal, target });
     const wait = mode === 'preflight';
-    let handle = target || await acquire(binding, signal, { existingOnly: !wait, sid, preflight: wait });
+    let handle = target || await acquire(binding, signal, { existingOnly: !wait, sid, preflight: wait,
+      ...(mode === 'recover_reply' && { watchOnly: true }) });
     if (!handle && (mode === 'auto_pull' || mode === 'peek') && managedTabs?.isParked(sid, binding)) return { unchanged: true };
     if (!handle) return { status: 'tab_not_open' };
     const scan = async () => {

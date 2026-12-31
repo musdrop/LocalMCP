@@ -9,6 +9,7 @@ import {
 import { createWebTurnWriter } from '../dsh-plugin/host/web-turn-writer.js';
 import { importHost } from './helpers/import-agent.mjs';
 import { commitCompletedDshTurn, reconcileSyncLedger } from '../dsh-plugin/sync/ledger.js';
+import { buildGeminiOutboundPrompt, stripDshPromptWrappers } from '../dsh-plugin/sync/envelope.js';
 
 const sid = 'reply-qa';
 const href = 'https://gemini.google.com/app/replyqa';
@@ -32,19 +33,20 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
   let typed = '', submitted = '', adapter;
   const fetchImpl = async url => {
     assert.ok(url.endsWith('/json/list'));
-    return { ok: true, json: async () => [{ id: 'tab', type: 'page', url: href, webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/tab' }] };
+    const tab = { id: 'tab', type: 'page', url: href, webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/tab' };
+    return { ok: true, json: async () => state.duplicate ? [tab, { ...tab, id: 'duplicate' }] : [tab] };
   };
   function evaluate(x) {
     const base = { ok: true, href, chatId };
     const last = { lastUserId: `u${state.sends + 1}`, lastUserText: submitted || 'old', lastUserPlainText: submitted || 'old',
       lastUserAttachmentCount: state.lastAttachments || 0, userQueryCount: state.sends + 1 };
-    if (x.includes('ready: inputFound')) return { ...base, ...last, ready: true, readyState: 'complete', busy: !!state.generating, hasDraft: false,
-      responseCount: 1, responseIds: ['u1'], ...state.baselineOverride };
     if (x.includes('const pairNodesInDocOrder')) {
       state.historyReads++;
       state.beforeHistory?.(state.historyReads);
-      return { ...base, turns: state.history, href: state.location || href, busy: false, editing: !!state.editing };
+      return { ...base, turns: state.history, href: state.location || href, busy: !!state.generating, editing: !!state.editing };
     }
+    if (x.includes('ready: inputFound')) return { ...base, ...last, ready: true, readyState: 'complete', busy: !!state.generating, hasDraft: false,
+      responseCount: 1, responseIds: ['u1'], ...state.baselineOverride };
     if (x.includes('openedMenu') && x.includes('alreadyOpen')) {
       state.opens++;
       state.menu = true;
@@ -92,6 +94,7 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
     }
     if (x.includes('const stopSels =')) { state.stops++; return { ...base, clicked: true }; }
     if (x.includes('textMatches') && x.includes("document.execCommand('delete', false)")) state.cleanups++;
+    if (x.includes('textMatches') && state.badMention) return { ...base, ok: false, code: 'MENTION_MISMATCH', error: 'bad connector' };
     if (x.includes('textMatches')) return { ...base, inputFound: true, textMatches: true, mentionTool: 'custom_1', hasDraft: true,
       hasTextDraft: !!typed, hasAttachments: !!state.uploaded, attachmentCount: state.uploaded, uploading: false, textLength: typed.length };
     if (x.includes('scrollIntoView')) return { ...base, hasDraft: false, hasTextDraft: false, hasAttachments: false, attachmentCount: 0 };
@@ -118,7 +121,8 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
   adapter = createGeminiCdpLlmAdapter({ cdpUrl: 'http://127.0.0.1:9222', bindingStore: store,
     getRuntimeSettings: () => state.settings, fetchImpl, WebSocketImpl: Browser, isMainRequest: () => true,
     pollIntervalMs: 2, modelMenuTimeoutMs: 1, onReplyRecovered: writer.appendRecoveredReply,
-    canRecoverInterrupted: writer.canRecoverInterrupted,
+    canRecoverInterrupted: writer.canRecoverInterrupted, hostTurnCancelled: writer.hostTurnCancelled,
+    recoveredLocation: writer.recoveredLocation, captureHostTurn: writer.captureHostTurn,
     getDshConversationTurns: writer.getDshConversationTurns, isSessionBusy: writer.isSessionTurnOpen, ...opts });
   t.after(() => adapter.disposeAllActiveTurns());
   async function run(signal = AbortSignal.timeout(5000), requestMessages = [user]) {
@@ -135,7 +139,7 @@ function createBrowser(t, frames, { tool = false, settings = {}, ...opts } = {})
     return { reason: chunks.at(-1)?.reason, text: chunks.filter(ch => ch.type === 'text-delta').map(ch => ch.text).join(''),
       blocks: chunks.filter(ch => ch.block?.type === 'text').map(ch => ch.block.text) };
   }
-  return { state, run, adapter, store, events, boundary };
+  return { state, run, adapter, store, events, boundary, writer };
 }
 
 function readImage(_, adapter, state) {
@@ -506,11 +510,21 @@ test('the first frame after a tool must be consecutive, grow from the same conta
 });
 
 test('an immediate local stop retains the submission proof before the first reply poll completes', async t => {
-  const h = createBrowser(t, [{ at: 0, callback: (view, adapter) => adapter.stopWaiting(sid, view.id) }]);
+  const h = createBrowser(t, [{ at: 0, callback: (view, adapter) => adapter.stopWaiting(sid, view.id) }], { useDeliveryRoutes: true });
   assert.equal((await h.run()).reason.kind, 'aborted');
   assert.equal(h.adapter.getSyncState(sid).canRecoverReply, true);
   assert.equal(h.store.get(sid).pendingDelivery.containerId, 'u2');
+  assert.equal(h.adapter.getSyncState(sid).detached, undefined);
   assert.equal(h.state.stops, 0);
+  const { syncToken } = h.adapter.getSyncState(sid);
+  const reads = h.state.historyReads;
+  const tool = startBridgeTool(h, 5);
+  await h.adapter.pollInterruptedReply(sid);
+  assert.equal(h.adapter.receiveReply(sid, 'resume_reply', syncToken).ok, false);
+  assert.equal((await h.adapter.syncSessionFromWeb(sid, { mode: 'recover_reply', syncToken })).status, 'reply_pending');
+  assert.equal(h.state.historyReads, reads);
+  await tool.end();
+  assert.equal(h.store.get(sid).toolActivity, undefined);
 });
 
 test('native cancellation still stops the confirmed web generation and cannot publish an in-flight reply', async t => {
@@ -522,6 +536,7 @@ test('native cancellation still stops the confirmed web generation and cannot pu
   assert.equal(out.text, '');
   assert.equal(h.state.stops, 1);
   assert.equal(h.adapter.getSyncState(sid).canRecoverReply, false);
+  assert.equal(h.adapter.getSyncState(sid).detached, undefined);
 });
 
 test('unchanged pre-tool text cannot finish a turn or renew the default ten-minute wait', async t => {
@@ -544,8 +559,8 @@ test('unchanged pre-tool text cannot finish a turn or renew the default ten-minu
   assert.equal(JSON.stringify(h.store.get(sid)).includes(old), false);
 });
 
-async function timedOutBrowser(t) {
-  const h = createBrowser(t, [{ at: 0 }, { at: 900 }, { at: 901 }], { stableMs: 1 });
+async function timedOutBrowser(t, opts) {
+  const h = createBrowser(t, [{ at: 0 }, { at: 900 }, { at: 901 }], { stableMs: 1, ...opts });
   commitCompletedDshTurn(h.store, sid, { chatUrl: href, tabId: 'tab', containerId: 'u1',
     latestUserText: 'old', finalText: 'old response', webTurnIdx: 0, deliveryId: 'old-send', dshPairCount: 0 });
   const out = await h.run();
@@ -558,6 +573,262 @@ async function timedOutBrowser(t) {
   const recover = (opts = {}) => h.adapter.syncSessionFromWeb(sid, { mode: 'recover_reply', syncToken, ...opts });
   return { ...h, binding, recover };
 }
+
+test('connector evidence survives reload and is isolated by account, browser source and mention name', async t => {
+  const { adapter, state, store, run } = createBrowser(t, answer(0), { stableMs: 1 });
+  const reloaded = () => createGeminiCdpLlmAdapter({ cdpUrl: 'http://127.0.0.1:9222', bindingStore: store,
+    getRuntimeSettings: () => state.settings });
+  assert.equal(adapter.connectorStatus(href), 'unknown');
+  state.badMention = true;
+  assert.equal((await run()).reason.failure.code, 'MENTION_MISMATCH');
+  assert.equal(state.sends, 0);
+  assert.equal(reloaded().connectorStatus(href), 'failed');
+  state.badMention = false;
+  assert.equal((await run()).reason.kind, 'stop');
+  assert.equal(state.sends, 1);
+  const next = reloaded();
+  assert.equal(next.connectorStatus(href), 'ok');
+  assert.equal(next.connectorStatus('https://gemini.google.com/u/1/app/other'), 'unknown');
+  for (const settings of [{ cdpUrl: 'http://127.0.0.1:9777' }, { chromeProfileDir: 'changed' }, { mcpMentionName: 'AnotherBridge' }]) {
+    state.settings = settings;
+    assert.equal(next.connectorStatus(href), 'unknown');
+  }
+  state.settings = {};
+  assert.equal(next.connectorStatus(), 'ok');
+  assert.doesNotMatch(JSON.stringify(store.getMeta('connectorChecks')), /LocalMCP|gemini|9222|question/);
+});
+
+function startBridgeTool(h, i, overrides) {
+  let resolve;
+  const resultPromise = new Promise(r => { resolve = r; });
+  const meta = { name: 'pwsh', arguments: { command: 'PRIVATE_INPUT' }, callId: `localmcp_${i.toString(16).padStart(12, '0')}`,
+    deliveryId: h.store.get(sid).pendingDelivery.id, startedAt: Date.now(), resultPromise, ...overrides };
+  const echo = h.adapter.recordExternalToolCall(sid, meta);
+  return { meta, echo, async end(isError = false) {
+    resolve({ isError, content: [{ type: 'text', text: 'PRIVATE_OUTPUT' }], error: { message: 'PRIVATE_ERROR' } });
+    await resultPromise;
+  } };
+}
+
+test('detached receive follows the original web turn, blocks premature recovery and archives only safe missing calls', async t => {
+  const h = await timedOutBrowser(t, { useDeliveryRoutes: true, ensureSessionExposed: () => ({ alias: 'repo' }) });
+  const { state, store, adapter, binding, recover, writer } = h;
+  const pending = binding.pendingDelivery;
+  assert.match(pending.toolRoute, /^[a-f0-9]{24}$/);
+  assert.ok(state.submitted.includes(`dsh_session="repo~lmcp~${pending.toolRoute}"`));
+  assert.equal(stripDshPromptWrappers(state.submitted), 'question');
+  const view = () => adapter.getSyncState(sid);
+  const { syncToken } = view();
+  const details = () => adapter.getCdpActivity(sid, { syncToken });
+  const tick = async (seconds = 2) => { state.seconds += seconds; await adapter.pollInterruptedReply(sid); };
+  const tail = state.history[1];
+  const original = tail.assistantText;
+  const opens = state.opens;
+  state.generating = true;
+  tail.assistantText = 'PRIVATE_DRAFT';
+  await tick();
+  assert.equal(view().detached.phase, 'working');
+  assert.equal(details().replyText, undefined);
+  assert.equal(adapter.receiveReply(sid, 'resume_reply', 'stale').ok, false);
+  assert.equal(adapter.receiveReply(sid, 'resume_reply', syncToken).status, 'reply_receiving');
+  tail.assistantText += ' in progress';
+  await tick();
+  assert.equal(details().replyText, tail.assistantText);
+  assert.equal(adapter.receiveReply(sid, 'pause_reply', syncToken).status, 'reply_paused');
+  assert.equal(details().replyText, undefined);
+  adapter.receiveReply(sid, 'resume_reply', syncToken);
+  const one = startBridgeTool(h, 1);
+  assert.equal(one.echo, null);
+  assert.equal(adapter.recordExternalToolCall(sid, one.meta), null);
+  assert.equal(view().detached.running, 1);
+  assert.equal(view().detached.tool, 'pwsh');
+  const two = startBridgeTool(h, 2, { name: 'read' });
+  const other = startBridgeTool(h, 3, { deliveryId: 'foreign', name: 'foreign' });
+  const unknown = startBridgeTool(h, 4, { deliveryId: undefined, name: 'unattributed' });
+  assert.equal(view().detached.running, 2);
+  assert.equal(view().detached.unverified, 1);
+  assert.equal(view().detached.count, 2);
+  assert.equal(details().calls.length, 2);
+  assert.equal(adapter.getCdpActivity('foreign', { syncToken }).ok, false);
+  assert.equal(adapter.getCdpActivity(sid, { syncToken: 'stale' }).ok, false);
+  await Promise.all([unknown.end(), other.end(), two.end(true)]);
+  state.generating = false;
+  await tick(610);
+  assert.equal(view().detached.phase, 'stalled');
+  assert.equal((await recover()).status, 'reply_pending');
+  await one.end();
+  assert.equal(view().detached.failed, 1);
+  assert.equal(view().detached.phase, 'working');
+  assert.equal((await recover()).status, 'reply_pending');
+  await tick(7);
+  assert.equal((await recover()).status, 'reply_pending', 'text from before the tool is not an answer');
+  tail.assistantText = original;
+  await tick();
+  assert.notEqual(view().detached.phase, 'ready');
+  await tick();
+  assert.equal(view().detached.phase, 'ready');
+  assert.equal(details().replyText, original);
+  assert.equal(state.writes.length, 0);
+  assert.equal((await recover()).status, 'reply_recovered');
+  assert.equal(state.sends, 1);
+  assert.equal(state.opens, opens);
+  assert.equal(state.stops, 0);
+  assert.equal(state.writes.length, 1);
+  assert.deepEqual(state.messages.map(m => m.role), ['user', 'assistant']);
+  assert.equal(view().detached, undefined);
+  assert.equal(details().ok, false);
+  const [record] = view().recoveredTools;
+  assert.equal(record.count, 2);
+  assert.equal(record.failed, 1);
+  assert.equal(h.events[record.seq][1].message.id, record.assistantMessageId);
+  assert.equal(record.turn, 2);
+  const next = createGeminiCdpLlmAdapter({ bindingStore: store, recoveredLocation: writer.recoveredLocation });
+  const restored = next.getCdpActivity(sid, { id: record.id });
+  assert.deepEqual(restored.calls.map(c => [c.name, c.status]), [['pwsh', 'success'], ['read', 'failed']]);
+  assert.ok(restored.calls[0].durationMs >= 610000);
+  assert.equal(next.getCdpActivity(sid, { id: 'another' }).ok, false);
+  assert.equal(next.getCdpActivity('another', { id: record.id }).ok, false);
+  const prompt = buildGeminiOutboundPrompt({ messages: [...state.messages, { ...user, id: 'again' }], sessionId: sid });
+  assert.doesNotMatch(prompt.promptText, /pwsh|lmcp~|localmcp_|PRIVATE_/);
+  assert.doesNotMatch(JSON.stringify([restored, store.get(sid), view()]), /PRIVATE_|foreign|unattributed|now complete/);
+  state.seconds += 31 * 86400;
+  assert.equal(next.getSyncState(sid).recoveredTools, undefined);
+  assert.equal(next.getCdpActivity(sid, { id: record.id }).ok, false);
+});
+
+test('activity cannot cross a changed page, cancellation or stale delivery and a racing tool stops an import', async t => {
+  const h = await timedOutBrowser(t, { useDeliveryRoutes: true });
+  const { adapter, store, binding, state, recover } = h;
+  const { syncToken } = adapter.getSyncState(sid);
+  const activity = () => adapter.getCdpActivity(sid, { syncToken });
+  adapter.receiveReply(sid, 'resume_reply', syncToken);
+  await adapter.pollInterruptedReply(sid);
+  state.seconds++;
+  await adapter.pollInterruptedReply(sid);
+  assert.equal(activity().phase, 'ready');
+  assert.ok(activity().replyText);
+  state.duplicate = true;
+  await adapter.pollInterruptedReply(sid);
+  assert.equal(activity().phase, 'unknown');
+  assert.equal(activity().replyText, undefined);
+  assert.equal((await recover()).status, 'tab_not_open');
+  state.duplicate = false;
+  state.history.push({ userText: 'another', containerId: 'u3', assistantText: 'foreign' });
+  await adapter.pollInterruptedReply(sid);
+  assert.equal(activity().replyText, undefined);
+  const displaced = startBridgeTool(h, 1);
+  assert.equal(activity().calls.length, 0);
+  await displaced.end();
+  state.history.pop();
+  await adapter.pollInterruptedReply(sid);
+  let tool;
+  state.beforeHistory = () => { tool ??= startBridgeTool(h, 2); };
+  assert.equal((await recover()).status, 'reply_pending');
+  assert.equal(state.writes.length, 0);
+  assert.equal(activity().calls[0].status, 'running');
+  const next = createGeminiCdpLlmAdapter({ bindingStore: store });
+  assert.equal(next.getCdpActivity(sid, { syncToken }).calls[0].status, 'unknown');
+  store.set(sid, { pendingDelivery: { ...binding.pendingDelivery, cancelled: true } });
+  assert.equal(activity().ok, false);
+  assert.equal(adapter.receiveReply(sid, 'resume_reply', syncToken).ok, false);
+  store.set(sid, { pendingDelivery: { ...binding.pendingDelivery, id: 'new' } });
+  const after = store.get(sid);
+  await tool.end();
+  assert.deepEqual(store.get(sid), after);
+  assert.equal(activity().ok, false);
+  assert.equal(adapter.getSyncState(sid).detached.count, 0);
+});
+
+test('native cards stay native, while unreported calls survive Host disposal without tool replay', async t => {
+  let first;
+  const h = createBrowser(t, [], { useDeliveryRoutes: true, tool: () => { first = startBridgeTool(h, 10); } });
+  const { adapter, state } = h;
+  const req = { provider: GEMINI_CDP_PROVIDER_ID, model: GEMINI_CDP_MODEL_ID, sessionId: sid, messages: [user], signal: AbortSignal.timeout(5000) };
+  const chunks = await collect(adapter.stream(req));
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
+  assert.ok(chunks.some(c => c.block?.id === first.echo));
+  const second = startBridgeTool(h, 11, { name: 'glob' });
+  await adapter.disposeActiveTurn(sid);
+  const view = () => adapter.getSyncState(sid);
+  assert.equal(view().detached.running, 2);
+  assert.equal(view().detached.count, 1);
+  assert.equal(adapter.consumeReplayResult(second.echo), null);
+  await first.end();
+  adapter.clearSyncState(sid, { keepMonitor: true });
+  assert.equal(view().detached.tool, 'glob');
+  await second.end();
+  assert.equal(view().detached.running, 0);
+  const calls = adapter.getCdpActivity(sid, { syncToken: view().syncToken }).calls;
+  assert.deepEqual(calls.map(c => c.id), [second.meta.callId]);
+  assert.equal(calls[0].status, 'success');
+  assert.equal(state.sends, 1);
+  assert.equal(state.stops, 0);
+});
+
+test('web cancellation is final and a changed preview must survive a second matching read', async t => {
+  const { adapter, state, store, recover } = await timedOutBrowser(t);
+  const { syncToken } = adapter.getSyncState(sid);
+  const read = async () => {
+    state.seconds += 3;
+    await adapter.pollInterruptedReply(sid);
+    return adapter.getCdpActivity(sid, { syncToken });
+  };
+  const tail = state.history[1];
+  state.generating = true;
+  adapter.receiveReply(sid, 'resume_reply', syncToken);
+  assert.equal((await read()).replyText, undefined);
+  tail.assistantText = 'rewrite';
+  assert.equal((await read()).replyText, undefined);
+  assert.equal((await read()).replyText, 'rewrite');
+  state.editing = true;
+  assert.equal((await read()).replyText, undefined);
+  state.editing = false;
+  state.generating = false;
+  tail.terminal = 'stopped';
+  assert.equal((await read()).ok, false);
+  delete tail.terminal;
+  assert.equal((await read()).ok, false);
+  assert.equal(store.get(sid).pendingDelivery.cancelled, true);
+  assert.equal((await recover()).status, 'stale_confirmation');
+  assert.equal(state.writes.length, 0);
+});
+
+test('an automatic monitor can start after the first UI read and stops without a delayed import', async t => {
+  const { adapter, state, binding, store } = await timedOutBrowser(t);
+  const initialReads = state.historyReads;
+  const firstRead = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('missing background read')), 3000);
+    state.beforeHistory = () => { clearTimeout(timer); resolve(); };
+  });
+  const stop = adapter.startReplyMonitor();
+  try {
+    await firstRead;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(adapter.getSyncState(sid).detached.phase, 'checking');
+    assert.equal(state.historyReads, initialReads + 1);
+    assert.equal(state.writes.length, 0);
+    assert.equal(state.sends, 1);
+    assert.deepEqual(store.get(sid), binding);
+  } finally { stop(); }
+});
+
+test('activity storage limits preserve failure totals and never persist calls with unverified origins', async t => {
+  const h = await timedOutBrowser(t, { useDeliveryRoutes: true });
+  const { adapter, store, state } = h;
+  const { syncToken } = adapter.getSyncState(sid);
+  for (let i = 1; i <= 204; i++) await startBridgeTool(h, i).end(i <= 5);
+  const summary = adapter.getSyncState(sid).detached;
+  const details = adapter.getCdpActivity(sid, { syncToken });
+  assert.equal(summary.count, 204);
+  assert.equal(summary.failed, 5);
+  assert.equal(details.calls.length, 200);
+  assert.equal(details.truncated, 4);
+  assert.equal(details.calls[0].status, 'failed');
+  assert.doesNotMatch(JSON.stringify(store.get(sid)), /PRIVATE_/);
+  state.seconds += 31 * 86400;
+  assert.equal(adapter.getSyncState(sid).detached.count, 0);
+  assert.equal(store.get(sid).toolActivity, undefined);
+});
 
 test('a legacy interrupted delivery needs the original failed DSH effort check and tool echo for explicit recovery', async t => {
   const { adapter, store, binding, boundary, events, state } = await timedOutBrowser(t);

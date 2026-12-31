@@ -50,6 +50,7 @@ window.__ModuleLoader__.load({
       ['unbindCdpSession', true],
       ['setAuxRouting', true],
       ['syncCdpSession', true],
+      ['getCdpActivity', true],
       ['updateSettings', true],
     ];
 
@@ -286,6 +287,52 @@ window.__ModuleLoader__.load({
         syncErrStaleConfirmation: '状态已变化，请重新查看后再操作',
         syncErrWaitNotActive: '当前没有可停止的等待',
         syncErrRecoveryUnavailable: '当前没有可找回的回复',
+        syncReplyReceiving: '已开始重新接收网页回复',
+        syncReplyPaused: '已暂停接收，网页内容保留',
+        detachedPhaseWorking: '网页仍在工作',
+        detachedPhaseChecking: '正在检查网页',
+        detachedPhaseReceiving: '正在接收回复',
+        detachedPhaseReady: '回复待找回',
+        detachedPhaseStalled: '网页暂未推进',
+        detachedPhaseUnknown: '网页状态不确定',
+        detachedToolRunningNamed: '正在执行 {tool}',
+        detachedToolRunningOne: '1 个工具执行中',
+        detachedToolsRunningCount: '{count} 个工具执行中',
+        detachedToolsSummaryCount: '{count} 个工具',
+        detachedToolsSummaryFailed: '{count} 个工具 · {failed} 失败',
+        detachedUnverifiedHint: '另有 {count} 项未核实活动',
+        detachedUnverifiedTip: '来源未核实，未计入已验证工具列表',
+        detachedActionResume: '重新接收',
+        detachedActionViewProgress: '查看接收进展',
+        detachedActionPause: '暂停接收',
+        detachedActionDetails: '工具详情',
+        detachedActionPreview: '预览回复',
+        detachedMoreOptions: '更多安全选项',
+        detachedUnknownManualHint: '请先打开网页核对原提问和回复。若网页还在生成或执行工具，请继续等待，避免重复发送。',
+        detachedModalTitleReceiving: '正在接收网页回复',
+        detachedModalTitleDetails: '网页回复与工具进展',
+        detachedModalClose: '关闭',
+        detachedModalCloseHint: '关闭此弹窗不会中断网页端生成。',
+        detachedModalLivePreviewLabel: '实时预览（只读）',
+        detachedModalWaitingText: '正在等待网页输出正文…',
+        detachedModalReadyHint: '网页回复已完成，可找回至当前对话。',
+        detachedModalReadOnlyHint: '网页回复已完成。当前无法确认写入位置，仅供预览。',
+        detachedModalPausedHint: '已暂停接收，当前仅展示最近一次已核对的状态。',
+        detachedModalToolsTitle: '已验证工具调用',
+        detachedModalToolsEmpty: '暂无已验证的工具调用',
+        detachedModalTruncated: '另有 {count} 条较早记录未显示',
+        detachedModalLoading: '正在加载…',
+        detachedActivityLoadFailed: '未能读取网页进展，请稍后重试',
+        detachedCallStatusRunning: '执行中',
+        detachedCallStatusSuccess: '成功',
+        detachedCallStatusFailed: '失败',
+        detachedCallStatusUnknown: '未知',
+        recoveredToolsSlotLabel: '已找回回复的工具记录',
+        recoveredToolsToggleCount: '中断期间的工具调用 · {count} 次',
+        recoveredToolsToggleFailed: '中断期间的工具调用 · {count} 次 · {failed} 次失败',
+        recoveredToolsRegionAria: '已找回回复的工具调用记录',
+        recoveredToolsEmpty: '暂无可展示的工具调用记录',
+        recoveredToolsRetry: '重试',
         modelsCardDescConnected: '已连接调试浏览器 · {count} 个网页模型可用',
         modelsCardDescConnectedCurrent: '已连接调试浏览器 · {count} 个网页模型可用（网页当前：{current}）',
         modelsCardDescNoModels: '已连接调试浏览器 · 点击「刷新模型」获取网页端模型列表',
@@ -706,6 +753,52 @@ window.__ModuleLoader__.load({
         syncErrStaleConfirmation: 'State changed, please refresh and try again',
         syncErrWaitNotActive: 'No active wait to stop',
         syncErrRecoveryUnavailable: 'No recoverable reply right now',
+        syncReplyReceiving: 'Resumed receiving web reply',
+        syncReplyPaused: 'Paused receiving; web chat stays open',
+        detachedPhaseWorking: 'Web still working',
+        detachedPhaseChecking: 'Checking web',
+        detachedPhaseReceiving: 'Receiving reply',
+        detachedPhaseReady: 'Reply ready',
+        detachedPhaseStalled: 'Web stalled',
+        detachedPhaseUnknown: 'Web status uncertain',
+        detachedToolRunningNamed: 'Running {tool}',
+        detachedToolRunningOne: '1 tool running',
+        detachedToolsRunningCount: '{count} tools running',
+        detachedToolsSummaryCount: 'Tool calls · {count}',
+        detachedToolsSummaryFailed: 'Tool calls · {count} · {failed} failed',
+        detachedUnverifiedHint: 'Unverified calls · {count}',
+        detachedUnverifiedTip: 'The source is unverified. These calls are excluded from the log.',
+        detachedActionResume: 'Resume receiving',
+        detachedActionViewProgress: 'View progress',
+        detachedActionPause: 'Pause receiving',
+        detachedActionDetails: 'Tool details',
+        detachedActionPreview: 'Preview reply',
+        detachedMoreOptions: 'More safe options',
+        detachedUnknownManualHint: 'Check the original question and reply in the web chat. If generation or tool calls are still in progress, keep waiting to avoid sending twice.',
+        detachedModalTitleReceiving: 'Receiving web reply',
+        detachedModalTitleDetails: 'Web reply & tool activity',
+        detachedModalClose: 'Close',
+        detachedModalCloseHint: 'Closing this window does not stop generation on the web.',
+        detachedModalLivePreviewLabel: 'Live preview (read-only)',
+        detachedModalWaitingText: 'Waiting for web reply text…',
+        detachedModalReadyHint: 'The web reply is finished and ready to recover into this chat.',
+        detachedModalReadOnlyHint: 'The web reply is complete. Only a preview is available because the insertion point could not be verified.',
+        detachedModalPausedHint: 'Receiving is paused. Showing the last verified snapshot.',
+        detachedModalToolsTitle: 'Verified tool calls',
+        detachedModalToolsEmpty: 'No verified tool calls yet',
+        detachedModalTruncated: 'Earlier records omitted · {count}',
+        detachedModalLoading: 'Loading…',
+        detachedActivityLoadFailed: 'Could not load web activity. Try again later.',
+        detachedCallStatusRunning: 'Running',
+        detachedCallStatusSuccess: 'Succeeded',
+        detachedCallStatusFailed: 'Failed',
+        detachedCallStatusUnknown: 'Unknown',
+        recoveredToolsSlotLabel: 'Recovered reply tool log',
+        recoveredToolsToggleCount: 'Tool calls during interruption · {count}',
+        recoveredToolsToggleFailed: 'Tool calls during interruption · {count} · {failed} failed',
+        recoveredToolsRegionAria: 'Recovered reply tool call records',
+        recoveredToolsEmpty: 'No tool call records available',
+        recoveredToolsRetry: 'Retry',
         modelsCardDescConnected: 'Debug browser connected · {count} web model(s) available',
         modelsCardDescConnectedCurrent: 'Debug browser connected · {count} web model(s) available (web current: {current})',
         modelsCardDescNoModels: 'Debug browser connected · click Refresh models to fetch web models',
@@ -1236,7 +1329,7 @@ window.__ModuleLoader__.load({
     function unwrapRemote(res) {
       if (res && typeof res === 'object' && 'ok' in res) {
         if (!res.ok) throw new Error((res.error && res.error.message) || 'Remote call failed');
-        return res.value;
+        return 'value' in res ? res.value : res;
       }
       return res;
     }
@@ -1682,6 +1775,141 @@ window.__ModuleLoader__.load({
       return `${mins}:${pad2(secs)}`;
     }
 
+    const DETACHED_PHASES = new Set(['working', 'checking', 'ready', 'unknown', 'stalled']);
+    const ACTIVITY_CALL_STATUSES = new Set(['running', 'success', 'failed', 'unknown']);
+    const DETACHED_CALL_STATUS_KEYS = Object.freeze({
+      running: 'detachedCallStatusRunning',
+      success: 'detachedCallStatusSuccess',
+      failed: 'detachedCallStatusFailed',
+      unknown: 'detachedCallStatusUnknown',
+    });
+
+    function toNonNegInt(val) {
+      const n = Number(val);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    }
+
+    function normalizeDetached(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      const rawPhase = typeof raw.phase === 'string' ? raw.phase.trim() : '';
+      const phase = DETACHED_PHASES.has(rawPhase) ? rawPhase : 'unknown';
+      return {
+        phase,
+        receiving: Boolean(raw.receiving),
+        running: toNonNegInt(raw.running),
+        tool: typeof raw.tool === 'string' ? raw.tool.trim() : '',
+        count: toNonNegInt(raw.count),
+        failed: toNonNegInt(raw.failed),
+        unverified: toNonNegInt(raw.unverified),
+      };
+    }
+
+    function selectRecoveredTools(state, sessionId, seq) {
+      const records = state?.cdp?.bindings?.[sessionId]?.recoveredTools;
+      if (!Array.isArray(records) || !Number.isInteger(seq) || seq < 0) return null;
+      const record = records.find(r => r?.seq === seq);
+      if (typeof record?.id !== 'string' || !record.id.trim() || !toNonNegInt(record.count)) return null;
+      return { id: record.id, count: toNonNegInt(record.count), failed: toNonNegInt(record.failed) };
+    }
+
+    function normalizeCdpActivity(raw) {
+      if (!raw || typeof raw !== 'object' || raw.ok === false) return null;
+      const rawPhase = typeof raw.phase === 'string' ? raw.phase.trim() : '';
+      const phase = DETACHED_PHASES.has(rawPhase) ? rawPhase : 'unknown';
+      const receiving = Boolean(raw.receiving);
+      const rawCalls = Array.isArray(raw.calls) ? raw.calls : [];
+      const calls = [];
+      for (let i = 0; i < rawCalls.length; i += 1) {
+        const c = rawCalls[i];
+        if (!c || typeof c !== 'object') continue;
+        const statusRaw = typeof c.status === 'string' ? c.status.trim() : '';
+        const startedAt = Number(c.startedAt);
+        const dur = c.durationMs !== undefined && c.durationMs !== null ? Number(c.durationMs) : NaN;
+        calls.push({
+          id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : `call-${i}`,
+          name: typeof c.name === 'string' && c.name.trim() ? c.name.trim() : 'tool',
+          status: ACTIVITY_CALL_STATUSES.has(statusRaw) ? statusRaw : 'unknown',
+          startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : 0,
+          durationMs: Number.isFinite(dur) && dur >= 0 ? dur : null,
+          _idx: i,
+        });
+      }
+      calls.sort((a, b) => {
+        if (a.startedAt && b.startedAt && a.startedAt !== b.startedAt) return a.startedAt - b.startedAt;
+        if (a.startedAt && !b.startedAt) return -1;
+        if (!a.startedAt && b.startedAt) return 1;
+        return a._idx - b._idx;
+      });
+      return {
+        phase,
+        receiving,
+        replyText: receiving && typeof raw.replyText === 'string' ? raw.replyText : '',
+        calls: calls.map(({ _idx, ...rest }) => rest),
+        truncated: toNonNegInt(raw.truncated),
+        unverified: toNonNegInt(raw.unverified),
+      };
+    }
+
+    function formatDetachedDuration(durationMs) {
+      const ms = Number(durationMs);
+      if (!Number.isFinite(ms) || ms < 0) return '';
+      if (ms < 1000) return `${Math.round(ms)}ms`;
+      if (ms < 60000) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+      const mins = Math.floor(ms / 60000);
+      const secs = Math.floor((ms % 60000) / 1000);
+      return `${mins}m ${secs}s`;
+    }
+
+    function formatActivityTime(ts) {
+      const ms = parseTimestampMs(ts);
+      if (!ms) return '';
+      const d = new Date(ms);
+      return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    }
+
+    function isAnyBindingDetachedActive(cdpInfo) {
+      if (!cdpInfo || !cdpInfo.bindings || typeof cdpInfo.bindings !== 'object') return false;
+      for (const b of Object.values(cdpInfo.bindings)) {
+        const d = normalizeDetached(b && b.detached);
+        if (d && (d.phase === 'working' || d.phase === 'checking')) return true;
+      }
+      return false;
+    }
+
+    function getDetachedPhaseVisual(detached) {
+      if (!detached) return { dotCls: 'lmcp-dot', headerDotCls: 'lmcp-header-dot', stripCls: 'info-strip', headerKey: 'detachedPhaseWorking', isAlert: false };
+      if (detached.phase === 'ready') return { dotCls: 'lmcp-dot ok', headerDotCls: 'lmcp-header-dot accent', stripCls: 'info-strip', headerKey: 'detachedPhaseReady', isAlert: false };
+      if (detached.phase === 'stalled' || detached.phase === 'unknown') {
+        return { dotCls: 'lmcp-dot warn', headerDotCls: 'lmcp-header-dot warn', stripCls: 'warn-strip', headerKey: detached.phase === 'stalled' ? 'detachedPhaseStalled' : 'detachedPhaseUnknown', isAlert: true };
+      }
+      if (detached.phase === 'checking') return { dotCls: 'lmcp-dot pulse', headerDotCls: 'lmcp-header-dot busy', stripCls: 'info-strip', headerKey: 'detachedPhaseChecking', isAlert: false };
+      return { dotCls: 'lmcp-dot pulse', headerDotCls: 'lmcp-header-dot busy', stripCls: 'info-strip', headerKey: detached.receiving ? 'detachedPhaseReceiving' : 'detachedPhaseWorking', isAlert: false };
+    }
+
+    function buildDetachedSummaryText(detached, t) {
+      if (!detached) return '';
+      let prefix = t('detachedPhaseUnknown');
+      if (detached.phase === 'ready') prefix = t('detachedPhaseReady');
+      else if (detached.phase === 'checking') prefix = t('detachedPhaseChecking');
+      else if (detached.phase === 'stalled') prefix = t('detachedPhaseStalled');
+      else if (detached.phase === 'working') {
+        prefix = t(detached.receiving ? 'detachedPhaseReceiving' : 'detachedPhaseWorking');
+      }
+      let toolPart = '';
+      if (detached.running > 1) {
+        toolPart = t('detachedToolsRunningCount', { count: detached.running });
+      } else if (detached.running === 1 && detached.tool) {
+        toolPart = t('detachedToolRunningNamed', { tool: detached.tool });
+      } else if (detached.running === 1) {
+        toolPart = t('detachedToolRunningOne');
+      } else if (detached.count > 0 && detached.failed > 0) {
+        toolPart = t('detachedToolsSummaryFailed', { count: detached.count, failed: detached.failed });
+      } else if (detached.count > 0) {
+        toolPart = t('detachedToolsSummaryCount', { count: detached.count });
+      }
+      return toolPart ? `${prefix} · ${toolPart}` : prefix;
+    }
+
     function isAnyBindingWaiting(cdpInfo) {
       if (!cdpInfo || !cdpInfo.bindings || typeof cdpInfo.bindings !== 'object') return false;
       for (const b of Object.values(cdpInfo.bindings)) {
@@ -1784,6 +2012,12 @@ window.__ModuleLoader__.load({
           }
           if (st === 'reply_pending') {
             return { msg: t('syncReplyPending'), tone: 'info' };
+          }
+          if (st === 'reply_receiving' && action.ok !== false) {
+            return { msg: t('syncReplyReceiving'), tone: 'info' };
+          }
+          if (st === 'reply_paused' && action.ok !== false) {
+            return { msg: t('syncReplyPaused'), tone: 'info' };
           }
           if (st === 'followup_armed' && action.ok !== false) {
             return { msg: t('followupArmedNotice'), tone: 'info' };
@@ -3093,6 +3327,47 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-primary);
   user-select: text;
 }
+.lmcp-detached-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; min-height: 36px; padding: 6px 10px 6px 12px; }
+.lmcp-detached-row.in-callout { padding: 0; min-height: 0; }
+.lmcp-detached-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }
+.lmcp-detached-text { color: var(--dsw-alias-label-primary); font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.lmcp-detached-text { text-align: start; padding: 3px 0; border: 0; background: none; font-family: inherit; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+button.lmcp-detached-text:hover { color: var(--dsw-alias-brand-primary); text-decoration-style: solid; }
+button.lmcp-detached-text:focus-visible, .lmcp-turn-tools-toggle:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+.lmcp-detached-unverified { flex: none; display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; border: 1px dashed var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 1.4; white-space: nowrap; }
+.lmcp-detached-more { margin-top: 4px; border-top: 1px solid var(--dsw-alias-border-l1); padding-top: 6px; }
+.lmcp-detached-more-summary { cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 11.5px; line-height: 1.4; user-select: none; }
+.lmcp-detached-more-body { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.lmcp-modal-backdrop { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; padding: 16px; background: color-mix(in srgb, var(--dsw-alias-bg-base) 52%, transparent); }
+.lmcp-modal-dialog { display: flex; flex-direction: column; width: min(640px, calc(100vw - 24px)); max-height: min(82vh, 680px); border-radius: 12px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-overlay); color: var(--dsw-alias-label-primary); overflow: hidden; outline: none; }
+.lmcp-modal-head, .lmcp-modal-foot { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: var(--dsw-alias-bg-layer-1); }
+.lmcp-modal-head { justify-content: space-between; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.lmcp-modal-foot { justify-content: flex-end; flex-wrap: wrap; border-top: 1px solid var(--dsw-alias-border-l1); }
+.lmcp-modal-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.lmcp-modal-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lmcp-modal-body { display: flex; flex-direction: column; gap: 12px; padding: 14px; overflow-y: auto; min-height: 0; }
+.lmcp-modal-section { display: flex; flex-direction: column; gap: 6px; }
+.lmcp-modal-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.lmcp-modal-section-title { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.lmcp-modal-hint { font-size: 11.5px; color: var(--dsw-alias-label-secondary); line-height: 1.45; }
+.lmcp-modal-preview-text { margin: 0; padding: 10px 12px; max-height: 280px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); font-family: inherit; font-size: 12.5px; line-height: 1.55; color: var(--dsw-alias-label-primary); user-select: text; }
+.lmcp-modal-banner { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); font-size: 12px; color: var(--dsw-alias-label-primary); }
+.lmcp-modal-banner.warn { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 40%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-warn-primary); }
+.lmcp-modal-banner.err { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, var(--dsw-alias-bg-layer-1)); color: var(--dsw-alias-state-error-primary); }
+.lmcp-modal-banner.ok { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 38%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, var(--dsw-alias-bg-layer-1)); }
+.lmcp-activity-list { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.lmcp-activity-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 7px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); font-size: 12px; min-width: 0; }
+.lmcp-activity-item-main { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1 1 auto; }
+.lmcp-activity-name { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--dsw-alias-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lmcp-activity-meta { display: flex; align-items: center; gap: 8px; flex: none; color: var(--dsw-alias-label-secondary); font-size: 11px; white-space: nowrap; }
+.lmcp-activity-status { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; font-size: 11px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); }
+.lmcp-activity-status.running { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 36%, transparent); background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent); color: var(--dsw-alias-brand-primary); }
+.lmcp-activity-status.success { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 36%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent); color: var(--dsw-alias-state-success-primary); }
+.lmcp-activity-status.failed { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 38%, transparent); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); color: var(--dsw-alias-state-error-primary); }
+.lmcp-turn-tools { margin: 4px 0 6px; display: flex; flex-direction: column; gap: 6px; }
+.lmcp-turn-tools-toggle { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); border-radius: 8px; padding: 2px 9px; font-family: inherit; font-size: 11.5px; line-height: 1.5; cursor: pointer; }
+@media (hover: hover) { .lmcp-turn-tools-toggle:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); } }
+.lmcp-turn-tools-panel { max-height: min(45vh, 420px); overflow: auto; overscroll-behavior: contain; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); }
 .lmcp-config-page {
   display: flex;
   flex-direction: column;
@@ -3268,11 +3543,23 @@ window.__ModuleLoader__.load({
 @media (max-width: 520px) {
   .lmcp-dock-bar,
   .lmcp-chat-actions,
-  .lmcp-diverge-actions {
+  .lmcp-diverge-actions,
+  .lmcp-detached-row {
     flex-wrap: wrap;
   }
   .lmcp-dock-right {
     flex-wrap: wrap;
+  }
+  .lmcp-detached-text {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .lmcp-activity-item {
+    flex-wrap: wrap;
+  }
+  .lmcp-modal-dialog {
+    width: calc(100vw - 16px);
+    max-height: calc(100vh - 24px);
   }
   .lmcp-sync-callout {
     padding: 8px;
@@ -3385,6 +3672,7 @@ window.__ModuleLoader__.load({
           let nextSubId = 1;
           let disposed = false;
           const subscribers = new Map(); // id -> { tier, listener }
+          const passiveListeners = new Set(); // listener (no extra getState/timer)
 
           const isDocHidden = () => (typeof document !== 'undefined' && Boolean(document.hidden));
 
@@ -3394,7 +3682,7 @@ window.__ModuleLoader__.load({
             const browserBusy = Boolean(cdp && cdp.browserStatus === 'busy');
             const profileMigrationStatus = cdp && cdp.profileMigration && cdp.profileMigration.status;
             const profileMigrating = profileMigrationStatus === 'pending' || profileMigrationStatus === 'moving';
-            if (browserBusy || profileMigrating || isAnyBindingSyncTransient(cdp) || isAnyBindingWaiting(cdp)) return 2500;
+            if (browserBusy || profileMigrating || isAnyBindingSyncTransient(cdp) || isAnyBindingWaiting(cdp) || isAnyBindingDetachedActive(cdp)) return 2500;
             let hasFast = false;
             let hasNormal = false;
             for (const sub of subscribers.values()) {
@@ -3428,6 +3716,9 @@ window.__ModuleLoader__.load({
             currentState = next;
             for (const sub of subscribers.values()) {
               try { sub.listener(next); } catch (_) {}
+            }
+            for (const listener of passiveListeners) {
+              try { listener(next); } catch (_) {}
             }
             schedule();
           };
@@ -3469,6 +3760,16 @@ window.__ModuleLoader__.load({
             };
           };
 
+          const subscribePassive = (listener) => {
+            passiveListeners.add(listener);
+            if (currentState !== null) {
+              try { listener(currentState); } catch (_) {}
+            }
+            return () => {
+              passiveListeners.delete(listener);
+            };
+          };
+
           const setTier = (id, tier) => {
             const sub = subscribers.get(id);
             if (!sub || sub.tier === tier) return;
@@ -3498,6 +3799,7 @@ window.__ModuleLoader__.load({
             disposed = true;
             clearTimer();
             subscribers.clear();
+            passiveListeners.clear();
           };
 
           return {
@@ -3505,6 +3807,7 @@ window.__ModuleLoader__.load({
             publish,
             refresh,
             subscribe,
+            subscribePassive,
             setTier,
             setPausedForPluginChange,
             handleVisibilityChange,
@@ -3696,7 +3999,7 @@ window.__ModuleLoader__.load({
               if (res && typeof res === 'object' && Array.isArray(res.exposedSessions)) {
                 // Recovery text belongs only to the requesting dock. Keep it
                 // out of the shared state broadcast to every mounted session.
-                if (res.cdpAction?.status === 'reply_preview') {
+                if (res.cdpAction?.status === 'reply_preview' || typeof res.cdpAction?.replyText === 'string') {
                   const { cdpAction, ...snapshot } = res;
                   publishBridgeState(snapshot);
                 } else publishBridgeState(res);
@@ -4748,6 +5051,7 @@ window.__ModuleLoader__.load({
           const rawSyncMessage = (myBinding && typeof myBinding.syncMessage === 'string') ? myBinding.syncMessage : '';
           const divergenceInfo = (myBinding && myBinding.divergence) || null;
           const responseWait = normalizeResponseWait(myBinding && myBinding.responseWait);
+          const detached = normalizeDetached(myBinding && myBinding.detached);
           const canRecoverReply = Boolean(myBinding && myBinding.canRecoverReply);
           const failedFollowup = normalizeFailedFollowup(myBinding && myBinding.failedFollowup);
           const rtSettings = (cdpInfo && cdpInfo.runtimeSettings && typeof cdpInfo.runtimeSettings === 'object')
@@ -4756,7 +5060,12 @@ window.__ModuleLoader__.load({
           const mentionName = (typeof rtSettings.mcpMentionName === 'string' && rtSettings.mcpMentionName.trim())
             ? rtSettings.mcpMentionName.trim()
             : 'LocalMCP';
-          const connectorStatus = normalizeConnectorStatus(cdpInfo && cdpInfo.connectorStatus);
+          const connectorStatus = normalizeConnectorStatus(
+            myBinding?.connectorStatus !== undefined && myBinding?.connectorStatus !== null
+              ? myBinding.connectorStatus
+              : (cdpInfo && cdpInfo.connectorStatus)
+          );
+          const hasAnyBinding = Boolean(cdpInfo && cdpInfo.bindings && Object.values(cdpInfo.bindings).some((b) => b && b.chatUrl));
           const pendingImageCount = (cdpInfo && cdpInfo.pendingImageCounts && currentSessionId)
             ? Number(cdpInfo.pendingImageCounts[currentSessionId] || 0)
             : 0;
@@ -4788,10 +5097,12 @@ window.__ModuleLoader__.load({
             isDivergedHere,
             divergenceInfo,
             responseWait,
+            detached,
             canRecoverReply,
             failedFollowup,
             mentionName,
             connectorStatus,
+            hasAnyBinding,
             pendingImageCount,
           };
         }
@@ -4814,6 +5125,10 @@ window.__ModuleLoader__.load({
           if (info.syncStatus === 'unavailable') {
             dotCls = 'lmcp-header-dot err';
             statusText = t('headerSyncUnavailable');
+          } else if (info.detached) {
+            const dv = getDetachedPhaseVisual(info.detached);
+            dotCls = dv.headerDotCls;
+            statusText = t(dv.headerKey);
           } else if (info.isSyncAttention) {
             dotCls = 'lmcp-header-dot warn';
             statusText = t((info.syncMeta && info.syncMeta.headerKey) || 'headerDivergedStatus');
@@ -4865,6 +5180,647 @@ window.__ModuleLoader__.load({
         function BridgeHeaderToggle(props) {
           return h(PortalContext.Provider, { value: props && props.useDocumentPortal },
             h(BridgeHeaderToggleInner, props)
+          );
+        }
+
+        function renderPortalNode(useDocPortal, node) {
+          if (!node) return null;
+          const Portal = typeof useDocPortal === 'function' ? useDocPortal() : null;
+          if (Portal) return h(Portal, null, node);
+          if (ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined' && document.body) {
+            return ReactDOM.createPortal(node, document.body);
+          }
+          return node;
+        }
+
+        function ActivityCallList({ calls, truncated = 0, t }) {
+          if (!Array.isArray(calls) || calls.length === 0) {
+            return h('div', { className: 'lmcp-modal-hint' }, t('detachedModalToolsEmpty'));
+          }
+          return h(React.Fragment, null,
+            h('ul', { className: 'lmcp-activity-list' },
+              calls.map((call) => {
+                const statusKey = DETACHED_CALL_STATUS_KEYS[call.status] || 'detachedCallStatusUnknown';
+                const dotTone = call.status === 'running'
+                  ? 'pulse'
+                  : (call.status === 'success' ? 'ok' : (call.status === 'failed' ? 'err' : ''));
+                const timeStr = call.startedAt ? formatActivityTime(call.startedAt) : '';
+                const durStr = call.durationMs !== null ? formatDetachedDuration(call.durationMs) : '';
+                return h('li', { key: call.id, className: 'lmcp-activity-item', 'data-call-status': call.status },
+                  h('div', { className: 'lmcp-activity-item-main' },
+                    h('span', { className: `lmcp-dot ${dotTone}`, 'aria-hidden': true }),
+                    h('span', { className: 'lmcp-activity-name', title: call.name }, call.name)
+                  ),
+                  h('div', { className: 'lmcp-activity-meta' },
+                    h('span', { className: `lmcp-activity-status ${call.status}` }, t(statusKey)),
+                    timeStr ? h('span', null, timeStr) : null,
+                    durStr ? h('span', null, durStr) : null
+                  )
+                );
+              })
+            ),
+            truncated > 0
+              ? h('div', { className: 'lmcp-modal-hint' }, t('detachedModalTruncated', { count: truncated }))
+              : null
+          );
+        }
+
+        function DetachedStatusRow({
+          detached,
+          canRecoverHere,
+          canResumeHere,
+          isBoundHere,
+          syncDisabled,
+          busy,
+          t,
+          inCallout = false,
+          onResume,
+          onViewProgress,
+          onViewDetails,
+          onRecover,
+          onOpenWeb,
+          onRecheck,
+          onInspect,
+          showInspect = false,
+        }) {
+          if (!detached) return null;
+          const visual = getDetachedPhaseVisual(detached);
+          const summaryText = buildDetachedSummaryText(detached, t);
+          const unverifiedCount = detached.unverified || 0;
+          const unverifiedNode = unverifiedCount > 0
+            ? h('span', {
+                className: 'lmcp-detached-unverified',
+                title: t('detachedUnverifiedTip'),
+                'data-detached-unverified': String(unverifiedCount),
+              }, t('detachedUnverifiedHint', { count: unverifiedCount }))
+            : null;
+
+          const openWebAction = isBoundHere
+            ? h('button', {
+                className: 'lmcp-btn',
+                type: 'button',
+                disabled: busy,
+                onClick: onOpenWeb,
+              }, t('syncActionOpenWeb'))
+            : null;
+
+          let actions = null;
+          if (detached.phase === 'ready') {
+            actions = h(React.Fragment, null,
+              canRecoverHere || (canResumeHere && !detached.receiving)
+                ? h('button', {
+                    className: 'lmcp-btn primary',
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: canRecoverHere ? onRecover : onResume,
+                  }, t(canRecoverHere ? 'syncActionRecoverReply' : 'detachedActionPreview'))
+                : null,
+              detached.receiving
+                ? h('button', {
+                    className: canRecoverHere ? 'lmcp-btn ghost' : 'lmcp-btn',
+                    type: 'button',
+                    onClick: onViewProgress,
+                  }, t('detachedActionViewProgress'))
+                : null,
+              openWebAction
+            );
+          } else if (detached.phase === 'unknown') {
+            actions = h(React.Fragment, null,
+              canRecoverHere
+                ? h('button', {
+                    className: 'lmcp-btn primary',
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: onRecover,
+                  }, t('syncActionRecoverReply'))
+                : null,
+              isBoundHere
+                ? h('button', {
+                    className: canRecoverHere ? 'lmcp-btn' : 'lmcp-btn primary',
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: onRecheck,
+                  }, t('syncActionRecheck'))
+                : null,
+              openWebAction,
+              showInspect
+                ? h('button', {
+                    className: 'lmcp-btn ghost',
+                    type: 'button',
+                    onClick: onInspect,
+                  }, t('syncActionInspect'))
+                : null
+            );
+          } else {
+            // working | checking | stalled
+            const primaryAction = detached.receiving
+              ? h('button', {
+                  className: 'lmcp-btn primary',
+                  type: 'button',
+                  onClick: onViewProgress,
+                }, t('detachedActionViewProgress'))
+              : (canResumeHere
+                  ? h('button', {
+                      className: 'lmcp-btn primary',
+                      type: 'button',
+                      disabled: syncDisabled,
+                      onClick: onResume,
+                    }, t('detachedActionResume'))
+                  : (isBoundHere
+                      ? h('button', {
+                          className: 'lmcp-btn primary',
+                          type: 'button',
+                          disabled: syncDisabled,
+                          onClick: onRecheck,
+                        }, t('syncActionRecheck'))
+                      : null));
+            actions = h(React.Fragment, null, primaryAction, openWebAction);
+          }
+
+          return h('div', {
+            className: `lmcp-detached-row${inCallout ? ' in-callout' : ''}`,
+            role: visual.isAlert ? 'alert' : 'status',
+            'aria-live': 'polite',
+            'data-detached-phase': detached.phase,
+            'data-detached-receiving': detached.receiving ? 'true' : 'false',
+          },
+            h('div', { className: 'lmcp-detached-left' },
+              h('span', { className: visual.dotCls, 'aria-hidden': true }),
+              canResumeHere && (detached.count || detached.running || detached.receiving || unverifiedCount)
+                ? h('button', { type: 'button', className: 'lmcp-detached-text', 'aria-haspopup': 'dialog',
+                    title: `${summaryText} · ${t(detached.receiving ? 'detachedActionViewProgress' : 'detachedActionDetails')}`,
+                    onClick: detached.receiving ? onViewProgress : onViewDetails }, summaryText)
+                : h('span', { className: 'lmcp-detached-text', title: summaryText }, summaryText),
+              unverifiedNode
+            ),
+            h('div', { className: 'lmcp-dock-right' }, actions)
+          );
+        }
+
+        function ActivityPreviewModal({
+          modal,
+          detached,
+          canRecoverHere,
+          syncDisabled,
+          busy,
+          t,
+          lang,
+          replyPreviewNode,
+          onClose,
+          onPause,
+          onResume,
+          onRecover,
+          onOpenWeb,
+          onRefreshState,
+        }) {
+          const useDocPortal = useContext(PortalContext);
+          const open = Boolean(modal && modal.open);
+          const sessionId = modal ? modal.sessionId : '';
+          const bindingKey = modal ? modal.bindingKey : '';
+          const syncToken = modal ? modal.syncToken : '';
+          const live = Boolean(modal && modal.live);
+          const openerEl = modal ? modal.openerEl : null;
+
+          const [activity, setActivity] = useState(null);
+          const [loading, setLoading] = useState(false);
+          const [error, setError] = useState('');
+          const dialogRef = useRef(null);
+          const closeBtnRef = useRef(null);
+          const pollEpochRef = useRef(0);
+          const prevSnapshotRef = useRef(null);
+          const openerRef = useRef(null);
+          const titleId = `lmcp-activity-modal-title-${sessionId || 's'}`;
+
+          // Reset snapshot when target session/binding/token changes
+          const modalTargetKey = `${sessionId}::${bindingKey}::${syncToken}`;
+          const prevTargetKeyRef = useRef(modalTargetKey);
+          useEffect(() => {
+            if (prevTargetKeyRef.current !== modalTargetKey) {
+              prevTargetKeyRef.current = modalTargetKey;
+              setActivity(null);
+              setError('');
+              prevSnapshotRef.current = null;
+            }
+          }, [modalTargetKey]);
+
+          // Focus entry & restoration + Escape / Tab trap
+          useEffect(() => {
+            if (!open) return undefined;
+            const activeEl = (typeof document !== 'undefined' && document.activeElement) ? document.activeElement : null;
+            openerRef.current = openerEl || activeEl;
+            const targetFocus = closeBtnRef.current || dialogRef.current;
+            if (targetFocus && typeof targetFocus.focus === 'function') {
+              try { targetFocus.focus(); } catch (_) {}
+            }
+
+            const onKeyDown = (e) => {
+              if (!e) return;
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+                return;
+              }
+              if (e.key === 'Tab' && dialogRef.current && typeof dialogRef.current.querySelectorAll === 'function') {
+                const focusables = Array.from(dialogRef.current.querySelectorAll(
+                  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+                ));
+                if (focusables.length === 0) return;
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                const cur = typeof document !== 'undefined' ? document.activeElement : null;
+                if (e.shiftKey && cur === first) {
+                  e.preventDefault();
+                  if (typeof last.focus === 'function') last.focus();
+                } else if (!e.shiftKey && cur === last) {
+                  e.preventDefault();
+                  if (typeof first.focus === 'function') first.focus();
+                }
+              }
+            };
+
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+              window.addEventListener('keydown', onKeyDown, true);
+            }
+            return () => {
+              if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+                window.removeEventListener('keydown', onKeyDown, true);
+              }
+              const toRestore = openerRef.current;
+              openerRef.current = null;
+              if (toRestore && typeof toRestore.focus === 'function') {
+                try { toRestore.focus(); } catch (_) {}
+              }
+            };
+          }, [open, onClose, openerEl]);
+
+          // Details follow tool transitions without opting into reply text.
+          const toolKey = detached ? [detached.phase, detached.running, detached.count, detached.failed].join('/') : '';
+          useEffect(() => {
+            if (!open || !sessionId || !syncToken) return undefined;
+            let active = true;
+            let timerId = null;
+            let inFlight = false;
+            const myEpoch = ++pollEpochRef.current;
+
+            const clearPoll = () => {
+              if (timerId !== null) {
+                clearTimeout(timerId);
+                timerId = null;
+              }
+            };
+
+            const scheduleNext = () => {
+              clearPoll();
+              if (!active || !live) return;
+              if (typeof document !== 'undefined' && document.hidden) return;
+              timerId = setTimeout(() => {
+                timerId = null;
+                fetchOnce();
+              }, 1500);
+            };
+
+            const fetchOnce = async () => {
+              if (!active || inFlight) return;
+              if (typeof document !== 'undefined' && document.hidden) return;
+              const face = readFace(ctx);
+              if (!face || typeof face.getCdpActivity !== 'function') {
+                if (active && pollEpochRef.current === myEpoch) setError(t('bridgeNotReady'));
+                return;
+              }
+              inFlight = true;
+              setLoading(true);
+              try {
+                const raw = unwrapRemote(await face.getCdpActivity({ sessionId, syncToken }));
+                if (!active || pollEpochRef.current !== myEpoch) return;
+                const normalized = normalizeCdpActivity(raw);
+                if (!normalized) {
+                  setActivity(null);
+                  setError(t('detachedActivityLoadFailed'));
+                  return;
+                }
+                const prev = prevSnapshotRef.current;
+                prevSnapshotRef.current = normalized;
+                setError('');
+                setActivity(normalized);
+                if (normalized.phase === 'ready' && prev?.phase !== 'ready') {
+                  if (typeof onRefreshState === 'function') onRefreshState();
+                }
+                if (normalized.phase !== 'ready' && normalized.receiving) scheduleNext();
+              } catch (err) {
+                if (!active || pollEpochRef.current !== myEpoch) return;
+                const errKey = resolveSyncErrorKey(err && err.code)
+                  || resolveSyncErrorKey(err && err.message ? String(err.message) : '');
+                const safeErr = errKey
+                  ? t(errKey)
+                  : pickLocalizedSyncMessage(err && err.message ? String(err.message) : '', lang);
+                setActivity(null);
+                setError(safeErr || t('detachedActivityLoadFailed'));
+                scheduleNext();
+              } finally {
+                inFlight = false;
+                if (active && pollEpochRef.current === myEpoch) setLoading(false);
+              }
+            };
+
+            const onVisibility = () => {
+              if (typeof document !== 'undefined' && document.hidden) clearPoll();
+              else if (active && !inFlight) fetchOnce();
+            };
+
+            if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+              document.addEventListener('visibilitychange', onVisibility);
+            }
+            fetchOnce();
+
+            return () => {
+              active = false;
+              clearPoll();
+              if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+                document.removeEventListener('visibilitychange', onVisibility);
+              }
+            };
+          }, [open, sessionId, bindingKey, syncToken, live, toolKey, lang, t, onRefreshState]);
+
+          if (!open) return null;
+
+          const effectivePhase = activity ? activity.phase : (detached ? detached.phase : 'unknown');
+          const effectiveReceiving = Boolean(live && activity ? activity.receiving : (live && detached ? detached.receiving : false));
+          const isReady = effectivePhase === 'ready';
+          const unverifiedCount = Math.max(
+            activity ? activity.unverified : 0,
+            detached ? detached.unverified : 0
+          );
+          const calls = activity ? activity.calls : [];
+          const truncated = activity ? activity.truncated : 0;
+          const showLivePreview = Boolean(effectiveReceiving && !error && !replyPreviewNode);
+          const modalVisual = getDetachedPhaseVisual({ phase: effectivePhase, receiving: effectiveReceiving });
+
+          const node = h('div', {
+            className: 'lmcp-modal-backdrop',
+            onClick: (e) => {
+              if (e && e.target === e.currentTarget) onClose();
+            },
+          },
+            h('div', {
+              ref: dialogRef,
+              className: 'lmcp-modal-dialog',
+              role: 'dialog',
+              'aria-modal': 'true',
+              'aria-labelledby': titleId,
+              tabIndex: -1,
+            },
+              h('div', { className: 'lmcp-modal-head' },
+                h('div', { className: 'lmcp-modal-title-wrap' },
+                  h('span', { className: modalVisual.dotCls, 'aria-hidden': true }),
+                  h('h2', { id: titleId, className: 'lmcp-modal-title' },
+                    t(effectiveReceiving ? 'detachedModalTitleReceiving' : 'detachedModalTitleDetails')
+                  )
+                ),
+                h('button', {
+                  ref: closeBtnRef,
+                  className: 'lmcp-chevron-btn',
+                  type: 'button',
+                  'aria-label': t('detachedModalClose'),
+                  onClick: onClose,
+                }, '×')
+              ),
+              h('div', { className: 'lmcp-modal-body' },
+                h('div', { className: 'lmcp-modal-hint' }, t('detachedModalCloseHint')),
+                error
+                  ? h('div', { className: 'lmcp-modal-banner err', role: 'alert' }, error)
+                  : null,
+                unverifiedCount > 0
+                  ? h('div', {
+                      className: 'lmcp-modal-banner warn',
+                      role: 'status',
+                      'data-detached-unverified': String(unverifiedCount),
+                    }, `${t('detachedUnverifiedHint', { count: unverifiedCount })} · ${t('detachedUnverifiedTip')}`)
+                  : null,
+                isReady
+                  ? h('div', { className: 'lmcp-modal-banner ok', role: 'status' }, t(canRecoverHere ? 'detachedModalReadyHint' : 'detachedModalReadOnlyHint'))
+                  : (!effectiveReceiving && !live && ['working', 'checking', 'stalled'].includes(effectivePhase)
+                      ? h('div', { className: 'lmcp-modal-banner', role: 'status' }, t('detachedModalPausedHint'))
+                      : null),
+                showLivePreview
+                  ? h('div', { className: 'lmcp-modal-section' },
+                      h('div', { className: 'lmcp-modal-section-head' },
+                        h('span', { className: 'lmcp-modal-section-title' }, t('detachedModalLivePreviewLabel'))
+                      ),
+                      h('pre', { className: 'lmcp-modal-preview-text', 'data-live-preview': 'true' },
+                        activity?.replyText || t('detachedModalWaitingText')
+                      )
+                    )
+                  : null,
+                replyPreviewNode || null,
+                h('div', { className: 'lmcp-modal-section' },
+                  h('div', { className: 'lmcp-modal-section-head' },
+                    h('span', { className: 'lmcp-modal-section-title' },
+                      `${t('detachedModalToolsTitle')} (${calls.length})`
+                    ),
+                    loading && !activity
+                      ? h('span', { className: 'lmcp-modal-hint' }, t('detachedModalLoading'))
+                      : null
+                  ),
+                  h(ActivityCallList, { calls, truncated, t })
+                )
+              ),
+              h('div', { className: 'lmcp-modal-foot' },
+                isReady && canRecoverHere && !replyPreviewNode
+                  ? h('button', {
+                      className: 'lmcp-btn primary',
+                      type: 'button',
+                      disabled: syncDisabled,
+                      onClick: onRecover,
+                    }, t('syncActionRecoverReply'))
+                  : null,
+                effectiveReceiving
+                  ? h('button', {
+                      className: 'lmcp-btn',
+                      type: 'button',
+                      disabled: busy,
+                      onClick: onPause,
+                    }, t('detachedActionPause'))
+                  : (['working', 'checking', 'stalled', 'ready'].includes(effectivePhase) && syncToken && !replyPreviewNode
+                      ? h('button', {
+                          className: 'lmcp-btn primary',
+                          type: 'button',
+                          disabled: syncDisabled,
+                          onClick: onResume,
+                        }, t(isReady ? 'detachedActionPreview' : 'detachedActionResume'))
+                      : null),
+                h('button', {
+                  className: 'lmcp-btn',
+                  type: 'button',
+                  disabled: busy,
+                  onClick: onOpenWeb,
+                }, t('syncActionOpenWeb')),
+                h('button', {
+                  className: 'lmcp-btn ghost',
+                  type: 'button',
+                  onClick: onClose,
+                }, t('detachedModalClose'))
+              )
+            )
+          );
+
+          return renderPortalNode(useDocPortal, node);
+        }
+
+        // ---- Slot 7: Conversation Turn Tail (Recovered Tools, default collapsed) ----
+        function RecoveredToolsTurnTailInner(props) {
+          const t = useBridgeT();
+          const sessionId = props && props.sessionId ? String(props.sessionId) : '';
+          const seq = props && props.seq !== undefined && props.seq !== null ? Number(props.seq) : NaN;
+          const match = selectRecoveredTools(bridgeStore.getSnapshot(), sessionId, seq);
+          const [, refreshRecord] = useState(0);
+          const [open, setOpen] = useState(false);
+          const [loading, setLoading] = useState(false);
+          const [error, setError] = useState('');
+          const [loaded, setLoaded] = useState(null); // { key, calls, truncated }
+          const toggleRef = useRef(null);
+          const reqSeqRef = useRef(0);
+          const mountedRef = useRef(true);
+
+          // Most turns never have a record. Do not rerender the entire transcript
+          // when a poll updates an unrelated binding or a tool in progress.
+          useEffect(() => {
+            mountedRef.current = true;
+            let previous = match;
+            const unsub = bridgeStore.subscribePassive((next) => {
+              const record = selectRecoveredTools(next, sessionId, seq);
+              if (previous?.id === record?.id && previous?.count === record?.count && previous?.failed === record?.failed) return;
+              previous = record;
+              refreshRecord(n => n + 1);
+            });
+            return () => {
+              mountedRef.current = false;
+              unsub();
+            };
+          }, [sessionId, seq]);
+
+          const recordKey = match ? `${sessionId}::${match.id}` : '';
+          const activeKeyRef = useRef(recordKey);
+          activeKeyRef.current = recordKey;
+
+          useEffect(() => {
+            setOpen(false);
+            setError('');
+            setLoading(false);
+            setLoaded((prev) => (prev && prev.key === recordKey ? prev : null));
+          }, [recordKey]);
+
+          const loadCalls = useCallback(async () => {
+            if (!match || !sessionId) return;
+            const myKey = `${sessionId}::${match.id}`;
+            const myReq = ++reqSeqRef.current;
+            const face = readFace(ctx);
+            if (!face || typeof face.getCdpActivity !== 'function') {
+              setError(t('bridgeNotReady'));
+              return;
+            }
+            setLoading(true);
+            setError('');
+            try {
+              const raw = unwrapRemote(await face.getCdpActivity({ sessionId, id: match.id }));
+              if (!mountedRef.current || reqSeqRef.current !== myReq || activeKeyRef.current !== myKey) return;
+              const normalized = normalizeCdpActivity(raw);
+              if (!normalized) {
+                setError(t('detachedActivityLoadFailed'));
+                return;
+              }
+              setLoaded({ key: myKey, calls: normalized.calls, truncated: normalized.truncated });
+            } catch (err) {
+              if (!mountedRef.current || reqSeqRef.current !== myReq || activeKeyRef.current !== myKey) return;
+              const errKey = resolveSyncErrorKey(err && err.code)
+                || resolveSyncErrorKey(err && err.message ? String(err.message) : '');
+              const safeErr = errKey
+                ? t(errKey)
+                : pickLocalizedSyncMessage(err && err.message ? String(err.message) : '', readActiveLang());
+              setError(safeErr || t('detachedActivityLoadFailed'));
+            } finally {
+              if (mountedRef.current && reqSeqRef.current === myReq && activeKeyRef.current === myKey) {
+                setLoading(false);
+              }
+            }
+          }, [match ? match.id : '', sessionId, t]);
+
+          if (!match) return null;
+
+          const panelId = `lmcp-turn-tools-${sessionId}-${match.id}`;
+          const isLoaded = Boolean(loaded && loaded.key === recordKey);
+          const toggleLabel = match.failed > 0
+            ? t('recoveredToolsToggleFailed', { count: match.count, failed: match.failed })
+            : t('recoveredToolsToggleCount', { count: match.count });
+
+          const handleToggle = () => {
+            if (open) {
+              setOpen(false);
+              return;
+            }
+            setOpen(true);
+            if (!isLoaded && !loading) {
+              loadCalls();
+            }
+          };
+
+          const handlePanelKeyDown = (e) => {
+            if (e && e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              setOpen(false);
+              if (toggleRef.current && typeof toggleRef.current.focus === 'function') {
+                try { toggleRef.current.focus(); } catch (_) {}
+              }
+            }
+          };
+
+          return h('div', {
+            className: 'lmcp-turn-tools',
+            'data-recovered-tools-id': match.id,
+            'data-seq': String(match.seq),
+          },
+            h('button', {
+              ref: toggleRef,
+              className: 'lmcp-turn-tools-toggle',
+              type: 'button',
+              'aria-expanded': open ? 'true' : 'false',
+              'aria-controls': panelId,
+              onClick: handleToggle,
+            },
+              renderChevronIcon(open),
+              h('span', null, toggleLabel)
+            ),
+            open
+              ? h('div', {
+                  id: panelId,
+                  className: 'lmcp-turn-tools-panel',
+                  role: 'region',
+                  'aria-label': t('recoveredToolsRegionAria'),
+                  onKeyDown: handlePanelKeyDown,
+                },
+                  loading
+                    ? h('div', { className: 'lmcp-modal-hint' }, t('detachedModalLoading'))
+                    : (error
+                        ? h('div', { className: 'lmcp-modal-banner err', role: 'alert' },
+                            h('span', null, error),
+                            h('button', {
+                              className: 'lmcp-btn ghost',
+                              type: 'button',
+                              onClick: loadCalls,
+                            }, t('recoveredToolsRetry'))
+                          )
+                        : (isLoaded
+                            ? h(ActivityCallList, { calls: loaded.calls, truncated: loaded.truncated, t })
+                            : h('div', { className: 'lmcp-modal-hint' }, t('recoveredToolsEmpty'))))
+                )
+              : null
+          );
+        }
+
+        function RecoveredToolsTurnTail(props) {
+          return h(PortalContext.Provider, { value: props && props.useDocumentPortal },
+            h(RecoveredToolsTurnTailInner, props)
           );
         }
 
@@ -4932,6 +5888,15 @@ window.__ModuleLoader__.load({
           const [expanded, setExpanded] = useState(() => consumeDockExpandOnOpen(currentSessionId));
           const [activeTab, setActiveTab] = useState(() => consumeDockTabOnOpen(currentSessionId) || 'chat');
           const [replyPreview, setReplyPreview] = useState(null);
+          const [activityModal, setActivityModal] = useState({
+            open: false,
+            sessionId: '',
+            bindingKey: '',
+            syncToken: '',
+            openedFromToken: '',
+            live: false,
+            openerEl: null,
+          });
           const modelSelection = readModelSelectionProjection(props);
           const selectedModel = readActiveSelection(modelSelection);
           const isGeminiModel = selectedModel?.provider === GEMINI_PROVIDER_ID;
@@ -5012,8 +5977,45 @@ window.__ModuleLoader__.load({
           const previewKey = JSON.stringify([currentSessionId, bindingKey, info.syncToken]);
           const currentPreviewKey = useRef(previewKey);
           currentPreviewKey.current = previewKey;
+          const currentSessionRef = useRef(currentSessionId);
+          currentSessionRef.current = currentSessionId;
+          const currentBindingKeyRef = useRef(bindingKey);
+          currentBindingKeyRef.current = bindingKey;
           useEffect(() => {
             setReplyPreview(null);
+          }, [currentSessionId, bindingKey, info.syncToken]);
+
+          const closeActivityModal = useCallback(() => {
+            setActivityModal((prev) => (prev.open ? { ...prev, open: false, live: false, openerEl: null } : prev));
+          }, []);
+
+          // Close live activity modal on session switch, binding change, or unexpected syncToken change.
+          useEffect(() => {
+            setActivityModal((prev) => {
+              if (!prev.open) return prev;
+              const sessionChanged = prev.sessionId !== currentSessionId;
+              const bindingChanged = prev.bindingKey !== bindingKey;
+              const tokenCleared = Boolean(prev.syncToken) && !info.syncToken;
+              const tokenChanged = info.syncToken !== prev.syncToken && info.syncToken !== prev.openedFromToken;
+              if (sessionChanged || bindingChanged || tokenCleared || tokenChanged) {
+                return { open: false, sessionId: '', bindingKey: '', syncToken: '', openedFromToken: '', live: false, openerEl: null };
+              }
+              return prev;
+            });
+          }, [currentSessionId, bindingKey, info.syncToken]);
+
+          const openActivityModal = useCallback((liveMode) => {
+            if (!currentSessionId || !info.syncToken) return;
+            const openerEl = (typeof document !== 'undefined' && document.activeElement) ? document.activeElement : null;
+            setActivityModal({
+              open: true,
+              sessionId: currentSessionId,
+              bindingKey,
+              syncToken: info.syncToken,
+              openedFromToken: info.syncToken,
+              live: Boolean(liveMode),
+              openerEl,
+            });
           }, [currentSessionId, bindingKey, info.syncToken]);
 
           const hideRawSyncDetail = info.syncStatus === 'tab_unresponsive' || info.syncStatus === 'model_unverified' || info.retryQueueCount > 0;
@@ -5022,25 +6024,65 @@ window.__ModuleLoader__.load({
           const isFirstDeliveryUnknown = !info.isBoundHere && info.syncStatus === 'delivery_unknown';
           const isFirstDeliveryAttention = !info.isBoundHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted');
           const canRecoverHere = Boolean(info.canRecoverReply && info.myBinding && currentSessionId);
+          const canResumeHere = Boolean(info.myBinding && currentSessionId && info.syncToken);
           const confirmKey = (kind) => `${currentSessionId || 'global'}:${info.syncStatus || 'none'}:${info.syncToken || 'notoken'}:${info.failedFollowup ? info.failedFollowup.id : 'nofollowup'}:${kind}`;
           const isConfirmArmed = (kind) => ctrl.confirmAction === confirmKey(kind);
 
-          const handleSyncAction = async (mode) => {
+          const handleSyncAction = async (mode, overrideSyncToken = '') => {
             if (!currentSessionId) return;
-            const payload = { sessionId: currentSessionId, mode };
-            if ((mode === 'merge' || mode === 'accept_revision' || mode === 'retry_delivery' || mode === 'rebind_fresh' || mode === 'dsh_wins' || mode === 'recover_reply') && info.syncToken) {
-              payload.syncToken = info.syncToken;
+            const callSessionId = currentSessionId;
+            const callBindingKey = bindingKey;
+            const callSyncToken = overrideSyncToken || info.syncToken || '';
+            const openerEl = (typeof document !== 'undefined' && document.activeElement) ? document.activeElement : null;
+            const payload = { sessionId: callSessionId, mode };
+            if ((mode === 'merge' || mode === 'accept_revision' || mode === 'retry_delivery' || mode === 'rebind_fresh' || mode === 'dsh_wins' || mode === 'recover_reply' || mode === 'resume_reply' || mode === 'pause_reply') && callSyncToken) {
+              payload.syncToken = callSyncToken;
             }
             const res = await ctrl.runAction((f) => f.syncCdpSession(payload));
-            if (currentPreviewKey.current !== previewKey) return;
             const action = res && res.cdpAction && typeof res.cdpAction === 'object' ? res.cdpAction : null;
+            if (currentSessionRef.current !== callSessionId || currentBindingKeyRef.current !== callBindingKey) return;
+            const resBinding = res && res.cdp && res.cdp.bindings ? res.cdp.bindings[callSessionId] : null;
+            const resBindingKey = resBinding
+              ? `${resBinding.chatUrl || ''}:${resBinding.alias || ''}`
+              : callBindingKey;
+            if (resBindingKey !== callBindingKey) return;
+            const nextSyncToken = (resBinding && typeof resBinding.syncToken === 'string' && resBinding.syncToken.trim())
+              ? resBinding.syncToken.trim()
+              : callSyncToken;
+
+            if (action && action.kind === 'sync') {
+              if (action.status === 'reply_receiving' && action.ok !== false) {
+                setActivityModal({
+                  open: true,
+                  sessionId: callSessionId,
+                  bindingKey: callBindingKey,
+                  syncToken: nextSyncToken,
+                  openedFromToken: callSyncToken,
+                  live: true,
+                  openerEl,
+                });
+                return;
+              }
+              if (action.status === 'reply_paused' && action.ok !== false) {
+                setActivityModal((prev) => (
+                  prev.open && prev.sessionId === callSessionId && prev.bindingKey === callBindingKey
+                    ? { ...prev, live: false, syncToken: nextSyncToken }
+                    : prev
+                ));
+                return;
+              }
+            }
+            if (currentPreviewKey.current !== previewKey) return;
             if (action && action.kind === 'sync') {
               if (action.status === 'reply_preview') {
                 const previewText = typeof action.replyText === 'string' ? action.replyText : '';
                 setReplyPreview({ key: previewKey, text: previewText, open: true });
-                if (!dockOpen) setDockOpenForSession(true, { expand: true, tab: 'chat' });
+                if (!dockOpen && !activityModal.open) setDockOpenForSession(true, { expand: true, tab: 'chat' });
               } else if (mode === 'recover_reply' || action.status === 'reply_recovered' || action.status === 'rebound_fresh' || action.status === 'dsh_wins') {
                 setReplyPreview(null);
+                if (action.status === 'reply_recovered') {
+                  closeActivityModal();
+                }
               }
             }
           };
@@ -5114,6 +6156,51 @@ window.__ModuleLoader__.load({
             );
           };
 
+          const renderDetachedRow = ({ inCallout = false, showInspect = false } = {}) => {
+            if (!info.detached) return null;
+            return h(DetachedStatusRow, {
+              detached: info.detached,
+              canRecoverHere,
+              canResumeHere,
+              isBoundHere: info.isBoundHere,
+              syncDisabled,
+              busy: ctrl.busy,
+              t,
+              inCallout,
+              showInspect,
+              onResume: () => handleSyncAction('resume_reply'),
+              onViewProgress: () => openActivityModal(true),
+              onViewDetails: () => openActivityModal(false),
+              onRecover: () => handleSyncAction('recover_reply'),
+              onOpenWeb: () => ctrl.runAction((f) => f.focusCdpTab({ sessionId: currentSessionId })),
+              onRecheck: () => handleSyncAction('pull'),
+              onInspect: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
+            });
+          };
+
+          const renderActivityModal = () => h(ActivityPreviewModal, {
+            modal: activityModal,
+            detached: info.detached,
+            canRecoverHere,
+            syncDisabled,
+            busy: ctrl.busy,
+            t,
+            lang: ctrl.lang,
+            replyPreviewNode: renderReplyPreview(),
+            onClose: closeActivityModal,
+            onPause: () => handleSyncAction('pause_reply', activityModal.syncToken),
+            onResume: () => handleSyncAction('resume_reply', activityModal.syncToken),
+            onRecover: () => handleSyncAction('recover_reply', activityModal.syncToken),
+            onOpenWeb: () => ctrl.runAction((f) => f.focusCdpTab({ sessionId: activityModal.sessionId || currentSessionId })),
+            onRefreshState: ctrl.refresh,
+          });
+
+          const withActivityModal = (content) => (
+            activityModal.open
+              ? h(React.Fragment, null, content, renderActivityModal())
+              : content
+          );
+
           const hasRetryQueue = info.retryQueueCount > 0;
           const isHealthySyncStatus = !info.syncStatus || ['in_sync', 'dsh_ahead', 'unknown'].includes(info.syncStatus);
           const canResumeSingleRetry = Boolean(
@@ -5184,6 +6271,62 @@ window.__ModuleLoader__.load({
                 h('button', { className: 'lmcp-btn primary', type: 'button', disabled: syncDisabled,
                   onClick: () => handleSyncAction('pull') }, t('syncQueueResume'))
               ));
+            if (info.detached && st !== 'unavailable') {
+              const dv = getDetachedPhaseVisual(info.detached);
+              const isUnknownDetached = info.detached.phase === 'unknown';
+              const armedRetry = isConfirmArmed('retry_delivery');
+              const cancelBtnUnknown = (kind) => (
+                isConfirmArmed(kind)
+                  ? h('button', {
+                      className: 'lmcp-btn ghost',
+                      type: 'button',
+                      disabled: ctrl.busy,
+                      onClick: () => ctrl.cancelConfirm(),
+                    }, t('cancel'))
+                  : null
+              );
+              const rebindFreshUnknown = () => {
+                if (hasRetryQueue) return null;
+                const armed = isConfirmArmed('rebind_fresh');
+                return h(React.Fragment, null,
+                  h('button', {
+                    className: `lmcp-btn ${armed ? 'danger-confirm' : 'ghost'}`,
+                    type: 'button',
+                    disabled: syncDisabled,
+                    onClick: () => ctrl.armOrRunConfirm(confirmKey('rebind_fresh'), () => handleSyncAction('rebind_fresh')),
+                  }, armed ? t('syncBtnRebindFreshConfirm') : t('syncBtnRebindFresh')),
+                  cancelBtnUnknown('rebind_fresh')
+                );
+              };
+              const calloutTone = dv.isAlert ? 'warn' : 'info';
+              const detachedQueuedHint = getQueuedHintText();
+              return h('div', {
+                className: `lmcp-sync-callout ${calloutTone}`,
+                'data-detached-callout': info.detached.phase,
+              },
+                renderDetachedRow({ inCallout: true, showInspect: false }),
+                detachedQueuedHint ? h('div', { className: 'lmcp-sync-queued-note' }, detachedQueuedHint) : null,
+                (isUnknownDetached || (info.detached.phase === 'ready' && (!canRecoverHere || replyPreview)))
+                  ? h('details', { className: 'lmcp-detached-more' },
+                      h('summary', { className: 'lmcp-detached-more-summary' }, t('detachedMoreOptions')),
+                      h('div', { className: 'lmcp-detached-more-body' },
+                        h('div', { className: 'lmcp-sync-callout-desc' }, t('detachedUnknownManualHint')),
+                        h('div', { className: 'lmcp-diverge-actions' },
+                          h('button', {
+                            className: `lmcp-btn${armedRetry ? ' warn-confirm' : ''}`,
+                            type: 'button',
+                            disabled: syncDisabled,
+                            onClick: () => ctrl.armOrRunConfirm(confirmKey('retry_delivery'), () => handleSyncAction('retry_delivery')),
+                          }, armedRetry ? t('syncBtnRetryDeliveryConfirm') : t('syncBtnRetryDelivery')),
+                          cancelBtnUnknown('retry_delivery'),
+                          rebindFreshUnknown()
+                        )
+                      )
+                    )
+                  : null,
+                renderReplyPreview()
+              );
+            }
             if (!st || st === 'in_sync' || st === 'unknown') return null;
             if (info.isSyncBusy) {
               const busyHint = hasRetryQueue ? getQueuedHintText() : '';
@@ -5529,12 +6672,13 @@ window.__ModuleLoader__.load({
             );
           };
 
-          if (isBlank && !info.responseWait && !canRecoverHere && !info.isSyncAttention && !hasRetryQueue) {
+          if (isBlank && !info.responseWait && !info.detached && !canRecoverHere && !info.isSyncAttention && !hasRetryQueue) {
             if (!isGeminiModel || !state) {
-              return renderModelCheckNotice(true);
+              return withActivityModal(renderModelCheckNotice(true));
             }
+            const showBlankConnectorGuide = info.connectorStatus === 'failed' || (info.connectorStatus === 'unknown' && !info.hasAnyBinding);
             if (!info.browserConnected || info.browserNeedsLogin) {
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: `lmcp-dock-card${info.browserNeedsLogin ? ' warn-strip' : ''}` },
                   renderProgressBar(ctrl.busy),
                   h('div', { className: 'lmcp-dock-inline-strip' },
@@ -5543,7 +6687,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'lmcp-meta' }, t('blankOnboarding', { name: info.mentionName }))
                     ),
                     h('div', { className: 'lmcp-dock-right' },
-                      navAvailable && info.connectorStatus !== 'ok'
+                      navAvailable && showBlankConnectorGuide
                         ? h('button', {
                             className: 'lmcp-btn ghost',
                             type: 'button',
@@ -5561,11 +6705,11 @@ window.__ModuleLoader__.load({
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
             }
-            if (info.connectorStatus !== 'ok') {
+            if (showBlankConnectorGuide) {
               const isFailed = info.connectorStatus === 'failed';
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', {
                   className: `lmcp-dock-card ${isFailed ? 'err-strip' : 'info-strip'}`,
                   role: isFailed ? 'alert' : 'status',
@@ -5590,9 +6734,9 @@ window.__ModuleLoader__.load({
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
             }
-            return renderModelCheckNotice(true);
+            return withActivityModal(renderModelCheckNotice(true));
           }
 
           // Active session collapsed: show slim sync attention/web_ahead strip or pending-image strip when relevant.
@@ -5615,7 +6759,7 @@ window.__ModuleLoader__.load({
               );
             };
             if (info.responseWait) {
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: 'lmcp-dock-card info-strip' },
                   renderProgressBar(true),
                   h(ResponseWaitStrip, {
@@ -5627,7 +6771,23 @@ window.__ModuleLoader__.load({
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
+            }
+            if (info.detached && info.syncStatus !== 'unavailable') {
+              const dv = getDetachedPhaseVisual(info.detached);
+              const isActiveDetached = info.detached.phase === 'working' || info.detached.phase === 'checking';
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', { className: `lmcp-dock-card ${dv.stripCls}` },
+                  renderProgressBar(ctrl.busy || isActiveDetached),
+                  renderDetachedRow({
+                    inCallout: false,
+                    showInspect: info.detached.phase === 'unknown',
+                  }),
+                  renderCollapsedRetryNotice(),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
+                )
+              ));
             }
             if (info.isSyncAttention) {
               const isErr = info.syncStatus === 'unavailable';
@@ -5667,7 +6827,7 @@ window.__ModuleLoader__.load({
                 alertText = t('syncAlertDraft');
                 btnLabel = t('syncActionResolve');
               }
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: `lmcp-dock-card ${isErr ? 'err-strip' : 'warn-strip'}`, role: 'alert' },
                   renderProgressBar(ctrl.busy),
                   h('div', { className: 'lmcp-dock-inline-strip' },
@@ -5720,14 +6880,14 @@ window.__ModuleLoader__.load({
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
             }
             if (waitingForRetryQueue) {
               const isMulti = info.retryQueueCount > 1;
               const queueText = isMulti
                 ? t('syncRetryQueueMultiCompact', { count: info.retryQueueCount })
                 : t(!isGeminiModel ? 'syncRetryQueueSwitch' : canResumeSingleRetry ? 'syncRetryQueueSingleCompact' : 'syncRetryQueueSingleNoTokenHint');
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', {
                   className: `lmcp-dock-card ${isMulti ? 'warn-strip' : 'info-strip'}`,
                   role: isMulti ? 'alert' : 'status',
@@ -5766,7 +6926,7 @@ window.__ModuleLoader__.load({
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
             }
             if (waitingForCheck || (info.syncStatus === 'web_ahead' && info.isBoundHere)) {
               const webAheadCount = info.divergenceInfo && Number(info.divergenceInfo.webAheadCount) > 0
@@ -5775,7 +6935,7 @@ window.__ModuleLoader__.load({
               const aheadText = waitingForCheck ? t('syncQueueReady') : webAheadCount > 0
                 ? t('syncAlertWebAheadCount', { count: webAheadCount })
                 : t('syncAlertWebAhead');
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: 'lmcp-dock-card info-strip', role: 'status' },
                   renderProgressBar(ctrl.busy || info.isSyncBusy),
                   h('div', { className: 'lmcp-dock-inline-strip' },
@@ -5801,10 +6961,10 @@ window.__ModuleLoader__.load({
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
             }
             if (info.pendingImageCount > 0) {
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: 'lmcp-dock-card' },
                   h('div', { className: 'lmcp-dock-inline-strip' },
                     h('div', { className: 'lmcp-dock-left' },
@@ -5815,14 +6975,14 @@ window.__ModuleLoader__.load({
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
             }
             if (ctrl.notice) {
               const isNoticeErr = ctrl.noticeTone === 'err';
               const isNoticeWarn = ctrl.noticeTone === 'warn';
               const stripCls = isNoticeErr ? 'err-strip' : (isNoticeWarn ? 'warn-strip' : 'info-strip');
               const dotToneCls = isNoticeErr ? 'err' : (isNoticeWarn ? 'warn' : 'accent');
-              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+              return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: `lmcp-dock-card ${stripCls}`, role: isNoticeErr ? 'alert' : 'status' },
                   h('div', { className: 'lmcp-dock-inline-strip' },
                     h('div', { className: 'lmcp-dock-left' },
@@ -5847,9 +7007,9 @@ window.__ModuleLoader__.load({
                   ),
                   renderModelCheckNotice(false)
                 )
-              );
+              ));
             }
-            return renderModelCheckNotice(true);
+            return withActivityModal(renderModelCheckNotice(true));
           }
 
           let dotCls = 'lmcp-dot';
@@ -5861,6 +7021,10 @@ window.__ModuleLoader__.load({
             } else if (info.syncStatus === 'unavailable') {
               dotCls = 'lmcp-dot err';
               statusLabel = t('headerSyncUnavailable');
+            } else if (info.detached) {
+              const dv = getDetachedPhaseVisual(info.detached);
+              dotCls = dv.dotCls;
+              statusLabel = t(dv.headerKey);
             } else if (info.isSyncAttention) {
               dotCls = 'lmcp-dot warn';
               statusLabel = t((info.syncMeta && info.syncMeta.headerKey) || 'browserDiverged');
@@ -5920,7 +7084,7 @@ window.__ModuleLoader__.load({
             : '';
           const armedUnbind = isConfirmArmed('unbind_session');
 
-          return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+          return withActivityModal(h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
             h('div', { className: 'lmcp-dock-card' },
               renderProgressBar(ctrl.busy || info.isSyncBusy),
               h('div', { className: 'lmcp-dock-bar' },
@@ -5999,7 +7163,9 @@ window.__ModuleLoader__.load({
                     onStop: handleStopWaiting,
                     className: 'lmcp-wait-strip',
                   })
-                : null,
+                : (info.detached && info.syncStatus !== 'unavailable' && (!expanded || safeActiveTab !== 'chat')
+                    ? renderDetachedRow({ inCallout: false, showInspect: info.detached.phase === 'unknown' })
+                    : null),
               renderDockNoticeStrip(),
               renderModelCheckNotice(false),
               expanded && state
@@ -6137,13 +7303,15 @@ window.__ModuleLoader__.load({
                                 : null
                             )
                           ),
-                          h(ConnectorGuidanceStrip, {
-                            status: info.connectorStatus,
-                            mentionName: info.mentionName,
-                            t,
-                            canOpenSettings: navAvailable,
-                            onOpenSettings: openPluginSettingsPage,
-                          }),
+                          info.connectorStatus === 'failed' || (!info.isBoundHere && info.connectorStatus === 'unknown' && !info.hasAnyBinding)
+                            ? h(ConnectorGuidanceStrip, {
+                                status: info.connectorStatus,
+                                mentionName: info.mentionName,
+                                t,
+                                canOpenSettings: navAvailable,
+                                onOpenSettings: openPluginSettingsPage,
+                              })
+                            : null,
                           h(ModelSelectionSummary, {
                             selectedModel,
                             isGeminiModel,
@@ -6166,7 +7334,7 @@ window.__ModuleLoader__.load({
                               })
                             : null,
                           renderSyncCallout(),
-                          replyPreview && info.syncStatus !== 'delivery_unknown' && info.syncStatus !== 'interrupted'
+                          replyPreview && !info.detached && info.syncStatus !== 'delivery_unknown' && info.syncStatus !== 'interrupted'
                             ? h('div', { className: 'lmcp-sync-callout warn', role: 'status' }, renderReplyPreview())
                             : null
                         )
@@ -6190,7 +7358,7 @@ window.__ModuleLoader__.load({
                   )
                 : null
             )
-          );
+          ));
         }
 
         function BridgeDockWidget(props) {
@@ -6540,6 +7708,13 @@ window.__ModuleLoader__.load({
           name: 'plugins.bundle.activation',
           key: PACKAGE_NAME,
         }, PluginActivationCard));
+
+        ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+          name: 'conversation.chat.turnTail',
+          id: 'localmcp-recovered-tools',
+          order: 40,
+          label: () => translate('recoveredToolsSlotLabel'),
+        }, RecoveredToolsTurnTail));
       },
     };
   },

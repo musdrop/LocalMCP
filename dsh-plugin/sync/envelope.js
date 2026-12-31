@@ -429,6 +429,12 @@ function isPreviousUserAlreadySynced(lastUserTurn, lastAssistantTurn, confirmedS
   return false;
 }
 
+// Scope a bridge call to one physical submission. Keep the routing hint in
+// the protocol wrapper so it never becomes part of an imported user question.
+export function toolRouteHint(alias, route) {
+  return `本轮本机工具必传 dsh_session="${escapeAttr(alias)}~lmcp~${route}"，勿沿用之前的值。`;
+}
+
 export function buildGeminiOutboundPrompt({
   messages = [],
   system = '',
@@ -436,6 +442,7 @@ export function buildGeminiOutboundPrompt({
   sessionId = '',
   sessionAlias = '',
   sessionMeta = null,
+  toolRoute = '',
   mcpMentionName = DEFAULT_MCP_MENTION_NAME,
   queuedPassiveInjections = [],
   resolveAttachmentPath = null,
@@ -606,11 +613,14 @@ export function buildGeminiOutboundPrompt({
     if (sessionMeta && sessionMeta.remoteHost) attrs.push(`remote_host="${escapeAttr(sessionMeta.remoteHost)}"`);
     bindingSection = [
       `<dsh-bind ${attrs.join(' ')}>`,
-      `严禁跨会话。本机工具必传 dsh_session="${escapeAttr(targetSession)}"。`,
+      toolRoute ? `严禁跨会话。${toolRouteHint(targetSession, toolRoute)}`
+        : `严禁跨会话。本机工具必传 dsh_session="${escapeAttr(targetSession)}"。`,
       'dsh-system 的 full 替换全部，patch 仅增改 set 或删除 remove，continue 按 ref 和 part 补齐 gap。',
       'history 是历史，notice 是运行通知，passive 仅供参考，steer 是用户补充。',
       '</dsh-bind>',
     ].join('\n');
+  } else if (toolRoute && targetAlias) {
+    bindingSection = `<dsh-bind>${toolRouteHint(targetAlias, toolRoute)}</dsh-bind>`;
   }
 
   const systemMode = systemPlan.strategy === 'delta' ? 'patch' : 'full';

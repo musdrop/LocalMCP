@@ -257,6 +257,10 @@ export function apply(ctx, config = {}) {
     onWebTurnsPulled: appendWebTurnsToDshSession,
     onReplyRecovered: writer.appendRecoveredReply,
     canRecoverInterrupted: writer.canRecoverInterrupted,
+    captureHostTurn: writer.captureHostTurn,
+    hostTurnCancelled: writer.hostTurnCancelled,
+    recoveredLocation: writer.recoveredLocation,
+    useDeliveryRoutes: true,
     resolveAttachmentPath: (kind, ref) => {
       if (!ref) return '';
       try {
@@ -285,6 +289,7 @@ export function apply(ctx, config = {}) {
   });
   const modelChecks = watchModelSelections(ctx, geminiAdapter);
   ctx.effect(() => geminiAdapter.startTabCleanup(), 'gemini: idle tab cleanup');
+  ctx.effect(() => geminiAdapter.startReplyMonitor(), 'gemini: interrupted replies');
 
   const gate = createAdmissionGate({ bindingStore: geminiBindingStore, adapter: geminiAdapter,
     getAgent: sid => ctx.agents.get(sid), logger: ctx.logger });
@@ -371,14 +376,10 @@ export function apply(ctx, config = {}) {
   //    resultPromise so DSH immediately renders a native "running" tool card.
   // 2. Short-circuit `tools/pre-execute` and `tools/execute` for those synthetic replay callIds
   //    (awaiting the live resultPromise) with zero double execution and zero duplicate prompts.
-  runtime.setToolStartedListener(({ sessionId, toolName, args, resultPromise }) => {
-    if (!geminiAdapter.hasActiveTurn(sessionId)) return;
-    return geminiAdapter.recordExternalToolCall(sessionId, {
-      name: toolName,
-      arguments: args,
-      resultPromise,
-    });
-  });
+  runtime.setToolStartedListener(({ sessionId, toolName, args, resultPromise, callId, startedAt, deliveryId }) =>
+    geminiAdapter.recordExternalToolCall(sessionId, {
+      name: toolName, arguments: args, resultPromise, callId, startedAt, deliveryId,
+    }));
   runtime.setImageReadListener((imageMeta) => {
     if (!imageMeta?.replayId) return { queued: false, position: 0 };
     return geminiAdapter.queueTurnImageDelivery(imageMeta.sessionId, imageMeta);
@@ -428,7 +429,7 @@ export function apply(ctx, config = {}) {
       clearStepActive(sid);
       modelChecks.clear(sid);
       writer.clearSession(sid);
-      geminiAdapter.clearSyncState(sid);
+      geminiAdapter.clearSyncState(sid, { keepMonitor: true });
       geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       runtime.releaseProvisionalSession(sid);
     }
@@ -781,7 +782,7 @@ export function apply(ctx, config = {}) {
     return cachedBrowserProbe;
   }
 
-  async function buildUiStateAsync({ forceProbe = false } = {}) {
+  async function buildUiStateAsync({ forceProbe = false, allowDiscovery = true } = {}) {
     const base = runtime.buildBridgeState();
     const exposureBySession = runtime.getExposureStates(base);
     const models = mapUiWebModels(geminiAdapter.currentModels());
@@ -799,6 +800,7 @@ export function apply(ctx, config = {}) {
         );
         bindings[b.sessionId] = {
           ...geminiAdapter.getSyncState(b.sessionId, b),
+          connectorStatus: geminiAdapter.connectorStatus(b.chatUrl),
           webModel: mapUiWebModels(geminiAdapter.currentModels({ sessionId: b.sessionId, binding: b })).find(m => m.selected) || null,
           queuedInput: gate.queued(b.sessionId, b),
           ...gate.retryQueue(b.sessionId, b),
@@ -816,7 +818,7 @@ export function apply(ctx, config = {}) {
       }
     }
     const browserInfo = await probeBrowserStatusCached(forceProbe);
-    maybeAutoRefreshWebModels(browserInfo);
+    if (allowDiscovery) maybeAutoRefreshWebModels(browserInfo);
     const auxRouting = getAuxRoutingConfig();
     const llm = typeof ctx.get === 'function' ? ctx.get('llm') : ctx.llm;
     const availableAuxModels = llm ? await listAvailableAuxModels(llm).catch(() => []) : [];
@@ -960,14 +962,23 @@ export function apply(ctx, config = {}) {
         },
       };
     }
+    getCdpActivity(request) {
+      const sid = request?.sessionId;
+      if (typeof sid !== 'string' || !sid || !ctx.agents.get(sid)) return { ok: false };
+      return geminiAdapter.getCdpActivity(sid, request);
+    }
     async syncCdpSession(request) {
       const sid = request && request.sessionId ? String(request.sessionId) : '';
       const mode = (request && typeof request.mode === 'string') ? request.mode : 'pull';
       const guarded = ['merge', 'accept_revision', 'retry_delivery', 'rebind_fresh', 'dsh_wins', 'recover_reply'].includes(mode);
+      const receive = mode === 'resume_reply' || mode === 'pause_reply';
       const followup = ['arm_followup', 'disarm_followup', 'discard_followup'].includes(mode);
-      if (!guarded && !followup && !['pull', 'pull_only', 'stop_waiting', 'resume_input'].includes(mode)) throw new Error('无效的同步操作。');
+      if (!guarded && !receive && !followup && !['pull', 'pull_only', 'stop_waiting', 'resume_input'].includes(mode)) throw new Error('无效的同步操作。');
       let syncRes;
-      if (mode === 'resume_input') {
+      if (receive) {
+        syncRes = ctx.agents.get(sid) ? geminiAdapter.receiveReply(sid, mode, request.syncToken)
+          : { ok: false, status: 'stale_confirmation' };
+      } else if (mode === 'resume_input') {
         syncRes = request.waitId && gate.retryQueue(sid).retryQueueToken === request.waitId
           ? await synchronize(sid, { mode: 'pull', retryToken: request.waitId })
           : { ok: false, status: 'stale_confirmation', message: '队列已变化，未发送。请重新核对。' };
@@ -975,9 +986,9 @@ export function apply(ctx, config = {}) {
       else if (mode === 'stop_waiting') syncRes = geminiAdapter.stopWaiting(sid, request.waitId);
       else syncRes = await synchronize(sid, { mode, syncToken: guarded ? (request.syncToken || '') : undefined });
       if (syncRes.status === 'rebound_fresh') writer.clearSession(sid);
-      runtime.refreshPool();
+      if (!receive) runtime.refreshPool();
       return {
-        ...(await buildUiStateAsync({ forceProbe: true })),
+        ...(await buildUiStateAsync({ forceProbe: !receive, allowDiscovery: !receive && mode !== 'recover_reply' })),
         cdpAction: {
           kind: 'sync',
           mode,

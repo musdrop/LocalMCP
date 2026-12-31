@@ -480,6 +480,7 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
   assistantMessageIds = [],
   contextReceipt = undefined,
   completion = '',
+  toolActivity,
 } = {}) {
   const curBinding = (bindingStore && typeof bindingStore.get === 'function' ? bindingStore.get(sessionId) : null) || binding || {};
   const prevLedger = normalizeLedger(curBinding.syncLedger || null);
@@ -612,6 +613,7 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
     ...(contextReceipt?.systemFullConfirmed && typeof contextReceipt.systemHash === 'string'
       ? { lastSystemHash: contextReceipt.systemHash } : (systemHash ? { lastSystemHash: systemHash } : {})),
     ...(contextReceipt !== undefined ? { contextReceipt: cloneValue(contextReceipt), resendAfterFork: undefined } : {}),
+    ...(toolActivity && { toolActivity }),
     // Always clear pendingDelivery on completed turn commit.
     pendingDelivery: undefined,
     syncLedger: {

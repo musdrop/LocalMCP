@@ -73,6 +73,10 @@ const REQUEST_VALIDATORS = {
     checkOptionalString(v, 'syncToken', 'syncCdpSession');
     checkOptionalString(v, 'waitId', 'syncCdpSession');
   },
+  getCdpActivity(v) {
+    for (const key of ['sessionId', 'id', 'syncToken']) checkOptionalString(v, key, 'getCdpActivity');
+    if (!v.sessionId || !!v.id === !!v.syncToken) throw new TypeError('Expected a session and one activity reference');
+  },
   updateSettings(v) {
     checkOptionalString(v, 'cdpUrl', 'updateSettings');
     checkOptionalString(v, 'mcpMentionName', 'updateSettings');
@@ -135,6 +139,7 @@ export const BRIDGE_RPC_METHODS = [
   ['unbindCdpSession', true],
   ['setAuxRouting', true],
   ['syncCdpSession', true],
+  ['getCdpActivity', true],
   ['updateSettings', true],
 ];
 

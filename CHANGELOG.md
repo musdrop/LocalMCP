@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Gemini Web Native For DSH / DSH 原生 Gemini Web 会话 (`dsh-plugin` v0.3.0)
 
+- Added read-only progress checks after an interrupted or timed-out reply. **Resume receiving** opens a live preview. **Recover reply** verifies the original question, web response, tool activity and local history before saving a reply on request.
+- Scoped bridge calls to individual submissions. Verified calls that missed native cards appear in a collapsed log under the recovered reply. Arguments, output and error text stay out of the log and the log stays out of model context.
+- Fixed the recurring `@LocalMCP` setup reminder. The plugin remembers real connector checks per browser, account slot and connector name, hides the first-use prompt for bound chats and still checks every send.
 - Fixed an interruption after a tool call when the user changed reasoning levels during a long Gemini Web reply. The current reply keeps its original settings and the next question uses the latest verified choice. **Recover reply** can now recognize earlier deliveries interrupted by this DSH validation error.
 - Paused queued retries when a bound Gemini tab stops responding or a model check cannot finish. A recovered tab or ordinary sync no longer sends the whole backlog. Keep one message in the DSH queue and confirm it, or remove them all.
 - Added automatic recovery for frozen and discarded Gemini tabs before sending. The plugin first tries to restore the original tab in the background and may bring it to the front once. A single new message continues after account, chat, draft and history checks. Passive checks never switch tabs.

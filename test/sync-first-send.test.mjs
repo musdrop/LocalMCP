@@ -97,11 +97,11 @@ function browser(t, { ws = false, browserEndpoint = true, onCreate, onWaiting, o
     const count = questions.length;
     const last = { lastUserId: count ? `u${count}` : '', lastUserText: p.prompt || '', userQueryCount: count };
     if (x.includes('const background =')) onProbe?.(p);
+    if (x.includes('const pairNodesInDocOrder')) return { ...base, busy: false, editing: false,
+      turns: p.history ?? questions.map((userText, i) => ({ containerId: `u${i + 1}`, userText, assistantText: 'ok' })) };
     if (x.includes('ready: inputFound')) return { ...base, ...last, ready: true, readyState: 'complete', responseCount: count,
       tabTaken: p.win[Symbol.for('__localmcp_tab_navigation_v1')]?.taken,
       documentId: p.documentId, busy: false, hasDraft: false, editing: false, needsLogin: false, background: true, ...p.baseline };
-    if (x.includes('const turns = []')) return { ...base, busy: false, editing: false,
-      turns: p.history ?? questions.map((userText, i) => ({ containerId: `u${i + 1}`, userText, assistantText: 'ok' })) };
     if (x.includes('alreadyOpen') && x.includes('openedMenu')) {
       p.opens++;
       if (!p.ready) return { found: false };

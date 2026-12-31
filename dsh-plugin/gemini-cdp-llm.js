@@ -16,6 +16,7 @@ import { GEMINI_THINKING_LEVELS } from './cdp/dom-selectors.js';
 import { openModelProbe, syncModelPicker } from './cdp/model-picker.js';
 import { createSyncCoordinator } from './sync/coordinator.js';
 import { canRecoverReply, createDeliveryJournal } from './sync/delivery.js';
+import { createDetachedMonitor } from './sync/detached.js';
 import { submitBoundPrompt } from './llm/submit.js';
 import { createReplyText } from './llm/reply-text.js';
 import { createFollowupQueue, imageDrainReady, sameFollowupTarget } from './llm/followups.js';
@@ -97,6 +98,7 @@ import {
   isSyntheticSystemUserMessage,
   isToolContinuationMessages,
   stripDshPromptWrappers,
+  toolRouteHint,
 } from './sync/envelope.js';
 
 import {
@@ -202,6 +204,10 @@ export function createGeminiCdpLlmAdapter({
   onWebTurnsPulled = null,
   onReplyRecovered = null,
   canRecoverInterrupted = null,
+  captureHostTurn = null,
+  hostTurnCancelled = null,
+  recoveredLocation = null,
+  useDeliveryRoutes = false,
   flushSession = null,
   isSessionBusy = null,
   isTabSessionBusy = isSessionBusy,
@@ -236,7 +242,24 @@ export function createGeminiCdpLlmAdapter({
   // to a tab created by this session, never a prompt, draft or CDP handle.
   const firstTabs = new Map();
   const followups = createFollowupQueue();
-  let lastConnector = null;
+  // This is evidence of the last actual mention selection, not a browser
+  // connectivity test. Never open the picker just to populate a badge.
+  const savedChecks = bindingStore.getMeta?.('connectorChecks');
+  const connectorChecks = new Map((Array.isArray(savedChecks) ? savedChecks : []).slice(-16)
+    .filter(row => /^[a-f0-9]{64}$/.test(row?.key) && ['ok', 'failed'].includes(row.status))
+    .map(row => [row.key, row.status]));
+  const connectorKey = (rt, account) => crypto.createHash('sha256').update(JSON.stringify([
+    computeModelSource(rt), normalizeAccountIndex(account), rt.mcpMentionName.replace(/^@+/, ''),
+  ])).digest('hex');
+  function recordConnector(rt, url, status) {
+    const key = connectorKey(rt, url);
+    if (connectorChecks.get(key) === status) return;
+    connectorChecks.delete(key);
+    connectorChecks.set(key, status);
+    if (connectorChecks.size > 16) connectorChecks.delete(connectorChecks.keys().next().value);
+    try { bindingStore.setMeta?.('connectorChecks', Array.from(connectorChecks, ([key, status]) => ({ key, status }))); }
+    catch { /* An optional indicator must never turn a completed click into a retry. */ }
+  }
   const pendingSessionInjections = new Map();
   const sessionStartLocks = new Map();
   const sessionSyncLocks = new Map();
@@ -311,6 +334,14 @@ export function createGeminiCdpLlmAdapter({
     if (turn) {
       turn.disposed = true;
       if (external) journal.interrupt(turn);
+      const watched = detached.ensure(sid);
+      if (watched) {
+        // A bridge invocation may have arrived after the last native batch.
+        // Already emitted cards contribute liveness but never a second row.
+        for (const [echoId, meta] of turn.bridgeCalls || []) {
+          if (meta.deliveryId === turn.deliveryId) detached.tool(sid, meta, turn.emittedToolCallIds.has(echoId));
+        }
+      }
       managedTabs.finish(sid, turn.tab?.id);
       const resolvers = turn.wakeResolvers.splice(0, turn.wakeResolvers.length);
       for (const fn of resolvers) {
@@ -551,7 +582,7 @@ export function createGeminiCdpLlmAdapter({
     return tab;
   }
 
-  async function acquireTargetSession(binding, signal, { existingOnly = false, retryTab, sid, preflight = false } = {}) {
+  async function acquireTargetSession(binding, signal, { existingOnly = false, retryTab, sid, preflight = false, watchOnly = false } = {}) {
     await managedTabs.beforeUse();
     const rt = readRuntimeSettings();
     const transport = await resolveCdpTransport({
@@ -566,6 +597,14 @@ export function createGeminiCdpLlmAdapter({
     });
 
     function selectTarget(tabs) {
+      if (watchOnly) {
+        const chat = extractGeminiChatId(binding?.chatUrl);
+        const matches = tabs.filter(t => chat && extractGeminiChatId(t.url) === chat && matchesGeminiAccount(t.url, binding.chatUrl));
+        const tab = matches.length === 1 && matches[0];
+        if (!tab || isTabBeingProbed(tab) || isTabBusyInActiveTurns(tab)
+          || bindingStore.isTabClaimedByOther?.(sid, tab.id, chat)) return null;
+        return tab;
+      }
       if (!retryTab) return managedTabs.select(tabs, binding, sid, transport.wsUrl);
       const tab = selectMatchingGeminiTab(tabs, retryTab);
       if (!tab || tab.url !== retryTab.href || (tab.wsUrl || transport.wsUrl) !== retryTab.wsUrl
@@ -602,7 +641,7 @@ export function createGeminiCdpLlmAdapter({
       return recoverPage(sid, binding, rt, transport, browserClient, signal, { previous });
     }
     let tab = selectTarget(tabs);
-    if (!tab && existingOnly) return null;
+    if (!tab && (existingOnly || watchOnly)) return null;
     let resumedTab = false;
     if (!tab && binding?.chatUrl) {
       tab = await restore();
@@ -1033,8 +1072,11 @@ export function createGeminiCdpLlmAdapter({
           sid,
           targetAccount,
         });
+        const pending = background ? bindingStore.list().filter(b => b.pendingDelivery) : [];
         for (const candidate of candidates) {
           if (signal?.aborted) break;
+          if (pending.some(b => b.tabId === candidate.tab.id || (b.chatUrl &&
+            extractGeminiChatId(b.chatUrl) === extractGeminiChatId(candidate.tab.url)))) continue;
           if (isTabBusyInActiveTurns(candidate.tab) || isTabBeingProbed(candidate.tab)) continue;
           let handle = null;
           let releaseLease = null;
@@ -1460,33 +1502,49 @@ export function createGeminiCdpLlmAdapter({
         || (status && !['in_sync', 'dsh_ahead', 'unknown', 'draft', 'web_busy', 'unavailable'].includes(status));
     },
   });
+  const readWeb = createHistoryPort({ acquire: acquireTargetSession, occupied: isTabBusyInActiveTurns,
+    pollIntervalMs, maxWaitMs: maxWaitMs ?? HISTORY_WAIT_MS, managedTabs });
+  const detached = createDetachedMonitor({ store: bindingStore, readWeb, stableMs, hostTurnCancelled, recoveredLocation,
+    warn: onTabError, token: (sid, binding) => coordinator.token(sid, binding),
+    active: sid => activeTurns.has(sid),
+    blocked: sid => sessionStartLocks.has(sid) || sessionSyncLocks.has(sid) || modelProbes.has(sid),
+  });
   const coordinator = createSyncCoordinator({
     store: bindingStore, status: setSyncState, locks: sessionSyncLocks, recover: journal.recover,
-    readWeb: createHistoryPort({ acquire: acquireTargetSession, occupied: isTabBusyInActiveTurns, pollIntervalMs, maxWaitMs: maxWaitMs ?? HISTORY_WAIT_MS, managedTabs }),
-    writeReply: onReplyRecovered, stableMs, commitReply: journal.commit, canRecoverInterrupted,
+    readWeb, recoveryGuard: detached.recoveryGuard, hostTurnCancelled,
+    writeReply: onReplyRecovered, stableMs, canRecoverInterrupted,
+    commitReply(sid, receipt) {
+      const toolActivity = detached.archive(sid, bindingStore.get(sid), receipt.assistantMessageIds[0]);
+      return journal.commit(sid, { ...receipt, toolActivity });
+    },
     readDsh: getDshConversationTurns || (() => []), writeDsh: onWebTurnsPulled,
     busy: (sid, inspect) => activeTurns.has(sid) || sessionStartLocks.has(sid) || (!inspect && isSessionBusy?.(sid)),
   });
 
   const adapter = {
     bindingStore,
+    startReplyMonitor: detached.start,
+    pollInterruptedReply: detached.poll,
+    receiveReply: detached.receive,
+    getCdpActivity: detached.details,
     startTabCleanup: managedTabs.start,
     collectIdleTabs: managedTabs.collect,
     async syncSessionFromWeb(sid, options = {}) {
       const prior = ['dsh_wins', 'rebind_fresh'].includes(options.mode) && bindingStore.get(sid);
       const result = await coordinator.sync(sid, options);
+      if (['reply_recovered', 'delivery_cleared', 'rebound_fresh', 'unbound'].includes(result.status)) detached.clear(sid);
       if (prior && result.status === 'rebound_fresh') managedTabs.retire(sid, prior);
       return result;
     },
     retireSessionTabs(sid) { managedTabs.retire(sid, bindingStore.get(sid)); },
-    clearSyncState(sid) {
+    clearSyncState(sid, { keepMonitor = false } = {}) {
+      if (keepMonitor) detached.pause(sid);
+      else detached.clear(sid);
       firstTabs.delete(sid);
       syncStates.delete(sid); coordinator.clear(sid); pendingSessionInjections.delete(sid); followups.clear(sid);
     },
-    connectorStatus() {
-      const rt = readRuntimeSettings();
-      return lastConnector && lastConnector.name === rt.mcpMentionName && lastConnector.url === rt.cdpUrl
-        ? lastConnector.status : 'unknown';
+    connectorStatus(pageUrl) {
+      return connectorChecks.get(connectorKey(readRuntimeSettings(), pageUrl || modelCatalog.activeAccount)) || 'unknown';
     },
     updateFollowup(sid, id, mode) {
       return followups.update(sid, bindingStore.get(sid), id, mode,
@@ -1506,10 +1564,12 @@ export function createGeminiCdpLlmAdapter({
         : binding?.syncLedger?.diverged ? 'diverged' : 'in_sync';
       const syncToken = coordinator.token(sid, binding);
       const turn = activeTurns.get(sid);
-      if (pending && (!turn || turn.stoppedWaiting)) return { ...followup, syncToken, syncStatus: fallback,
-        syncMessage: state?.syncMessage || '', canRecoverReply: canRecoverReply(binding, sid, canRecoverInterrupted) };
+      const activity = detached.view(sid, binding);
+      if (pending && (!turn || turn.stoppedWaiting)) return { ...followup, ...activity, syncToken, syncStatus: fallback,
+        syncMessage: state?.syncMessage || '', canRecoverReply: canRecoverReply(binding, sid, canRecoverInterrupted)
+          && (pending.stoppedWaiting || !hostTurnCancelled?.(sid, binding)) };
       const wait = turn?.wait;
-      return { ...followup, syncToken, revisionCount: binding?.syncLedger?.revisions?.length || 0, syncStatus: fallback, ...state,
+      return { ...followup, ...activity, syncToken, revisionCount: binding?.syncLedger?.revisions?.length || 0, syncStatus: fallback, ...state,
         ...(wait && !turn.stoppedWaiting ? { responseWait: { id: wait.id, startedAt: wait.startedAt, stage: wait.stage } } : {}) };
     },
     stopWaiting(sid, waitId) {
@@ -1547,11 +1607,29 @@ export function createGeminiCdpLlmAdapter({
       if (entry.timer) clearTimeout(entry.timer);
       return entry.resultPromise || entry.execResult;
     },
-    recordExternalToolCall(sessionId, { name, arguments: argsObj, execResult, resultPromise } = {}) {
+    recordExternalToolCall(sessionId, { name, arguments: argsObj, execResult, resultPromise,
+      callId: bridgeId, deliveryId, startedAt } = {}) {
       const sid = String(sessionId || '');
       const turn = activeTurns.get(sid);
-      if (!turn || turn.stoppedWaiting || turn.disposed || !name || (!execResult && !resultPromise)) return null;
+      if (!name || (!execResult && !resultPromise)) return null;
+      if (!turn) {
+        detached.tool(sid, { name, callId: bridgeId, deliveryId, startedAt, resultPromise, execResult });
+        return null;
+      }
+      if (turn.stoppedWaiting || turn.disposed || (deliveryId && deliveryId !== turn.deliveryId)) return null;
       const callId = `lmcp_echo_${crypto.randomBytes(6).toString('hex')}`;
+      if (bridgeId && deliveryId) {
+        // Hold only safe metadata plus a boolean result while the native loop
+        // owns the turn. No tool arguments or output enter detached storage.
+        const status = Promise.resolve(resultPromise || execResult).then(r => ({ isError: !r || !!r.isError }), () => ({ isError: true }));
+        const calls = turn.bridgeCalls ??= new Map();
+        const meta = { callId: bridgeId, name, startedAt, deliveryId, resultPromise: status };
+        calls.set(callId, meta);
+        status.then(() => {
+          meta.finishedAt = Date.now();
+          if (turn.emittedToolCallIds.has(callId)) calls.delete(callId);
+        });
+      }
       let argumentsJson = '{}';
       try {
         argumentsJson = JSON.stringify(argsObj && typeof argsObj === 'object' ? argsObj : {});
@@ -1635,6 +1713,7 @@ export function createGeminiCdpLlmAdapter({
         if (entry.timer) clearTimeout(entry.timer);
       }
       replayCache.clear();
+      detached.stop();
     },
     closeBrowserConnection() {
       if (sharedBrowserClient) {
@@ -2166,7 +2245,7 @@ export function createGeminiCdpLlmAdapter({
             expectedChatId: (binding && binding.chatUrl) ? extractGeminiChatId(binding.chatUrl) : null,
             wait: null,
             waitPolicy: rt.waitPolicy,
-            onConnectorStatus: status => { lastConnector = { status, name: rt.mcpMentionName, url: rt.cdpUrl }; },
+            onConnectorStatus: status => recordConnector(rt, turn.latestHref || tab.url, status),
             systemHash: binding?.lastSystemHash || '',
             runningTools: 0,
             pendingToolCalls: [],
@@ -2303,8 +2382,11 @@ export function createGeminiCdpLlmAdapter({
             if (settled?.chatUrl !== binding.chatUrl || settled.pendingDelivery) throw new Error('投递状态或绑定已变化，请核对后重试。');
             turn.binding = binding = settled;
           }
+          turn.hostTurn = captureHostTurn?.(sessionId);
+          if (useDeliveryRoutes && sessionId) turn.toolRoute = crypto.randomBytes(12).toString('hex');
           const outbound = buildGeminiOutboundPrompt({
             messages: msgs, system: options?.system, binding, sessionId, sessionAlias, sessionMeta,
+            toolRoute: turn.toolRoute,
             mcpMentionName: rt.mcpMentionName, queuedPassiveInjections: queuedPassive, resolveAttachmentPath,
           });
           const { promptText, mentionName, outboundImages, systemHash, contextReceipt, retryId, retryImages, supplement } = followups.attach(sessionId, binding, outbound);
@@ -2389,6 +2471,7 @@ export function createGeminiCdpLlmAdapter({
             turn.awaitingPostToolText = true;
             for (const tc of batch) {
               if (turn.emittedToolCallIds) turn.emittedToolCallIds.add(tc.callId);
+              if (turn.bridgeCalls?.get(tc.callId)?.finishedAt) turn.bridgeCalls.delete(tc.callId);
               const idx = nextBlockIndex++;
               yield { type: 'block-start', index: idx, blockType: 'tool-call' };
               yield {
@@ -2636,8 +2719,14 @@ export function createGeminiCdpLlmAdapter({
                     resetTurnStreamingState(turn, nextBaseline);
                     turn.injectionDrainCount += 1;
                     turn.contextReceipt = contextReceipt;
+                    let promptText = injectionText;
+                    if (turn.toolRoute) {
+                      turn.toolRoute = crypto.randomBytes(12).toString('hex');
+                      const hint = toolRouteHint(turn.sessionAlias || sessionId, turn.toolRoute);
+                      promptText = [`<dsh-bind>${hint}</dsh-bind>`, injectionText].filter(Boolean).join('\n\n');
+                    }
                     await submitBoundPrompt(turn, nextBaseline, journal, {
-                      promptText: injectionText, images: userImages, toolImages: queuedImages, followup: true, pollIntervalMs, mentionTimeoutMs,
+                      promptText, images: userImages, toolImages: queuedImages, followup: true, pollIntervalMs, mentionTimeoutMs,
                     });
                     turn.previousDelivery = null;
                     turn.pendingInjections.splice(0, queuedBatch.length);

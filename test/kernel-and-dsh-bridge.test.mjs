@@ -3889,19 +3889,24 @@ test('Gemini Web Native For DSH: unified model selector badges (Auto / Current /
   assert.equal(Object.prototype.hasOwnProperty.call(resolvedOther, 'badge'), false);
 });
 
-test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance & /gemini + /localmcp slash commands', async (t) => {
+test('DSH Plugin Host/Client RPC contract parity (19 methods), Client compliance & /gemini + /localmcp slash commands', async (t) => {
   const dir = makeTempDir('localmcp-contract-parity-');
 
-  // 1. Verify Host rpc-contract.js exports and 18-method descriptors + codec field validation
+  // 1. Verify Host rpc-contract.js exports and 19-method descriptors + codec field validation
   assert.equal(PACKAGE_NAME, 'localmcp-dsh-session-bridge');
   assert.equal(REMOTE_SERVICE_NAME, 'localmcpBridge');
-  assert.equal(BRIDGE_RPC_METHODS.length, 18);
-  assert.equal(BRIDGE_REMOTE_INVOCATIONS.length, 18);
+  assert.equal(BRIDGE_RPC_METHODS.length, 19);
+  assert.equal(BRIDGE_REMOTE_INVOCATIONS.length, 19);
   assert.deepEqual(
     BRIDGE_REMOTE_INVOCATIONS.map((d) => [d.method, d.parameters.length === 1]),
     BRIDGE_RPC_METHODS,
   );
-  assert.equal(buildBridgeRemoteInvocations(BRIDGE_RPC_METHODS).length, 18);
+  assert.equal(buildBridgeRemoteInvocations(BRIDGE_RPC_METHODS).length, 19);
+  const syncCdpIdx = BRIDGE_RPC_METHODS.findIndex(([m]) => m === 'syncCdpSession');
+  assert.ok(syncCdpIdx >= 0, 'syncCdpSession must be declared');
+  assert.deepEqual(BRIDGE_RPC_METHODS[syncCdpIdx + 1], ['getCdpActivity', true]);
+  const activityDesc = BRIDGE_REMOTE_INVOCATIONS.find((d) => d.method === 'getCdpActivity');
+  assert.ok(activityDesc && activityDesc.parameters.length === 1);
   const updateSettingsDesc = BRIDGE_REMOTE_INVOCATIONS.find((d) => d.method === 'updateSettings');
   assert.ok(updateSettingsDesc && updateSettingsDesc.parameters.length === 1);
   const updateCodec = updateSettingsDesc.parameters[0].codec.create();
@@ -3912,7 +3917,7 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
   assert.throws(() => updateCodec.parse({ port: 'not-a-number' }), /finite number/);
   assert.throws(() => updateCodec.parse({ cdpUrl: 123 }), /string/);
 
-  // 2. Verify Client client.js declares the exact same 18 [method, hasRequest] tuples
+  // 2. Verify Client client.js declares the exact same 19 [method, hasRequest] tuples
   const clientSrc = fs.readFileSync(new URL('../dsh-plugin/client.js', import.meta.url), 'utf8');
   const match = clientSrc.match(/const BRIDGE_RPC_METHODS = (\[[\s\S]*?\]);/);
   assert.ok(match, 'client.js must declare BRIDGE_RPC_METHODS');
@@ -4068,7 +4073,7 @@ test('DSH Plugin Host/Client RPC contract parity (18 methods), Client compliance
     assert.equal(typeof remoteService[method], 'function', `Missing remote service method: ${method}`);
   }
   assert.ok(typertSpec && typertSpec.package === PACKAGE_NAME);
-  assert.equal(typertSpec.invocations.length, 18);
+  assert.equal(typertSpec.invocations.length, 19);
 
   // Native LLM adapter uses unified Gemini Web branding
   assert.ok(registeredLlm && registeredLlm.providers.includes(GEMINI_CDP_PROVIDER_ID));
@@ -5596,4 +5601,483 @@ test('Gemini CDP mid-turn WebSocket drop reconnects transparently, disposeActive
   await disposePromise;
   assert.ok(disposePolls >= 1, 'stream must have entered polling loop before disposeActiveTurn');
   assert.equal(disposeFinish?.reason?.kind, 'aborted', 'disposeActiveTurn must exit cleanly as aborted instead of throwing CDP connection is closed');
+});
+
+test('DSH Plugin exact delivery MCP routing: toolRoute validation, fail-closed stale guards, sync throw settlement, listener fields & recentCalls redaction', async (t) => {
+  const dir = makeTempDir('localmcp-delivery-route-');
+  let now = 1_850_000_000_000;
+  const bindingsFile = path.join(dir, 'bindings.json');
+  const store = createGeminiBindingStore({ stateFile: bindingsFile });
+
+  const routeA = '0123456789abcdef01234567';
+  const routeB = 'fedcba9876543210fedcba98';
+  const routeProv = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+  const routeDormant = 'bbbbbbbbbbbbbbbbbbbbbbbb';
+  const wrongRoute = 'cccccccccccccccccccccccc';
+
+  const agentA = { id: 'session-route-aaa1', session: { id: 'session-route-aaa1', header: { cwd: path.join(dir, 'alpha') }, deriveMessages: () => [] } };
+  const agentB = { id: 'session-route-bbb2', session: { id: 'session-route-bbb2', header: { cwd: path.join(dir, 'beta') }, deriveMessages: () => [] } };
+  const agentProv = { id: 'session-route-ppp3', session: { id: 'session-route-ppp3', header: { cwd: path.join(dir, 'prov') }, deriveMessages: () => [] } };
+  const agentDormant = { id: 'session-route-ddd4', session: { id: 'session-route-ddd4', header: { cwd: path.join(dir, 'dorm') }, deriveMessages: () => [] } };
+  const agentMap = new Map([
+    [agentA.id, agentA],
+    [agentB.id, agentB],
+    [agentProv.id, agentProv],
+    [agentDormant.id, agentDormant],
+  ]);
+
+  store.set(agentA.id, {
+    chatUrl: 'https://gemini.google.com/app/route-a',
+    alias: 'alpha',
+    lastActiveAt: now,
+    pendingDelivery: {
+      id: 'deliv-a-1',
+      toolRoute: routeA,
+      acknowledged: false,
+    },
+  });
+  store.set(agentB.id, {
+    chatUrl: 'https://gemini.google.com/app/route-b',
+    alias: 'beta',
+    lastActiveAt: now - 1000,
+    pendingDelivery: {
+      id: 'deliv-b-1',
+      toolRoute: routeB,
+      acknowledged: true,
+    },
+  });
+  // Provisional first turn: pendingDelivery exists in store without chatUrl yet.
+  store.set(agentProv.id, {
+    lastActiveAt: now,
+    pendingDelivery: {
+      id: 'deliv-prov-1',
+      toolRoute: routeProv,
+      acknowledged: false,
+    },
+  });
+  // Dormant bound session with active unacked pendingDelivery.
+  const dormantTs = now - (DEFAULT_DORMANT_AFTER_MS + 60_000);
+  store.set(agentDormant.id, {
+    chatUrl: 'https://gemini.google.com/app/route-d',
+    alias: 'dorm',
+    lastActiveAt: dormantTs,
+    pendingDelivery: {
+      id: 'deliv-dorm-1',
+      toolRoute: routeDormant,
+      acknowledged: false,
+    },
+  });
+
+  let execBehavior = 'ok';
+  let throwWithInitiator = false;
+  const executed = [];
+  const initiators = [];
+  const startedEvents = [];
+  let forceStoreGetThrow = false;
+
+  const wrappedStore = {
+    list: () => store.list(),
+    get: (sid) => {
+      if (forceStoreGetThrow) throw new Error('store read boom');
+      return store.get(sid);
+    },
+    set: (sid, patch) => store.set(sid, patch),
+    delete: (sid) => store.delete(sid),
+  };
+
+  const poolCtx = {
+    agents: {
+      list: () => Array.from(agentMap.values()),
+      get: (id) => agentMap.get(id),
+      withInitiator: (agent, fn) => {
+        initiators.push(agent && agent.id);
+        if (throwWithInitiator) throw new Error(`init fail ${routeA}`);
+        return fn();
+      },
+    },
+    tools: {
+      getAll: (agent) => {
+        const defs = [{
+          name: 'read',
+          description: 'Read a file',
+          parameters: { type: 'object', properties: { secret_path: { type: 'string' } }, additionalProperties: false },
+        }];
+        if (agent.id === agentB.id) {
+          defs.push({
+            name: 'beta_only',
+            description: 'Beta only tool',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+          });
+        }
+        return defs;
+      },
+      execute: ({ calls, agent }) => {
+        const c = calls[0];
+        const parsedArgs = JSON.parse(c.arguments);
+        assert.equal(Object.prototype.hasOwnProperty.call(parsedArgs, 'dsh_session'), false);
+        executed.push({ id: c.id, agentId: agent.id, name: c.name, args: parsedArgs });
+        if (execBehavior === 'sync-throw') {
+          throw new Error(`sync boom secret-err token=${routeA}`);
+        }
+        if (execBehavior === 'async-reject') {
+          return Promise.reject(new Error(`async boom secret-err token=${routeA}`));
+        }
+        if (execBehavior === 'empty-batch') {
+          return Promise.resolve({ results: [] });
+        }
+        if (execBehavior === 'tool-error') {
+          return Promise.resolve({
+            results: [{
+              result: {
+                isError: true,
+                error: { message: `tool-err-secret ${routeA}` },
+                content: [{ type: 'text', text: `tool-err-output ${routeA}` }],
+              },
+            }],
+          });
+        }
+        return Promise.resolve({
+          results: [{
+            result: {
+              isError: false,
+              content: [{ type: 'text', text: `SECRET_OUTPUT_OK:${agent.id}` }],
+            },
+          }],
+        });
+      },
+    },
+    get: () => undefined,
+  };
+
+  const runtime = createBridgeRuntime(poolCtx, {
+    port: 0,
+    ephemeralToken: true,
+    bindingStore: wrappedStore,
+    now: () => now,
+  });
+  runtime.setToolStartedListener((ev) => {
+    startedEvents.push(ev);
+    return `replay-${startedEvents.length}`;
+  });
+  runtime.ensureSessionExposed(agentProv.id, { alias: 'prov' });
+
+  const info = await runtime.mcpServer.start();
+  t.after(() => runtime.mcpServer.close());
+
+  // 1. Outbound tools/list, bridge state, and /health must not leak pendingDelivery / toolRoute / deliveryId / ~lmcp~
+  const listRes = await rpcPost(info.url, runtime.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const listStr = JSON.stringify(listRes.json);
+  const state0 = runtime.buildBridgeState();
+  const state0Str = JSON.stringify(state0);
+  const healthRes = await fetch(`http://127.0.0.1:${info.port}/health`, {
+    headers: { Authorization: `Bearer ${runtime.token}` },
+  });
+  const healthStr = await healthRes.text();
+  for (const text of [listStr, state0Str, healthStr]) {
+    for (const secret of [routeA, routeB, routeProv, routeDormant, 'deliv-a-1', 'deliv-b-1', 'pendingDelivery', 'toolRoute', '~lmcp~']) {
+      assert.equal(text.includes(secret), false, `Outbound surface leaked ${secret}`);
+    }
+  }
+
+  // 2. Valid tagged call by alias on active unacked pendingDelivery succeeds with exact listener fields & redacted recentCalls
+  const okCall = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'SUPER_SECRET_ARG.txt', dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  assert.equal(okCall.json.result.isError, undefined);
+  assert.equal(okCall.json.result.content[0].text, `SECRET_OUTPUT_OK:${agentA.id}`);
+  assert.equal(executed.length, 1);
+  assert.equal(initiators.at(-1), agentA.id);
+  assert.equal(startedEvents.length, 1);
+  assert.equal(startedEvents[0].sessionId, agentA.id);
+  assert.equal(startedEvents[0].sessionAlias, 'alpha');
+  assert.equal(startedEvents[0].toolName, 'read');
+  assert.deepEqual(startedEvents[0].args, { secret_path: 'SUPER_SECRET_ARG.txt' });
+  assert.equal(startedEvents[0].callId, executed[0].id);
+  assert.equal(typeof startedEvents[0].startedAt, 'number');
+  assert.equal(startedEvents[0].deliveryId, 'deliv-a-1');
+  assert.equal((await startedEvents[0].resultPromise).isError, false);
+
+  const stateAfterTagged = runtime.buildBridgeState();
+  assert.equal(stateAfterTagged.recentCalls.length, 1);
+  const taggedRec = stateAfterTagged.recentCalls[0];
+  assert.deepEqual(Object.keys(taggedRec).sort(), ['durationMs', 'id', 'startedAt', 'status', 'tool']);
+  assert.equal(taggedRec.tool, 'read');
+  assert.equal(taggedRec.status, 'ok');
+  assert.equal(typeof taggedRec.startedAt, 'number');
+  assert.equal(typeof taggedRec.durationMs, 'number');
+  assert.equal(JSON.stringify(taggedRec).includes('SUPER_SECRET_ARG'), false);
+  assert.equal(JSON.stringify(taggedRec).includes('SECRET_OUTPUT_OK'), false);
+  assert.equal(JSON.stringify(taggedRec).includes(routeA), false);
+  assert.equal(JSON.stringify(taggedRec).includes('deliv-a-1'), false);
+
+  // 3. Valid tagged call by full sessionId and on provisional first turn
+  const okById = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'by-id.txt', dsh_session: `${agentB.id}~lmcp~${routeB}` } },
+  });
+  assert.equal(okById.json.result.isError, undefined);
+  assert.equal(startedEvents.at(-1).deliveryId, 'deliv-b-1');
+  assert.equal(startedEvents.at(-1).sessionId, agentB.id);
+
+  const okProv = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'prov.txt', dsh_session: `prov~lmcp~${routeProv}` } },
+  });
+  assert.equal(okProv.json.result.isError, undefined);
+  assert.equal(startedEvents.at(-1).deliveryId, 'deliv-prov-1');
+  assert.equal(startedEvents.at(-1).sessionId, agentProv.id);
+
+  // 4. Stale / malformed / wrong-scope tagged calls fail closed with zero execution, no recentCalls entry, and no route token echo
+  const badSelectors = [
+    `alpha~lmcp~${wrongRoute}`,
+    `alpha~lmcp~${routeB}`,
+    `alpha~lmcp~${routeA.toUpperCase()}`,
+    `alpha~lmcp~${routeA.slice(0, 23)}`,
+    `alpha~lmcp~${routeA}0`,
+    'alpha~lmcp~',
+    `~lmcp~${routeA}`,
+    `alpha~LMCP~${routeA}`,
+    `alpha~lmcp~foo~lmcp~${routeA}`,
+    `alpha ~lmcp~${routeA}`,
+    `unknown~lmcp~${routeA}`,
+  ];
+  const execBeforeBad = executed.length;
+  const startedBeforeBad = startedEvents.length;
+  const callsBeforeBad = runtime.buildBridgeState().recentCalls.length;
+  for (let i = 0; i < badSelectors.length; i += 1) {
+    const sel = badSelectors[i];
+    const res = await rpcPost(info.url, runtime.token, {
+      jsonrpc: '2.0',
+      id: 100 + i,
+      method: 'tools/call',
+      params: { name: 'read', arguments: { secret_path: 'blocked.txt', dsh_session: sel } },
+    });
+    assert.equal(res.json.result.isError, true, `Expected failure for selector: ${sel}`);
+    const msg = res.json.result.content[0].text;
+    assert.match(msg, /dsh_session/);
+    assert.equal(msg.includes(routeA), false);
+    assert.equal(msg.includes(routeB), false);
+    assert.equal(msg.includes(wrongRoute), false);
+    assert.equal(msg.includes(routeA.toUpperCase()), false);
+  }
+  assert.equal(executed.length, execBeforeBad);
+  assert.equal(startedEvents.length, startedBeforeBad);
+  assert.equal(runtime.buildBridgeState().recentCalls.length, callsBeforeBad);
+
+  // 5. Dormant session: stale token must NOT wake; valid token wakes and executes
+  const dormStale = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 201,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { dsh_session: `dorm~lmcp~${wrongRoute}` } },
+  });
+  assert.equal(dormStale.json.result.isError, true);
+  assert.equal(runtime.getExposureState(agentDormant.id).state, 'dormant');
+  assert.equal(store.get(agentDormant.id).lastActiveAt, dormantTs);
+  assert.equal(executed.length, execBeforeBad);
+
+  const dormOk = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 202,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { dsh_session: `dorm~lmcp~${routeDormant}` } },
+  });
+  assert.equal(dormOk.json.result.isError, undefined);
+  assert.equal(runtime.getExposureState(agentDormant.id).state, 'active');
+  assert.equal(startedEvents.at(-1).deliveryId, 'deliv-dorm-1');
+
+  // 6. Cancelled, checkpointed, missing id, cleared pendingDelivery, and store.get throw all fail closed
+  const invalidPendingCases = [
+    { id: 'deliv-a-2', toolRoute: routeA, cancelled: true },
+    { id: 'deliv-a-3', toolRoute: routeA, checkpoint: { assistantHash: 'abc' } },
+    { id: '', toolRoute: routeA },
+    { toolRoute: routeA },
+    undefined,
+  ];
+  const execBeforeInvalid = executed.length;
+  for (let i = 0; i < invalidPendingCases.length; i += 1) {
+    store.set(agentA.id, { pendingDelivery: invalidPendingCases[i] });
+    const res = await rpcPost(info.url, runtime.token, {
+      jsonrpc: '2.0',
+      id: 300 + i,
+      method: 'tools/call',
+      params: { name: 'read', arguments: { dsh_session: `alpha~lmcp~${routeA}` } },
+    });
+    assert.equal(res.json.result.isError, true);
+    assert.match(res.json.result.content[0].text, /dsh_session/);
+    assert.equal(res.json.result.content[0].text.includes(routeA), false);
+  }
+  store.set(agentA.id, { pendingDelivery: { id: 'deliv-a-1', toolRoute: routeA, acknowledged: false } });
+  forceStoreGetThrow = true;
+  const storeThrowRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 320,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  forceStoreGetThrow = false;
+  assert.equal(storeThrowRes.json.result.isError, true);
+  assert.equal(storeThrowRes.json.result.content[0].text.includes(routeA), false);
+  assert.equal(executed.length, execBeforeInvalid);
+
+  // 7. Tagged call requesting a tool owned only by another session does NOT suggest retrying with another bare alias
+  const missingToolRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 330,
+    method: 'tools/call',
+    params: { name: 'beta_only', arguments: { dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  assert.equal(missingToolRes.json.result.isError, true);
+  assert.doesNotMatch(missingToolRes.json.result.content[0].text, /Available in exposed session|dsh_session="beta"/);
+  assert.equal(missingToolRes.json.result.content[0].text.includes(routeA), false);
+
+  // 8. Sync throw, async reject, tool error, empty batch, and withInitiator throw settle cleanly as isError with native replay & route redaction
+  execBehavior = 'sync-throw';
+  const execBeforeSync = executed.length;
+  const startedBeforeSync = startedEvents.length;
+  const syncRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 401,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'SYNC_ARG_SECRET', dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  assert.equal(syncRes.json.result.isError, true);
+  assert.equal(executed.length, execBeforeSync + 1, 'tool must execute exactly once on sync throw');
+  assert.equal(startedEvents.length, startedBeforeSync + 1, 'onToolStartedListener must fire even on sync throw');
+  assert.equal(startedEvents.at(-1).deliveryId, 'deliv-a-1');
+  const syncReplay = await startedEvents.at(-1).resultPromise;
+  assert.equal(syncReplay.isError, true);
+  assert.equal(syncRes.json.result.content[0].text.includes(routeA), false);
+  assert.equal(syncReplay.error.message.includes(routeA), false);
+  const syncRec = runtime.buildBridgeState().recentCalls[0];
+  assert.deepEqual(Object.keys(syncRec).sort(), ['durationMs', 'id', 'startedAt', 'status', 'tool']);
+  assert.equal(syncRec.status, 'error');
+  assert.equal(JSON.stringify(syncRec).includes('SYNC_ARG_SECRET'), false);
+  assert.equal(JSON.stringify(syncRec).includes('secret-err'), false);
+
+  execBehavior = 'async-reject';
+  const asyncRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 402,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'ASYNC_ARG_SECRET', dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  assert.equal(asyncRes.json.result.isError, true);
+  assert.equal(asyncRes.json.result.content[0].text.includes(routeA), false);
+  assert.equal((await startedEvents.at(-1).resultPromise).isError, true);
+
+  execBehavior = 'tool-error';
+  const toolErrRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 403,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'TOOL_ERR_ARG', dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  assert.equal(toolErrRes.json.result.isError, true);
+  assert.equal(toolErrRes.json.result.content[0].text.includes(routeA), false);
+  const toolErrRec = runtime.buildBridgeState().recentCalls[0];
+  assert.deepEqual(Object.keys(toolErrRec).sort(), ['durationMs', 'id', 'startedAt', 'status', 'tool']);
+  assert.equal(toolErrRec.status, 'error');
+  assert.equal(JSON.stringify(toolErrRec).includes('tool-err-secret'), false);
+
+  execBehavior = 'empty-batch';
+  const emptyRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 404,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  assert.equal(emptyRes.json.result.isError, true);
+  assert.equal(runtime.buildBridgeState().recentCalls[0].status, 'error');
+
+  execBehavior = 'ok';
+  throwWithInitiator = true;
+  const execBeforeInitErr = executed.length;
+  const initErrRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 405,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { dsh_session: `alpha~lmcp~${routeA}` } },
+  });
+  throwWithInitiator = false;
+  assert.equal(initErrRes.json.result.isError, true);
+  assert.equal(initErrRes.json.result.content[0].text.includes(routeA), false);
+  assert.equal(executed.length, execBeforeInitErr);
+  assert.equal((await startedEvents.at(-1).resultPromise).isError, true);
+
+  // 9. Untagged call with active pendingDelivery still routes normally, passes deliveryId: undefined, AND redacts recentCalls
+  const untaggedPending = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 501,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'UNTAGGED_PENDING_SECRET', dsh_session: 'alpha' } },
+  });
+  assert.equal(untaggedPending.json.result.isError, undefined);
+  assert.equal(startedEvents.at(-1).deliveryId, undefined);
+  assert.equal(typeof startedEvents.at(-1).callId, 'string');
+  assert.equal(typeof startedEvents.at(-1).startedAt, 'number');
+  const untaggedPendingRec = runtime.buildBridgeState().recentCalls[0];
+  assert.deepEqual(Object.keys(untaggedPendingRec).sort(), ['durationMs', 'id', 'startedAt', 'status', 'tool']);
+  assert.equal(JSON.stringify(untaggedPendingRec).includes('UNTAGGED_PENDING_SECRET'), false);
+
+  // 10. Untagged call WITHOUT pendingDelivery keeps legacy recentCalls fields unchanged
+  store.set(agentA.id, { pendingDelivery: undefined });
+  const untaggedClean = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 502,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { secret_path: 'LEGACY_ARG_VISIBLE', dsh_session: 'alpha' } },
+  });
+  assert.equal(untaggedClean.json.result.isError, undefined);
+  assert.equal(startedEvents.at(-1).deliveryId, undefined);
+  const legacyRec = runtime.buildBridgeState().recentCalls[0];
+  assert.equal(legacyRec.sessionId, agentA.id);
+  assert.equal(legacyRec.sessionAlias, 'alpha');
+  assert.match(legacyRec.argsSummary, /LEGACY_ARG_VISIBLE/);
+  assert.equal(legacyRec.error, null);
+
+  // 11. Manual mode (no bindingStore): tagged route fails closed; untagged call keeps legacy behavior
+  const manualAgent = { id: 'session-manual-1', session: { id: 'session-manual-1', header: { cwd: dir }, deriveMessages: () => [] } };
+  let manualExec = 0;
+  const manualRuntime = createBridgeRuntime({
+    agents: { list: () => [manualAgent], get: (id) => (id === manualAgent.id ? manualAgent : undefined) },
+    tools: {
+      getAll: () => [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: { p: { type: 'string' } } } }],
+      execute: async () => {
+        manualExec += 1;
+        return { results: [{ result: { isError: false, content: [{ type: 'text', text: 'manual-ok' }] } }] };
+      },
+    },
+    get: () => undefined,
+  }, { port: 0, ephemeralToken: true });
+  const manualInfo = await manualRuntime.mcpServer.start();
+  t.after(() => manualRuntime.mcpServer.close());
+  manualRuntime.exposeSession(manualAgent.id, { alias: 'man', makeDefault: true });
+
+  const manualTagged = await rpcPost(manualInfo.url, manualRuntime.token, {
+    jsonrpc: '2.0',
+    id: 601,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { p: 'x', dsh_session: `man~lmcp~${routeA}` } },
+  });
+  assert.equal(manualTagged.json.result.isError, true);
+  assert.equal(manualTagged.json.result.content[0].text.includes(routeA), false);
+  assert.equal(manualExec, 0);
+
+  const manualLegacy = await rpcPost(manualInfo.url, manualRuntime.token, {
+    jsonrpc: '2.0',
+    id: 602,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { p: 'manual-arg' } },
+  });
+  assert.equal(manualLegacy.json.result.isError, undefined);
+  assert.equal(manualExec, 1);
+  assert.match(manualRuntime.buildBridgeState().recentCalls[0].argsSummary, /manual-arg/);
 });

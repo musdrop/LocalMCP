@@ -21,11 +21,12 @@ import {
   buildReadyAndBaselineScript,
   buildThinkingLevelScript,
   buildVerifyComposerScript,
+  buildWatchReplyScript,
   buildWatchTabScript,
   guardPickerPage,
 } from '../dsh-plugin/cdp/dom-scripts.js';
 import { syncModelPicker } from '../dsh-plugin/cdp/model-picker.js';
-import { readReadyProbe } from '../dsh-plugin/cdp/history.js';
+import { createHistoryPort, readReadyProbe } from '../dsh-plugin/cdp/history.js';
 import { createGeminiBindingStore, createGeminiCdpLlmAdapter, GEMINI_CDP_PROVIDER_ID } from '../dsh-plugin/gemini-cdp-llm.js';
 import { watchModelSelections } from '../dsh-plugin/host/model-selection.js';
 import {
@@ -2806,4 +2807,345 @@ test('ephemeral <elicitations> widgets are excluded from response text so collap
   const afterNextTurnBase = run(buildReadyAndBaselineScript());
   assert.equal(afterNextTurnConv.turns[0].assistantText, whileLatestRead.text);
   assert.equal(afterNextTurnBase.responseTextHeads[0], whileLatestBase.responseTextHeads[0]);
+});
+
+test('buildWatchReplyScript: busy streaming parity, no thoughts/tool UI, recycled check against earlier turns, numeric activity', () => {
+  const chatUrl = 'https://gemini.google.com/u/1/app/chatwatch1';
+  const makeEditor = (el) => {
+    const editor = el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } });
+    // Accessing composer draft text must never happen in watch_reply.
+    for (const prop of ['value', 'textContent', 'innerText']) {
+      Object.defineProperty(editor, prop, {
+        get() { throw new Error(`watch_reply must not read composer.${prop}`); },
+      });
+    }
+    return editor;
+  };
+
+  const { doc, el, run } = makeDomEnv([], { href: chatUrl });
+  const repeated = '这是一段足够长且完全相同的历史回复内容，用于验证防闪回检测不会因为仅返回末两轮而漏检更早轮次。';
+  const turn0 = el('div', {
+    id: 'conv-0',
+    classes: ['conversation-container'],
+    children: [
+      el('user-query', { id: 'u-0', children: [el('div', { classes: ['query-text'], children: [textNode('Q0')] })] }),
+      el('model-response', { id: 'r-0', children: [el('message-content', { children: [el('div', { classes: ['markdown', 'markdown-main-panel'], children: [textNode(repeated)] })] })] }),
+    ],
+  });
+  const turn1 = el('div', {
+    id: 'conv-1',
+    classes: ['conversation-container'],
+    children: [
+      el('user-query', { id: 'u-1', children: [el('div', { classes: ['query-text'], children: [textNode('Q1')] })] }),
+      el('model-response', { id: 'r-1', children: [el('message-content', { children: [el('div', { classes: ['markdown', 'markdown-main-panel'], children: [textNode('Unique baseline reply.')] })] })] }),
+    ],
+  });
+  const q2 = el('user-query', {
+    id: 'u-2',
+    children: [
+      el('div', { classes: ['query-text'], children: [textNode('Q2 with attachment')] }),
+      el('user-query-file-preview', { attrs: { 'data-filename': 'note.txt' } }),
+    ],
+  });
+  const stopBtn = el('button', { classes: ['stop-button'], attrs: { 'aria-label': 'Stop' } });
+  const turn2 = el('div', {
+    id: 'conv-2',
+    classes: ['conversation-container'],
+    children: [q2],
+  });
+  const editor = makeEditor(el);
+  doc.childNodes = [turn0, turn1, turn2, editor, stopBtn];
+
+  const watchOpts = { expectedChatId: 'app:chatwatch1', expectedAccountIndex: '1' };
+  // Busy with NO model-response node yet must still return the verifiable user turn.
+  const noResp = run(buildWatchReplyScript(watchOpts));
+  assert.equal(noResp.status, 'ok');
+  assert.equal(noResp.busy, true);
+  assert.equal(noResp.turns.length, 2);
+  // Each simulated evaluation runs in a separate VM realm, as with CDP.
+  const compareTail = (watch, full) => assert.deepEqual(structuredClone(watch.turns), structuredClone(full.turns.slice(-2)));
+  compareTail(noResp, run(buildReadConversationTurnsScript({ recovery: true })));
+  assert.equal(noResp.turns[1].userText, 'Q2 with attachment\n[附件: note.txt]');
+  assert.equal(noResp.turns[1].userAttachmentCount, 1);
+  assert.equal(noResp.turns[1].assistantText, '');
+  assert.equal(noResp.activity, 0);
+  assert.equal('hasDraft' in noResp, false);
+
+  // Thoughts and tool UI only: assistantText stays empty and mutating them must not change activity.
+  const thoughts = el('model-thoughts', { children: [el('p', { children: [textNode('secret thought 1')] })] });
+  const toolCard = el('tool-call-card', { children: [el('div', { children: [textNode('tool running')] })] });
+  const r2 = el('model-response', { id: 'r-2', children: [thoughts, toolCard] });
+  turn2.appendChild(r2);
+  const thoughtsOnly = run(buildWatchReplyScript(watchOpts));
+  assert.equal(thoughtsOnly.busy, true);
+  assert.equal(thoughtsOnly.turns[1].assistantText, '');
+  assert.equal(Number.isSafeInteger(thoughtsOnly.activity), true);
+  thoughts.appendChild(el('p', { children: [textNode('secret thought 2'.repeat(50))] }));
+  toolCard.appendChild(el('div', { children: [textNode('tool detail updated')] }));
+  const thoughtsUpdated = run(buildWatchReplyScript(watchOpts));
+  assert.equal(thoughtsUpdated.activity, thoughtsOnly.activity);
+  assert.equal(thoughtsUpdated.turns[1].assistantText, '');
+
+  // Streaming recycled text copied from turn 0 (outside the returned tail) must still set recycledText: true.
+  const bodyPanel = el('div', { classes: ['markdown', 'markdown-main-panel'], children: [textNode(repeated)] });
+  r2.appendChild(el('message-content', { children: [bodyPanel] }));
+  const recycled = run(buildWatchReplyScript(watchOpts));
+  const fullRecycled = run(buildReadConversationTurnsScript({ recovery: true }));
+  assert.equal(recycled.turns.length, 2);
+  compareTail(recycled, fullRecycled);
+  assert.equal(recycled.turns[1].recycledText, true);
+  assert.ok(recycled.activity > thoughtsOnly.activity);
+
+  // Visible new reply + terminal marker matches buildReadConversationTurnsScript({ recovery: true }) identically.
+  bodyPanel.textContent = 'Streaming visible answer.';
+  r2.appendChild(el('response-info-line', {
+    children: [el('div', { classes: ['info-content'], children: [textNode('你已停止生成')] })],
+  }));
+  const stopped = run(buildWatchReplyScript(watchOpts));
+  const fullStopped = run(buildReadConversationTurnsScript({ recovery: true }));
+  compareTail(stopped, fullStopped);
+  assert.equal(stopped.turns[1].terminal, 'stopped');
+  assert.equal(stopped.turns[1].assistantText, 'Streaming visible answer.\n\n[用户已停止生成]');
+  assert.equal(stopped.turns[1].assistantText.includes('secret thought'), false);
+  assert.equal(stopped.turns[1].assistantText.includes('tool running'), false);
+
+  // Malformed single container with reversed reply+query must NOT falsely report ambiguous.
+  const reversedEnv = makeDomEnv([], { href: chatUrl });
+  reversedEnv.doc.childNodes = [
+    reversedEnv.el('div', {
+      id: 'conv-rev',
+      classes: ['conversation-container'],
+      children: [
+        reversedEnv.el('model-response', { children: [reversedEnv.el('message-content', { children: [reversedEnv.el('div', { classes: ['markdown'], children: [textNode('Stray')] })] })] }),
+        reversedEnv.el('user-query', { children: [reversedEnv.el('div', { classes: ['query-text'], children: [textNode('Trailing')] })] }),
+      ],
+    }),
+    reversedEnv.el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } }),
+  ];
+  const revWatch = reversedEnv.run(buildWatchReplyScript(watchOpts));
+  assert.equal(revWatch.status, 'ok');
+  compareTail(revWatch, reversedEnv.run(buildReadConversationTurnsScript({ recovery: true })));
+});
+
+test('buildWatchReplyScript: enforces read-only invariants and blocks login, navigation, editing, and duplicate IDs without leakage', () => {
+  const watchOpts = { expectedChatId: 'app:chatwatch2', expectedAccountIndex: '' };
+  const script = buildWatchReplyScript(watchOpts);
+  assert.equal(/addEventListener|\.click\(|localStorage|sessionStorage|Symbol\.for|execCommand|composerBody|\.focus\(|scrollIntoView/.test(script), false);
+
+  // Login redirect (accounts.google.com) leaks no turns.
+  const loginEnv = makeDomEnv([], { href: 'https://accounts.google.com/ServiceLogin' });
+  loginEnv.doc.childNodes = [
+    loginEnv.el('div', { id: 'c0', classes: ['conversation-container'], children: [loginEnv.el('user-query', { children: [textNode('PRIVATE')] })] }),
+  ];
+  const loginRes = loginEnv.run(script);
+  assert.equal(loginRes.status, 'needs_login');
+  assert.equal(loginRes.turns, undefined);
+
+  // Same URL but logged out with Sign in button and no editor.
+  const signInEnv = makeDomEnv([], { href: 'https://gemini.google.com/app/chatwatch2' });
+  signInEnv.doc.childNodes = [
+    signInEnv.el('button', { text: 'Sign in' }),
+    signInEnv.el('div', { id: 'c0', classes: ['conversation-container'], children: [signInEnv.el('user-query', { children: [textNode('PRIVATE')] })] }),
+  ];
+  assert.equal(signInEnv.run(script).status, 'needs_login');
+  assert.equal(signInEnv.run(script).turns, undefined);
+
+  // Account mismatch (/u/1/ vs default /app/) returns tab_navigated without turns.
+  const acctEnv = makeDomEnv([], { href: 'https://gemini.google.com/u/1/app/chatwatch2' });
+  acctEnv.doc.childNodes = [
+    acctEnv.el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } }),
+    acctEnv.el('div', { id: 'c0', classes: ['conversation-container'], children: [acctEnv.el('user-query', { children: [textNode('OTHER_ACCT')] })] }),
+  ];
+  assert.equal(acctEnv.run(script).status, 'tab_navigated');
+  assert.equal(acctEnv.run(script).turns, undefined);
+
+  // Chat ID mismatch returns tab_navigated without turns.
+  const navEnv = makeDomEnv([], { href: 'https://gemini.google.com/app/otherchat' });
+  navEnv.doc.childNodes = [
+    navEnv.el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } }),
+    navEnv.el('div', { id: 'c0', classes: ['conversation-container'], children: [navEnv.el('user-query', { children: [textNode('OTHER_CHAT')] })] }),
+  ];
+  assert.equal(navEnv.run(script).status, 'tab_navigated');
+  assert.equal(navEnv.run(script).turns, undefined);
+
+  // Editing historical query returns editing without reading or returning edit text.
+  const editEnv = makeDomEnv([], { href: 'https://gemini.google.com/app/chatwatch2' });
+  const editBox = editEnv.el('textarea', { text: 'PRIVATE_EDIT_DRAFT' });
+  editEnv.doc.childNodes = [
+    editEnv.el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } }),
+    editEnv.el('div', { id: 'c0', classes: ['conversation-container'], children: [editEnv.el('user-query', { children: [editBox] })] }),
+  ];
+  const editRes = editEnv.run(script);
+  assert.equal(editRes.status, 'editing');
+  assert.equal(editRes.turns, undefined);
+  assert.equal(JSON.stringify(editRes).includes('PRIVATE_EDIT_DRAFT'), false);
+
+  // Missing editor without sign-in returns unavailable without turns.
+  const unreadyEnv = makeDomEnv([], { href: 'https://gemini.google.com/app/chatwatch2' });
+  unreadyEnv.doc.childNodes = [
+    unreadyEnv.el('div', { id: 'c0', classes: ['conversation-container'], children: [unreadyEnv.el('user-query', { children: [textNode('UNREADY')] })] }),
+  ];
+  assert.equal(unreadyEnv.run(script).status, 'unavailable');
+  assert.equal(unreadyEnv.run(script).turns, undefined);
+
+  // Duplicate non-provisional container IDs across distinct containers return ambiguous without turns.
+  const dupEnv = makeDomEnv([], { href: 'https://gemini.google.com/app/chatwatch2' });
+  dupEnv.doc.childNodes = [
+    dupEnv.el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } }),
+    dupEnv.el('div', { id: 'dup-1', classes: ['conversation-container'], children: [dupEnv.el('user-query', { children: [textNode('Q1')] })] }),
+    dupEnv.el('div', { id: 'dup-1', classes: ['conversation-container'], children: [dupEnv.el('user-query', { children: [textNode('Q2')] })] }),
+  ];
+  assert.equal(dupEnv.run(script).status, 'ambiguous');
+  assert.equal(dupEnv.run(script).turns, undefined);
+
+  // Fallback mode duplicate non-provisional user IDs return ambiguous.
+  const dupUserEnv = makeDomEnv([], { href: 'https://gemini.google.com/app/chatwatch2' });
+  dupUserEnv.doc.childNodes = [
+    dupUserEnv.el('div', { classes: ['ql-editor'], attrs: { contenteditable: 'true', role: 'textbox' } }),
+    dupUserEnv.el('user-query', { id: 'u-same', children: [dupUserEnv.el('div', { classes: ['query-text'], children: [textNode('Q1')] })] }),
+    dupUserEnv.el('user-query', { id: 'u-same', children: [dupUserEnv.el('div', { classes: ['query-text'], children: [textNode('Q2')] })] }),
+  ];
+  assert.equal(dupUserEnv.run(script).status, 'ambiguous');
+  assert.equal(dupUserEnv.run(script).turns, undefined);
+});
+
+test('createHistoryPort mode: watch_reply is strictly read-only, forwards watchOnly, distinguishes statuses, and releases on abort', async () => {
+  const binding = { chatUrl: 'https://gemini.google.com/u/0/app/chatport1', tabId: 'tab-1' };
+  const forbidden = (name) => () => { throw new Error(`forbidden managedTabs.${name}`); };
+  const managedTabs = {
+    observe: forbidden('observe'),
+    reopened: forbidden('reopened'),
+    isParked: forbidden('isParked'),
+  };
+  const makeHandle = (overrides = {}) => {
+    let released = 0;
+    const calls = [];
+    const client = {
+      async send(method, params) {
+        calls.push({ method, params });
+        if (method !== 'Runtime.evaluate') throw new Error(`unexpected CDP method: ${method}`);
+        return overrides.evalResult ?? { result: { value: { status: 'ok', ready: true, needsLogin: false, editing: false, busy: true, href: binding.chatUrl, turns: [{ index: 0, containerId: 'c-0', userId: 'u-0', userText: 'hi', userPlainText: 'hi', userAttachmentCount: 0, assistantText: '' }], activity: 3 } } };
+      },
+    };
+    return {
+      tab: { id: 'tab-1', url: binding.chatUrl },
+      client,
+      cdpSessionId: 'sess-1',
+      reconnect: forbidden('reconnect'),
+      release: async () => { released += 1; },
+      get released() { return released; },
+      calls,
+      ...overrides.handle,
+    };
+  };
+
+  // Verifies acquire options { existingOnly: true, watchOnly: true, sid, preflight: false } and happy path.
+  let seenOpts;
+  const okHandle = makeHandle();
+  const port = createHistoryPort({
+    acquire: async (b, sig, opts) => { seenOpts = { b, sig, opts }; return okHandle; },
+    occupied: () => false,
+    pollIntervalMs: 10,
+    maxWaitMs: 50,
+    managedTabs,
+  });
+  const ok = await port('sid-1', binding, { mode: 'watch_reply' });
+  assert.deepEqual(seenOpts.opts, { existingOnly: true, watchOnly: true, sid: 'sid-1', preflight: false });
+  assert.equal(ok.busy, true);
+  assert.equal(ok.activity, 3);
+  assert.equal(ok.turns.length, 1);
+  assert.equal(ok.href, undefined);
+  assert.equal(okHandle.released, 1);
+  assert.equal(okHandle.calls.length, 1);
+  assert.equal(okHandle.calls[0].method, 'Runtime.evaluate');
+
+  // Missing tab returns tab_not_open without touching managedTabs.isParked.
+  const notOpen = createHistoryPort({ acquire: async () => null, occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  assert.deepEqual(await notOpen('sid-1', binding, { mode: 'watch_reply' }), { status: 'tab_not_open' });
+
+  // Ambiguous / duplicate tab status from acquire is forwarded cleanly without extra fields.
+  const dupPort = createHistoryPort({ acquire: async () => ({ status: 'ambiguous_tab', extra: 'secret' }), occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  assert.deepEqual(await dupPort('sid-1', binding, { mode: 'watch_reply' }), { status: 'ambiguous_tab' });
+
+  // Refuses created/resumed handles and still releases them.
+  const createdHandle = makeHandle({ handle: { created: true } });
+  const createdPort = createHistoryPort({ acquire: async () => createdHandle, occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  assert.deepEqual(await createdPort('sid-1', binding, { mode: 'watch_reply' }), { status: 'unavailable' });
+  assert.equal(createdHandle.released, 1);
+  assert.equal(createdHandle.calls.length, 0);
+
+  const resumedHandle = makeHandle({ handle: { resumedTab: true } });
+  const resumedPort = createHistoryPort({ acquire: async () => resumedHandle, occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  assert.deepEqual(await resumedPort('sid-1', binding, { mode: 'watch_reply' }), { status: 'unavailable' });
+  assert.equal(resumedHandle.released, 1);
+  assert.equal(resumedHandle.calls.length, 0);
+
+  // Tab URL navigation / account mismatch stops before Runtime.evaluate and releases handle.
+  const wrongTabHandle = makeHandle({ handle: { tab: { id: 'tab-1', url: 'https://gemini.google.com/u/1/app/chatport1' } } });
+  const wrongTabPort = createHistoryPort({ acquire: async () => wrongTabHandle, occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  assert.deepEqual(await wrongTabPort('sid-1', binding, { mode: 'watch_reply' }), { status: 'tab_navigated' });
+  assert.equal(wrongTabHandle.released, 1);
+  assert.equal(wrongTabHandle.calls.length, 0);
+
+  // Occupied tab returns busy without evaluating page and releases handle.
+  const busyHandle = makeHandle();
+  const busyPort = createHistoryPort({ acquire: async () => busyHandle, occupied: () => true, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  assert.deepEqual(await busyPort('sid-1', binding, { mode: 'watch_reply' }), { status: 'busy' });
+  assert.equal(busyHandle.released, 1);
+  assert.equal(busyHandle.calls.length, 0);
+
+  // Distinct failure statuses from page evaluation never leak turns/drafts/href.
+  for (const [value, expectedStatus] of [
+    [{ status: 'needs_login', needsLogin: true, href: 'https://accounts.google.com/', turns: [{ userText: 'LEAK' }] }, 'needs_login'],
+    [{ status: 'editing', editing: true, href: binding.chatUrl, turns: [{ userText: 'LEAK' }] }, 'editing'],
+    [{ status: 'ambiguous', href: binding.chatUrl, turns: [{ userText: 'LEAK' }] }, 'ambiguous'],
+    [{ status: 'ok', ready: true, href: 'https://gemini.google.com/app/other', turns: [{ userText: 'LEAK' }] }, 'tab_navigated'],
+    [{ status: 'unavailable', ready: false, href: binding.chatUrl }, 'unavailable'],
+    [{ status: 'ok', ready: true, href: binding.chatUrl, turns: [] }, 'incomplete'],
+  ]) {
+    const h = makeHandle({ evalResult: { result: { value } } });
+    const p = createHistoryPort({ acquire: async () => h, occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+    assert.deepEqual(await p('sid-1', binding, { mode: 'watch_reply' }), { status: expectedStatus });
+    assert.equal(h.released, 1);
+  }
+
+  // Already aborted signal never calls acquire.
+  let acquireCalled = false;
+  const aborted = AbortSignal.abort(new DOMException('cancelled', 'AbortError'));
+  const abortPort = createHistoryPort({ acquire: async () => { acquireCalled = true; return makeHandle(); }, occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  await assert.rejects(abortPort('sid-1', binding, { mode: 'watch_reply', signal: aborted }), { name: 'AbortError' });
+  assert.equal(acquireCalled, false);
+
+  // Abort during eval still releases handle.
+  const ac = new AbortController();
+  const evalAbortHandle = makeHandle({
+    handle: {
+      client: {
+        async send() {
+          ac.abort(new DOMException('cancelled mid eval', 'AbortError'));
+          return { result: { value: { status: 'ok', ready: true, href: binding.chatUrl, turns: [{ index: 0 }] } } };
+        },
+      },
+    },
+  });
+  const evalAbortPort = createHistoryPort({ acquire: async () => evalAbortHandle, occupied: () => false, pollIntervalMs: 10, maxWaitMs: 50, managedTabs });
+  await assert.rejects(evalAbortPort('sid-1', binding, { mode: 'watch_reply', signal: ac.signal }), { name: 'AbortError' });
+  assert.equal(evalAbortHandle.released, 1);
+
+  // Abort resolving right after acquire still releases handle.
+  const ac2 = new AbortController();
+  const acqAbortHandle = makeHandle();
+  const acqAbortPort = createHistoryPort({
+    acquire: async () => {
+      ac2.abort(new DOMException('cancelled after acquire', 'AbortError'));
+      return acqAbortHandle;
+    },
+    occupied: () => false,
+    pollIntervalMs: 10,
+    maxWaitMs: 50,
+    managedTabs,
+  });
+  await assert.rejects(acqAbortPort('sid-1', binding, { mode: 'watch_reply', signal: ac2.signal }), { name: 'AbortError' });
+  assert.equal(acqAbortHandle.released, 1);
+  assert.equal(acqAbortHandle.calls.length, 0);
 });

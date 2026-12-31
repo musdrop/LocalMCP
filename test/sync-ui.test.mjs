@@ -286,7 +286,7 @@ function findButtons(tree, matcher) {
   });
 }
 
-function createHarness({ lang = 'en', initialState = null, hasNav = true, syncHandler = null, updateSettingsHandler = null, now = null, modelsVerified } = {}) {
+function createHarness({ lang = 'en', initialState = null, hasNav = true, syncHandler = null, activityHandler = null, updateSettingsHandler = null, now = null, modelsVerified } = {}) {
   const clientSrc = fs.readFileSync(CLIENT_JS_PATH, 'utf8');
   const { React, createRoot } = createMiniReact();
 
@@ -296,6 +296,7 @@ function createHarness({ lang = 'en', initialState = null, hasNav = true, syncHa
   const effectCleanups = [];
   const storage = new Map();
   const docListeners = new Map();
+  const winListeners = new Map();
   const styleEls = new Map();
   const scheduledTimeouts = [];
   const clearedTimeouts = [];
@@ -324,6 +325,13 @@ function createHarness({ lang = 'en', initialState = null, hasNav = true, syncHa
         ...state,
         cdpAction: { kind: 'sync', ok: true, status: 'in_sync', mode: req.mode, pulledCount: 0 },
       };
+    },
+    async getCdpActivity(req) {
+      rpcCalls.push({ method: 'getCdpActivity', req });
+      if (typeof activityHandler === 'function') {
+        return activityHandler(req, state);
+      }
+      return { ok: true, phase: 'unknown', receiving: false, calls: [] };
     },
     async focusCdpTab(req) {
       rpcCalls.push({ method: 'focusCdpTab', req });
@@ -403,8 +411,13 @@ function createHarness({ lang = 'en', initialState = null, hasNav = true, syncHa
       setItem: (k, v) => storage.set(k, String(v)),
       removeItem: (k) => storage.delete(k),
     },
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener(evt, fn) {
+      winListeners.get(evt)?.delete(fn);
+    },
     innerWidth: 1280,
     innerHeight: 800,
   };
@@ -562,6 +575,7 @@ function createHarness({ lang = 'en', initialState = null, hasNav = true, syncHa
     rpcCalls,
     styleEls,
     docListeners,
+    winListeners,
     scheduledTimeouts,
     clearedTimeouts,
     setLang,
@@ -658,7 +672,7 @@ async function mountDock(harness, sessionId, { expanded = true } = {}) {
   return { headerRoot, dockRoot, props };
 }
 
-test('Sync V2 client.js contract: 6 slots, RPC parity, canonical CSS tokens, and zh/en locale parity', async () => {
+test('Sync V2 client.js contract: 7 slots, RPC parity, canonical CSS tokens, and zh/en locale parity', async () => {
   const clientSrc = fs.readFileSync(CLIENT_JS_PATH, 'utf8');
   const rpcContract = await import('../dsh-plugin/rpc-contract.js');
 
@@ -694,7 +708,7 @@ test('Sync V2 client.js contract: 6 slots, RPC parity, canonical CSS tokens, and
   assert.deepEqual(used.filter((t) => !canonical.has(t)), []);
 
   const h = createHarness({ lang: 'en', initialState: makeBaseState('s1') });
-  assert.equal(h.registeredSlots.size, 6);
+  assert.equal(h.registeredSlots.size, 7);
   const zhKeys = Object.keys(h.registeredDicts.zh).sort();
   const enKeys = Object.keys(h.registeredDicts.en).sort();
   assert.deepEqual(zhKeys, enKeys);
@@ -2403,11 +2417,17 @@ test('Connector first-time onboarding reflects connectorStatus (unknown/failed/o
     }
     configRoot.unmount();
 
-    // Blank connected session: ok stays clean; unknown/failed shows connector guide with setup button
-    const { Comp: DockComp } = h.registeredSlots.get('conversation.input.dock');
-    const blankRoot = h.createRoot(DockComp);
+    // Blank connected session with NO bindings: ok stays clean; unknown/failed shows connector guide with setup button
+    const blankNoBindState = makeBaseState(sid, { syncStatus: 'in_sync' }, {
+      connectorStatus: status,
+      bindings: {},
+      runtimeSettings: { mcpMentionName: 'MyBridge' },
+    });
+    const bh = createHarness({ lang, initialState: blankNoBindState });
+    const { Comp: DockComp } = bh.registeredSlots.get('conversation.input.dock');
+    const blankRoot = bh.createRoot(DockComp);
     blankRoot.render(makeBlankProps(sid));
-    await h.flushMicrotasks();
+    await bh.flushMicrotasks();
     blankRoot.rerender();
     if (status === 'ok') {
       assert.equal(blankRoot.getTree(), null, `Blank connected dock should stay clean when connectorStatus=ok (${lang})`);
@@ -2417,17 +2437,49 @@ test('Connector first-time onboarding reflects connectorStatus (unknown/failed/o
       const setupBtn = findButtons(blankRoot.getTree(), lang === 'zh' ? '配置连接器' : 'Set up connector')[0];
       assert.ok(setupBtn, `Setup connector button expected for ${status}/${lang}`);
       setupBtn.props.onClick();
-      assert.ok(h.rpcCalls.some((c) => c.method === 'openBundle'));
+      assert.ok(bh.rpcCalls.some((c) => c.method === 'openBundle'));
       if (lang === 'en') assert.ok(!CJK_RE.test(blankText), `EN blank guide leaked CJK: ${blankText}`);
     }
     blankRoot.unmount();
+    bh.dispose();
 
-    // Expanded chat tab also reflects failed/unknown and stays quiet when ok
+    // Blank connected session WITH existing binding: unknown stays clean; only explicit failed shows alert
+    const blankWithBindRoot = h.createRoot(h.registeredSlots.get('conversation.input.dock').Comp);
+    blankWithBindRoot.render(makeBlankProps('new-blank-sid'));
+    await h.flushMicrotasks();
+    blankWithBindRoot.rerender();
+    if (status === 'failed') {
+      const blankText = textOf(blankWithBindRoot.getTree());
+      assert.match(blankText, expectedGuide);
+      if (lang === 'en') assert.ok(!CJK_RE.test(blankText), `EN blank failed guide leaked CJK: ${blankText}`);
+    } else {
+      assert.equal(blankWithBindRoot.getTree(), null, `Blank connected dock with existing binding must stay quiet for ${status} (${lang})`);
+    }
+    blankWithBindRoot.unmount();
+
+    // Expanded bound chat tab shows ConnectorGuidanceStrip ONLY on explicit failed
     const { dockRoot } = await mountDock(h, sid, { expanded: true });
     const guideNode = collectNodes(dockRoot.getTree()).find((n) => n.props?.['data-connector-guide'] === status);
-    if (status === 'ok') assert.equal(guideNode, undefined);
-    else assert.ok(guideNode, `Expanded dock should show connector guide for ${status}`);
+    if (status === 'failed') assert.ok(guideNode, `Expanded bound dock should show connector guide for failed (${lang})`);
+    else assert.equal(guideNode, undefined, `Expanded bound dock must stay quiet for ${status} (${lang})`);
     dockRoot.unmount();
+
+    // Binding-level connectorStatus overrides global cdpInfo.connectorStatus
+    const overrideStatus = status === 'failed' ? 'ok' : 'failed';
+    const oh = createHarness({
+      lang,
+      initialState: makeBaseState(sid, { syncStatus: 'in_sync', connectorStatus: overrideStatus }, {
+        connectorStatus: status,
+        runtimeSettings: { mcpMentionName: 'MyBridge' },
+      }),
+    });
+    const { dockRoot: overrideDock } = await mountDock(oh, sid, { expanded: true });
+    const overrideGuide = collectNodes(overrideDock.getTree()).find((n) => n.props?.['data-connector-guide'] === overrideStatus);
+    if (overrideStatus === 'failed') assert.ok(overrideGuide, `Binding connectorStatus=failed must override global ${status}`);
+    else assert.equal(overrideGuide, undefined, `Binding connectorStatus=ok must override global failed`);
+    overrideDock.unmount();
+    oh.dispose();
+
     h.dispose();
   }
 });
@@ -3755,6 +3807,474 @@ test('Review fix ⑤: diverged with ok:false never reports Action failed, CSS su
   assert.match(css, /\.lmcp-diverge-actions \.lmcp-btn[\s\S]*?white-space:\s*normal/);
   assert.match(css, /@media \(max-width:\s*520px\)/);
 
+  dockRoot.unmount();
+  h.dispose();
+});
+
+test('Detached compact status row replaces duplicate alerts across phases in zh/en and isolates unverified activity', async () => {
+  const sid = 'sess-detached';
+
+  // working with named running tool + unverified count in zh and en
+  for (const lang of ['zh', 'en']) {
+    const h = createHarness({
+      lang,
+      initialState: makeBaseState(sid, {
+        syncStatus: 'delivery_unknown',
+        syncToken: 'det-tok-1',
+        canRecoverReply: false,
+        detached: {
+          phase: 'working',
+          receiving: false,
+          running: 1,
+          tool: 'pwsh',
+          count: 1,
+          failed: 0,
+          unverified: 2,
+        },
+      }),
+    });
+    const { headerRoot, dockRoot } = await mountDock(h, sid, { expanded: false });
+    const text = textOf(dockRoot.getTree());
+    const headerBtn = collectNodes(headerRoot.getTree()).find((n) => n.tag === 'button');
+    assert.ok(headerBtn);
+
+    if (lang === 'zh') {
+      assert.match(text, /网页仍在工作 · 正在执行 pwsh/);
+      assert.match(text, /另有 2 项未核实活动/);
+      assert.ok(findButtons(dockRoot.getTree(), '重新接收')[0]);
+      assert.ok(findButtons(dockRoot.getTree(), '打开网页')[0]);
+      assert.equal(findButtons(dockRoot.getTree(), /解锁/).length, 0);
+      assert.match(headerBtn.props['aria-label'], /网页仍在工作/);
+    } else {
+      assert.match(text, /Web still working · Running pwsh/);
+      assert.match(text, /Unverified calls · 2/);
+      assert.ok(findButtons(dockRoot.getTree(), 'Resume receiving')[0]);
+      assert.ok(findButtons(dockRoot.getTree(), 'Open web')[0]);
+      assert.equal(findButtons(dockRoot.getTree(), /Unlock/).length, 0);
+      assert.ok(!CJK_RE.test(text), `EN detached leaked CJK: ${text}`);
+      assert.ok(!CJK_RE.test(headerBtn.props['aria-label']), `EN header leaked CJK: ${headerBtn.props['aria-label']}`);
+    }
+    const unv = collectNodes(dockRoot.getTree()).find((n) => n.props?.['data-detached-unverified'] === '2');
+    assert.ok(unv, 'Unverified activity badge must be rendered separately');
+    assert.match(unv.props.title, lang === 'zh' ? /来源未核实/ : /unverified/i);
+
+    // Header dot should be busy for working
+    const dot = collectNodes(headerRoot.getTree()).find((n) => typeof n.props?.className === 'string' && n.props.className.startsWith('lmcp-header-dot'));
+    assert.match(dot.props.className, /\bbusy\b/);
+
+    const toolButton = findButtons(dockRoot.getTree(), /pwsh/)[0];
+    assert.equal(toolButton.props['aria-haspopup'], 'dialog');
+    toolButton.props.onClick();
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+    assert.ok(collectNodes(dockRoot.getTree()).some(n => n.props?.role === 'dialog'));
+    assert.equal(h.rpcCalls.filter(c => c.method === 'syncCdpSession').length, 0);
+    assert.equal(h.rpcCalls.filter(c => c.method === 'getCdpActivity').length, 1);
+
+    headerRoot.unmount();
+    dockRoot.unmount();
+    h.dispose();
+  }
+
+  // working with multiple tools running & receiving:true -> shows View progress, no duplicate Resume
+  {
+    const h = createHarness({
+      lang: 'zh',
+      initialState: makeBaseState(sid, {
+        syncStatus: 'interrupted',
+        syncToken: 'det-tok-2',
+        detached: { phase: 'working', receiving: true, running: 3, count: 4, failed: 0 },
+      }),
+    });
+    const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: true });
+    const rows = collectNodes(dockRoot.getTree()).filter((n) => n.props?.['data-detached-phase'] === 'working');
+    assert.equal(rows.length, 1, 'Expanded dock must render only ONE detached status row');
+    const text = textOf(dockRoot.getTree());
+    assert.match(text, /正在接收回复 · 3 个工具执行中/);
+    assert.ok(findButtons(dockRoot.getTree(), '查看接收进展')[0]);
+    assert.equal(findButtons(dockRoot.getTree(), '重新接收').length, 0);
+    assert.doesNotMatch(text, /上次同步或回复被中断/);
+    headerRoot.unmount();
+    dockRoot.unmount();
+    h.dispose();
+  }
+
+  // Ready: tool details stay clickable without a third action in the dock.
+  {
+    const h = createHarness({
+      lang: 'en',
+      initialState: makeBaseState(sid, {
+        syncStatus: 'delivery_unknown',
+        syncToken: 'det-tok-ready',
+        canRecoverReply: true,
+        detached: { phase: 'ready', receiving: false, running: 0, count: 2, failed: 1 },
+      }),
+    });
+    const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: false });
+    const text = textOf(dockRoot.getTree());
+    assert.match(text, /Reply ready · Tool calls · 2 · 1 failed/);
+    assert.ok(findButtons(dockRoot.getTree(), 'Recover reply')[0]);
+    assert.match(findButtons(dockRoot.getTree(), /Tool calls/)[0].props.title, /Tool details/);
+    assert.ok(findButtons(dockRoot.getTree(), 'Open web')[0]);
+    assert.ok(!CJK_RE.test(text));
+    headerRoot.unmount();
+    dockRoot.unmount();
+    h.dispose();
+  }
+
+  // unknown -> keeps safe manual Recheck + Open web + collapsed <details> fallback in expanded view
+  {
+    const h = createHarness({
+      lang: 'en',
+      initialState: makeBaseState(sid, {
+        syncStatus: 'delivery_unknown',
+        syncToken: 'det-tok-unk',
+        canRecoverReply: false,
+        detached: { phase: 'unknown', receiving: false, running: 0, count: 0, failed: 0 },
+      }),
+    });
+    const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: true });
+    const text = textOf(dockRoot.getTree());
+    assert.match(text, /Web status uncertain/);
+    assert.ok(findButtons(dockRoot.getTree(), 'Recheck')[0]);
+    assert.ok(findButtons(dockRoot.getTree(), 'Open web')[0]);
+    const detailsEl = collectNodes(dockRoot.getTree()).find((n) => n.tag === 'details' && n.props?.className === 'lmcp-detached-more');
+    assert.ok(detailsEl, 'unknown phase should keep legacy unlock/rebind inside collapsed <details>');
+    assert.ok(findButtons(detailsEl, 'Unlock & resend')[0] || findButtons(detailsEl, /Unlock|resend|New binding/i)[0]);
+    assert.ok(!CJK_RE.test(text));
+    headerRoot.unmount();
+    dockRoot.unmount();
+    h.dispose();
+  }
+
+  // CSS narrow-screen coverage for detached row, modal, and activity items
+  const clientSrc = fs.readFileSync(CLIENT_JS_PATH, 'utf8');
+  const css = clientSrc.match(/const WIDGET_CSS = `([\s\S]*?)`;/)[1];
+  assert.match(css, /\.lmcp-detached-row/);
+  assert.match(css, /\.lmcp-modal-dialog\s*\{[^}]*width:\s*min\(640px,\s*calc\(100vw - 24px\)\)/);
+  assert.match(css, /@media \(max-width:\s*520px\)[\s\S]*?\.lmcp-detached-row/);
+  assert.match(css, /@media \(max-width:\s*520px\)[\s\S]*?\.lmcp-activity-item/);
+  assert.match(css, /@media \(max-width:\s*520px\)[\s\S]*?\.lmcp-modal-dialog/);
+});
+
+test('Detached resume/pause modal polls getCdpActivity without overlap, guards session/token races, handles Escape and ready recovery', async () => {
+  const sid = 'sess-det-modal';
+  const base = makeBaseState(sid, {
+    syncStatus: 'delivery_unknown',
+    syncToken: 'tok-m1',
+    canRecoverReply: true,
+    detached: { phase: 'working', receiving: false, running: 1, tool: 'pwsh', count: 1, failed: 0, unverified: 1 },
+  });
+
+  // 1. Resume -> opens modal -> non-overlapping 1.5s polling -> chronological calls -> pause stops polling -> Escape closes
+  {
+    const activityResolvers = [];
+    const h = createHarness({
+      lang: 'en',
+      initialState: base,
+      syncHandler: async (req) => {
+        if (req.mode === 'resume_reply') {
+          return {
+            ...makeBaseState(sid, {
+              syncStatus: 'delivery_unknown',
+              syncToken: 'tok-m1',
+              canRecoverReply: true,
+              detached: { phase: 'working', receiving: true, running: 1, tool: 'pwsh', count: 1, failed: 0, unverified: 1 },
+            }),
+            cdpAction: { kind: 'sync', ok: true, mode: 'resume_reply', status: 'reply_receiving', replyText: 'should-not-broadcast' },
+          };
+        }
+        if (req.mode === 'pause_reply') {
+          return {
+            ...makeBaseState(sid, {
+              syncStatus: 'delivery_unknown',
+              syncToken: 'tok-m1',
+              detached: { phase: 'working', receiving: false, running: 1, tool: 'pwsh', count: 1, failed: 0, unverified: 1 },
+            }),
+            cdpAction: { kind: 'sync', ok: true, mode: 'pause_reply', status: 'reply_paused' },
+          };
+        }
+        if (req.mode === 'recover_reply') {
+          return {
+            ...makeBaseState(sid, { syncStatus: 'in_sync' }),
+            cdpAction: { kind: 'sync', ok: true, mode: 'recover_reply', status: 'reply_recovered' },
+          };
+        }
+        return base;
+      },
+      activityHandler: () => new Promise((resolve) => {
+        activityResolvers.push(resolve);
+      }),
+    });
+
+    const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: false });
+    findButtons(dockRoot.getTree(), 'Resume receiving')[0].props.onClick();
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+
+    assert.deepEqual(
+      h.plain(h.rpcCalls.filter((c) => c.method === 'syncCdpSession').map((c) => c.req)),
+      [{ sessionId: sid, mode: 'resume_reply', syncToken: 'tok-m1' }],
+    );
+    const dialog = collectNodes(dockRoot.getTree()).find((n) => n.props?.role === 'dialog' && n.props?.['aria-modal'] === 'true');
+    assert.ok(dialog, 'Modal dialog must open after reply_receiving');
+    assert.equal(h.rpcCalls.filter((c) => c.method === 'getCdpActivity').length, 1);
+    assert.equal(
+      h.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 1500).length,
+      0,
+      'Must NOT schedule next poll while request is still in flight',
+    );
+    assert.doesNotMatch(textOf(dockRoot.getTree()), /should-not-broadcast/, 'Private replyText in syncCdpSession response must not leak');
+
+    // Resolve first activity call with out-of-order startedAt to confirm chronological sorting
+    activityResolvers[0]({
+      ok: true,
+      phase: 'working',
+      receiving: true,
+      replyText: 'Streaming answer...',
+      calls: [
+        { id: 'c2', name: 'edit', status: 'running', startedAt: 1700000010000 },
+        { id: 'c1', name: 'read', status: 'success', startedAt: 1700000002000, durationMs: 320 },
+      ],
+      truncated: 3,
+    });
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+
+    const modalText = textOf(dockRoot.getTree());
+    assert.match(modalText, /Streaming answer\.\.\./);
+    assert.match(modalText, /Earlier records omitted · 3/);
+    const callNames = collectNodes(dockRoot.getTree())
+      .filter((n) => n.props?.className === 'lmcp-activity-name')
+      .map((n) => textOf(n));
+    assert.deepEqual(callNames, ['read', 'edit']);
+    assert.ok(!CJK_RE.test(modalText));
+
+    const pollTimer = h.scheduledTimeouts.find((t) => !t.cleared && t.ms === 1500);
+    assert.ok(pollTimer, 'Must schedule next 1500ms poll after first settles');
+
+    // Fire next poll -> resolves as ready -> stops polling & shows Recover reply
+    pollTimer.cleared = true;
+    pollTimer.fn();
+    await h.flushMicrotasks();
+    assert.equal(h.rpcCalls.filter((c) => c.method === 'getCdpActivity').length, 2);
+    activityResolvers[1]({
+      ok: true,
+      phase: 'ready',
+      receiving: false,
+      replyText: 'stale-non-receiving-text',
+      calls: [
+        { id: 'c1', name: 'read', status: 'success', startedAt: 1700000002000, durationMs: 320 },
+      ],
+    });
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+    assert.equal(
+      h.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 1500).length,
+      0,
+      'Polling must stop when phase becomes ready',
+    );
+    assert.doesNotMatch(textOf(dockRoot.getTree()), /stale-non-receiving-text/, 'replyText must only display while receiving');
+    const dialogNow = collectNodes(dockRoot.getTree()).find((n) => n.props?.role === 'dialog');
+    assert.ok(findButtons(dialogNow, 'Recover reply')[0], 'Ready modal must offer Recover reply');
+
+    // Pressing Escape closes modal and leaves web chat untouched
+    const keyListeners = Array.from(h.winListeners.get('keydown') || []);
+    assert.ok(keyListeners.length > 0, 'Modal must register Escape listener');
+    let prevented = false;
+    keyListeners[0]({ key: 'Escape', preventDefault() { prevented = true; }, stopPropagation() {} });
+    dockRoot.rerender();
+    assert.equal(prevented, true);
+    assert.equal(collectNodes(dockRoot.getTree()).filter((n) => n.props?.role === 'dialog').length, 0);
+    assert.equal((h.winListeners.get('keydown') || new Set()).size, 0, 'Escape listener must clean up on close');
+
+    headerRoot.unmount();
+    dockRoot.unmount();
+    h.dispose();
+  }
+
+  // 2. Session switch closes modal and ignores late in-flight response; pause_reply clears timer
+  {
+    let resolveLate = null;
+    const h = createHarness({
+      lang: 'zh',
+      initialState: base,
+      syncHandler: async (req) => ({
+        ...makeBaseState(sid, {
+          syncStatus: 'delivery_unknown',
+          syncToken: 'tok-m1',
+          detached: { phase: 'working', receiving: req.mode === 'resume_reply', running: 1, tool: 'pwsh', count: 1, failed: 0 },
+        }),
+        cdpAction: { kind: 'sync', ok: true, mode: req.mode, status: req.mode === 'resume_reply' ? 'reply_receiving' : 'reply_paused' },
+      }),
+      activityHandler: () => new Promise((resolve) => { resolveLate = resolve; }),
+    });
+    const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: false });
+    findButtons(dockRoot.getTree(), '重新接收')[0].props.onClick();
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+    assert.ok(collectNodes(dockRoot.getTree()).find((n) => n.props?.role === 'dialog'));
+
+    // Pause receiving inside modal
+    findButtons(dockRoot.getTree(), '暂停接收')[0].props.onClick();
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+    assert.equal(
+      h.rpcCalls.filter((c) => c.method === 'syncCdpSession' && c.req.mode === 'pause_reply').length,
+      1,
+    );
+    assert.equal(h.scheduledTimeouts.filter((t) => !t.cleared && t.ms === 1500).length, 0);
+
+    // Switch session while request was in flight
+    dockRoot.render(makeSlotProps('other-session'));
+    resolveLate({ ok: true, phase: 'working', receiving: true, replyText: 'SECRET-SESSION-DATA', calls: [] });
+    await h.flushMicrotasks();
+    dockRoot.rerender();
+    assert.equal(collectNodes(dockRoot.getTree()).filter((n) => n.props?.role === 'dialog').length, 0);
+    assert.doesNotMatch(textOf(dockRoot.getTree()), /SECRET-SESSION-DATA/);
+
+    headerRoot.unmount();
+    dockRoot.unmount();
+    h.dispose();
+  }
+});
+
+test('a ready reply with no safe insertion point remains preview-only even with a valid token', async () => {
+  const sid = 'preview';
+  const state = receiving => makeBaseState(sid, { syncStatus: 'interrupted', syncToken: 'cur', canRecoverReply: false,
+    detached: { phase: 'ready', receiving, count: 0, running: 0 } });
+  const h = createHarness({ lang: 'zh', initialState: state(false),
+    syncHandler: async req => ({ ...state(true), cdpAction: { kind: 'sync', mode: req.mode, ok: true, status: 'reply_receiving' } }),
+    activityHandler: async () => ({ ok: true, phase: 'ready', receiving: true, replyText: 'safe preview' }) });
+  const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: false });
+  findButtons(dockRoot.getTree(), '预览回复')[0].props.onClick();
+  await h.flushMicrotasks();
+  dockRoot.rerender();
+  assert.match(textOf(dockRoot.getTree()), /正在等待网页输出正文/);
+  await h.flushMicrotasks();
+  dockRoot.rerender();
+  assert.match(textOf(dockRoot.getTree()), /仅供预览/);
+  assert.match(textOf(dockRoot.getTree()), /safe preview/);
+  assert.equal(findButtons(dockRoot.getTree(), '找回回复').length, 0);
+  assert.deepEqual(h.rpcCalls.filter(c => c.method === 'syncCdpSession').map(c => c.req.mode), ['resume_reply']);
+  headerRoot.unmount();
+  dockRoot.unmount();
+  h.dispose();
+});
+
+test('conversation.chat.turnTail matches by seq, stays collapsed without extra getState/timers, and lazily loads calls', async () => {
+  const sid = 'sess-turn-tail';
+  const state = makeBaseState(sid, {
+    syncStatus: 'in_sync',
+    recoveredTools: [
+      { id: 'rec-1', seq: 42, turn: 3, assistantMessageId: 'msg-42', count: 2, failed: 1 },
+    ],
+  });
+
+  const activityCalls = [];
+  let pendingResolve = null;
+  let shouldFail = false;
+
+  const h = createHarness({
+    lang: 'en',
+    initialState: state,
+    activityHandler: (req) => {
+      activityCalls.push(req);
+      if (shouldFail) return Promise.reject(new Error('网络错误'));
+      if (pendingResolve === 'defer') {
+        return new Promise((resolve) => { pendingResolve = resolve; });
+      }
+      return Promise.resolve({
+        ok: true,
+        phase: 'ready',
+        receiving: false,
+        calls: [
+          { id: 't2', name: 'pwsh', status: 'failed', startedAt: 1700000020000, durationMs: 2400 },
+          { id: 't1', name: 'grep', status: 'success', startedAt: 1700000005000, durationMs: 120 },
+        ],
+        truncated: 1,
+      });
+    },
+  });
+
+  // Mount header + dock once to populate shared bridgeStore
+  const { dockRoot, headerRoot } = await mountDock(h, sid, { expanded: false });
+  const getStateCountBefore = h.rpcCalls.filter((c) => c.method === 'getState').length;
+  const activeTimersBefore = h.scheduledTimeouts.filter((t) => !t.cleared).length;
+
+  const { Comp: TurnTailComp } = h.registeredSlots.get('conversation.chat.turnTail');
+  assert.ok(TurnTailComp, 'conversation.chat.turnTail slot must be registered');
+
+  const tailUnmatched1 = h.createRoot(TurnTailComp);
+  const tailUnmatched2 = h.createRoot(TurnTailComp);
+  const tailMatched = h.createRoot(TurnTailComp);
+
+  tailUnmatched1.render({ sessionId: sid, turn: { turn: 1 }, seq: 10 });
+  tailUnmatched2.render({ sessionId: sid, turn: { turn: 2 }, seq: 25 });
+  tailMatched.render({ sessionId: sid, turn: { turn: 3 }, seq: 42 });
+  await h.flushMicrotasks();
+
+  // Zero extra getState calls, zero extra timers, zero getCdpActivity before expand!
+  assert.equal(h.rpcCalls.filter((c) => c.method === 'getState').length, getStateCountBefore);
+  assert.equal(h.scheduledTimeouts.filter((t) => !t.cleared).length, activeTimersBefore);
+  assert.equal(activityCalls.length, 0);
+
+  assert.equal(tailUnmatched1.getTree(), null);
+  assert.equal(tailUnmatched2.getTree(), null);
+
+  const toggleBtn = findButtons(tailMatched.getTree(), /Tool calls during interruption · 2 · 1 failed/)[0];
+  assert.ok(toggleBtn, 'Matched turnTail must render collapsed toggle with count & failed');
+  assert.equal(toggleBtn.props['aria-expanded'], 'false');
+  assert.ok(!CJK_RE.test(textOf(tailMatched.getTree())));
+
+  // First expand -> triggers getCdpActivity({ sessionId, id }) and shows sorted calls
+  toggleBtn.props.onClick();
+  await h.flushMicrotasks();
+  tailMatched.rerender();
+
+  assert.deepEqual(h.plain(activityCalls), [{ sessionId: sid, id: 'rec-1' }]);
+  const names = collectNodes(tailMatched.getTree())
+    .filter((n) => n.props?.className === 'lmcp-activity-name')
+    .map((n) => textOf(n));
+  assert.deepEqual(names, ['grep', 'pwsh']);
+  assert.match(textOf(tailMatched.getTree()), /Earlier records omitted · 1/);
+  assert.ok(!CJK_RE.test(textOf(tailMatched.getTree())));
+
+  // Collapse & re-expand -> reuses cached calls (no duplicate RPC)
+  findButtons(tailMatched.getTree(), /Tool calls during interruption/)[0].props.onClick();
+  tailMatched.rerender();
+  findButtons(tailMatched.getTree(), /Tool calls during interruption/)[0].props.onClick();
+  await h.flushMicrotasks();
+  tailMatched.rerender();
+  assert.equal(activityCalls.length, 1);
+
+  // Escape inside panel collapses it
+  const panel = collectNodes(tailMatched.getTree()).find((n) => n.props?.role === 'region');
+  assert.ok(panel);
+  panel.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  tailMatched.rerender();
+  assert.equal(findButtons(tailMatched.getTree(), /Tool calls during interruption/)[0].props['aria-expanded'], 'false');
+
+  // Error -> localized fallback (no CJK leak in EN) + Retry button works
+  shouldFail = true;
+  const tailErr = h.createRoot(TurnTailComp);
+  tailErr.render({ sessionId: sid, turn: { turn: 3 }, seq: 42 });
+  findButtons(tailErr.getTree(), /Tool calls during interruption/)[0].props.onClick();
+  await h.flushMicrotasks();
+  tailErr.rerender();
+  const errText = textOf(tailErr.getTree());
+  assert.ok(!CJK_RE.test(errText), `EN turnTail error leaked CJK: ${errText}`);
+  shouldFail = false;
+  findButtons(tailErr.getTree(), 'Retry')[0].props.onClick();
+  await h.flushMicrotasks();
+  tailErr.rerender();
+  assert.match(textOf(tailErr.getTree()), /grep/);
+
+  tailErr.unmount();
+  tailUnmatched1.unmount();
+  tailUnmatched2.unmount();
+  tailMatched.unmount();
+  headerRoot.unmount();
   dockRoot.unmount();
   h.dispose();
 });
