@@ -99,7 +99,8 @@ window.__ModuleLoader__.load({
         modelCheckEffortMissingAvailable: '所选推理强度已不可用，请改选{efforts}，或使用默认值',
         modelCheckBusy: '网页端正忙或有草稿，暂未核对当前选择，发送前会复核',
         modelCheckLoadingTimeout: '新标签页的模型菜单尚未就绪。消息未发送，请等页面加载完成后在本会话重试。',
-        modelCheckUnverified: '暂未确认网页端是否支持当前选择，可刷新模型后重试',
+        modelCheckUnverified: '暂未确认网页端模型与推理强度，请确认网页正常后刷新模型重试。',
+        modelCheckTabUnresponsive: '网页标签页可能已休眠或无响应，暂未核验当前模型与推理强度。请打开对话唤醒页面后再重试。',
         modelCheckNoLevels: '该模型当前没有可选推理强度，可直接使用',
         webModelsCount: '网页 {turns} 轮',
         notBoundDesc: '选 Gemini Web 模型发消息后自动 1:1 绑定 · 已发现 {count} 个模型',
@@ -322,6 +323,8 @@ window.__ModuleLoader__.load({
         syncLabelDeliveryUnmatched: '上次提问待核对',
         syncLabelWebBusy: '网页正在回复',
         syncLabelUnavailable: '暂不可用',
+        syncLabelTabUnresponsive: '标签页无响应',
+        syncLabelModelUnverified: '模型待核验',
         syncLabelDeliveryUnknown: '投递待确认',
         syncLabelInterrupted: '已中断',
         syncLabelDraft: '网页草稿阻塞',
@@ -335,6 +338,8 @@ window.__ModuleLoader__.load({
         headerSyncHistoryEdited: '网页记录待核对',
         headerSyncIncomplete: '同步记录不完整',
         headerSyncUnavailable: '网页对话暂不可用',
+        headerSyncTabUnresponsive: '网页标签页无响应',
+        headerSyncModelUnverified: '网页模型待核验',
         headerSyncDeliveryUnknown: '投递状态待确认',
         headerSyncInterrupted: '同步已中断',
         headerSyncDraft: '网页有未发草稿',
@@ -350,6 +355,8 @@ window.__ModuleLoader__.load({
         syncAlertDeliveryUnmatched: '暂时无法在网页上确认上次提问',
         syncAlertWebBusy: '网页正在回复，完成后再检查',
         syncAlertUnavailable: '网页对话暂不可用',
+        syncAlertTabUnresponsive: '标签页无响应。请打开对话，等页面加载完成后重新检查。',
+        syncAlertModelUnverified: '暂时读不到网页模型。请打开对话，等页面加载完成后重新检查。',
         syncAlertDeliveryUnknown: '上条消息投递状态待确认，请先检查网页',
         syncAlertInterrupted: '上次同步或生成已中断',
         syncAlertDraft: '网页输入框有未发草稿，请先处理后再检查',
@@ -380,14 +387,29 @@ window.__ModuleLoader__.load({
         syncDescWebBusy: '请等 Gemini 在网页上回复完毕后再检查。',
         syncQueueCheckHint: '检查通过后会继续发送排队中的输入。',
         syncDescUnavailable: '暂时无法读取或连接对应网页对话。请确认浏览器已启动、已登录且页面仍可访问。',
+        syncDescTabUnresponsive: '发送时会自动尝试唤醒原标签页，必要时会切到该页一次。若仍无响应，点「打开对话」，等网页加载完成后点「重新检查」。',
+        syncDescModelUnverified: '暂时读不到网页上的模型和推理等级。请打开对话，确认页面加载完成后刷新模型。',
         syncDescDeliveryUnknown: '无法确认上条消息是否已送达网页端。为避免重复发送，系统不会自动重发；请先打开网页确认后再解除锁定。',
         syncDescFirstDeliveryUnknown: '首次投递尚未确认，请在独立浏览器核对最近对话。为避免重复发送，系统不会自动重发；确认后再解除锁定或另起新绑定。',
         syncDescInterrupted: '上次同步或回复被中断。可重新检查网页状态或打开网页确认后再继续。',
         firstDeliveryUnconfirmedTitle: '首次投递尚未确认',
         firstDeliveryUnconfirmedDesc: '请在独立浏览器核对最近对话后再操作，切勿直接重复发送。',
         syncQueuedInputHint: '排队中的输入会在处理完成后自动发送；解锁或更换绑定不会。',
+        syncQueuedInputHintNoAuto: '队列已暂停。请先检查网页状态。',
         syncQueueReady: '有输入等待发送，请重新检查以继续。',
         syncQueueResume: '检查并继续发送',
+        syncRetryQueueSingleTitle: '1 条消息尚未发送',
+        syncRetryQueueSingleHint: '请核对输入框上方的消息和附件，再点「检查并发送这条」或「继续发送队列」。重新检查只同步网页。',
+        syncRetryQueueSingleBlockedHint: '1 条消息尚未发送。网页恢复后，请核对队列再确认发送。',
+        syncRetryQueueSingleNoTokenHint: '1 条消息尚未发送。请重新检查，或在输入框上方核对后点「继续发送队列」。',
+        syncRetryQueueMultiTitle: '{count} 条消息尚未发送',
+        syncRetryQueueMultiHint: '队列中有 {count} 条消息，已暂停发送。请在输入框上方移除多余的消息，只保留想发的一条。也可以全部移除。',
+        syncRetryQueueMultiCompact: '{count} 条消息未发，请在队列中只保留要发的一条',
+        syncRetryQueueSingleCompact: '1 条消息未发，请核对内容和附件',
+        syncRetryQueueSwitch: '请切回 Gemini Web 再发送队列中的消息。',
+        syncRetryQueueUnbind: '请先发送或移除待确认的消息，再新开对话。',
+        syncRetryQueueResumeOne: '检查并发送这条',
+        syncRetryQueueResumeNotice: '已请求检查并发送这条输入',
         syncBtnMerge: '追加网页分叉',
         syncBtnMergeConfirm: '确认追加分叉？',
         syncBtnAcceptRevision: '确认更新',
@@ -410,6 +432,8 @@ window.__ModuleLoader__.load({
         syncStatusDeliveryUnmatched: '本次检查仍未匹配到上次提问，已保留投递记录。',
         syncStatusWebBusy: '网页回复尚未结束，请稍后再检查。',
         syncStatusUnavailable: '网页对话暂不可用，请检查浏览器或登录状态',
+        syncStatusTabUnresponsive: '标签页仍无响应。请打开对话，等网页加载完成后重新检查。',
+        syncStatusModelUnverified: '暂未核验网页模型，请确认网页正常后刷新模型或重新检查',
         syncStatusInterrupted: '上次同步或回复已中断，请重新检查',
         syncStatusDraft: '网页输入框有未发草稿，请先去网页处理后再检查',
         syncRevBadge: '{count} 处不同',
@@ -494,7 +518,8 @@ window.__ModuleLoader__.load({
         modelCheckEffortMissingAvailable: 'This reasoning level is unavailable. Choose from {efforts} or use the default.',
         modelCheckBusy: 'Gemini Web is busy or has a draft. We’ll check the selection before sending.',
         modelCheckLoadingTimeout: 'The model menu in the new tab is not ready. Nothing was sent. Wait for the page to load, then retry in this session.',
-        modelCheckUnverified: 'Could not verify this selection on Gemini Web. Please refresh models to retry.',
+        modelCheckUnverified: 'Could not verify this selection on Gemini Web. Confirm the web page is ready, then refresh models to retry.',
+        modelCheckTabUnresponsive: 'The web tab may be asleep or unresponsive, so the model and reasoning level could not be verified. Open the chat to wake it, then retry.',
         modelCheckNoLevels: 'This model currently has no selectable reasoning levels and can be used as-is',
         webModelsCount: '{turns} web turns',
         notBoundDesc: 'Select a Gemini Web model and send to bind 1:1 · {count} models discovered',
@@ -717,6 +742,8 @@ window.__ModuleLoader__.load({
         syncLabelDeliveryUnmatched: 'Check previous question',
         syncLabelWebBusy: 'Gemini Web is replying',
         syncLabelUnavailable: 'Unavailable',
+        syncLabelTabUnresponsive: 'Tab unresponsive',
+        syncLabelModelUnverified: 'Model unverified',
         syncLabelDeliveryUnknown: 'Delivery unknown',
         syncLabelInterrupted: 'Interrupted',
         syncLabelDraft: 'Web draft blocking',
@@ -730,6 +757,8 @@ window.__ModuleLoader__.load({
         headerSyncHistoryEdited: 'Web record needs review',
         headerSyncIncomplete: 'Incomplete sync',
         headerSyncUnavailable: 'Web chat unavailable',
+        headerSyncTabUnresponsive: 'Web tab unresponsive',
+        headerSyncModelUnverified: 'Web model unverified',
         headerSyncDeliveryUnknown: 'Delivery unknown',
         headerSyncInterrupted: 'Sync interrupted',
         headerSyncDraft: 'Unsent web draft',
@@ -745,6 +774,8 @@ window.__ModuleLoader__.load({
         syncAlertDeliveryUnmatched: 'Previous question not yet matched on Gemini Web',
         syncAlertWebBusy: 'Gemini Web is replying. Recheck when it finishes.',
         syncAlertUnavailable: 'Web chat is currently unavailable',
+        syncAlertTabUnresponsive: 'Web tab may be asleep or unresponsive — open the chat to wake it, then recheck',
+        syncAlertModelUnverified: 'Could not verify the web model — open the chat to confirm the page, then recheck',
         syncAlertDeliveryUnknown: 'Last delivery is uncertain — check web first',
         syncAlertInterrupted: 'Previous sync or reply was interrupted',
         syncAlertDraft: 'Unsent draft on Gemini Web — handle it, then recheck',
@@ -775,14 +806,29 @@ window.__ModuleLoader__.load({
         syncDescWebBusy: 'Wait for Gemini to finish replying on the web, then recheck.',
         syncQueueCheckHint: 'A successful check will send the queued input.',
         syncDescUnavailable: 'The bound web chat is currently unavailable. Verify the browser is running, signed in, and the chat is accessible.',
+        syncDescTabUnresponsive: 'When you send, the plugin tries to wake the original tab and may bring it to the front once. If it still doesn’t respond, select Open chat, wait for the page to load, then select Recheck.',
+        syncDescModelUnverified: 'Could not read the model and reasoning level. Open the chat and refresh models once the page has loaded.',
         syncDescDeliveryUnknown: 'It is unclear whether the last message reached Gemini Web. It will not be auto-resent — check the web chat first, then unlock.',
         syncDescFirstDeliveryUnknown: 'First delivery is unconfirmed — check recent chats in the dedicated browser. It will not be auto-resent; verify first, then unlock or start a new binding.',
         syncDescInterrupted: 'The last sync or reply was interrupted. Recheck sync status or open the web chat before continuing.',
         firstDeliveryUnconfirmedTitle: 'First delivery unconfirmed',
         firstDeliveryUnconfirmedDesc: 'Check recent chats in the dedicated browser before retrying — do not send again blindly.',
         syncQueuedInputHint: 'Queued input pending: it will resume after this is resolved; unlock or new binding will not auto-send.',
+        syncQueuedInputHintNoAuto: 'Queued input is paused and will not auto-send. Complete the check below before continuing.',
         syncQueueReady: 'Input is waiting. Recheck to continue sending.',
         syncQueueResume: 'Recheck and send',
+        syncRetryQueueSingleTitle: '1 unsent message',
+        syncRetryQueueSingleHint: 'Review the message and attachments above the composer, then select Check and send this one or Resume queue. Recheck only syncs the chat.',
+        syncRetryQueueSingleBlockedHint: '1 message remains unsent. Review it once the page is ready.',
+        syncRetryQueueSingleNoTokenHint: '1 unsent message. Select Recheck, or review the queue and select Resume queue.',
+        syncRetryQueueMultiTitle: '{count} unsent messages',
+        syncRetryQueueMultiHint: 'Sending is paused for {count} messages. In the queue above the composer, keep only the one you want to send or remove them all.',
+        syncRetryQueueMultiCompact: '{count} messages paused. Keep only the one you want to send.',
+        syncRetryQueueSingleCompact: '1 unsent message. Review the text and attachments.',
+        syncRetryQueueSwitch: 'Switch back to Gemini Web to send the queued message.',
+        syncRetryQueueUnbind: 'Send or remove pending messages before starting a new chat.',
+        syncRetryQueueResumeOne: 'Check and send this one',
+        syncRetryQueueResumeNotice: 'Requested check and send for this input',
         syncBtnMerge: 'Append web fork',
         syncBtnMergeConfirm: 'Confirm append fork?',
         syncBtnAcceptRevision: 'Confirm update',
@@ -805,6 +851,8 @@ window.__ModuleLoader__.load({
         syncStatusDeliveryUnmatched: 'The last check found no match. The delivery record is still saved.',
         syncStatusWebBusy: 'The reply is still in progress. Please check again later.',
         syncStatusUnavailable: 'Web chat unavailable — check browser connection and sign-in',
+        syncStatusTabUnresponsive: 'Web tab may be asleep or unresponsive — open the chat to wake it, then recheck',
+        syncStatusModelUnverified: 'Could not verify the web model — confirm the web page, then refresh models or recheck',
         syncStatusInterrupted: 'Previous sync or reply interrupted — please recheck',
         syncStatusDraft: 'Unsent draft on Gemini Web — handle it on the web, then recheck',
         syncRevBadge: '{count} differences',
@@ -1268,8 +1316,10 @@ window.__ModuleLoader__.load({
       incomplete: { labelKey: 'syncLabelIncomplete', tone: 'warn', headerKey: 'headerSyncIncomplete', transient: false, attention: true, severity: 4 },
       delivery_unmatched: { labelKey: 'syncLabelDeliveryUnmatched', tone: 'warn', headerKey: 'syncAlertDeliveryUnmatched', transient: false, attention: true, severity: 4 },
       web_busy: { labelKey: 'syncLabelWebBusy', tone: 'warn', headerKey: 'syncLabelWebBusy', transient: false, attention: true, severity: 4 },
+      model_unverified: { labelKey: 'syncLabelModelUnverified', tone: 'warn', headerKey: 'headerSyncModelUnverified', transient: false, attention: true, severity: 4 },
       history_edited: { labelKey: 'syncLabelHistoryEdited', tone: 'warn', headerKey: 'headerSyncHistoryEdited', transient: false, attention: true, severity: 5 },
       diverged: { labelKey: 'syncLabelDiverged', tone: 'warn', headerKey: 'headerDivergedStatus', transient: false, attention: true, severity: 5 },
+      tab_unresponsive: { labelKey: 'syncLabelTabUnresponsive', tone: 'warn', headerKey: 'headerSyncTabUnresponsive', transient: false, attention: true, severity: 5 },
       delivery_unknown: { labelKey: 'syncLabelDeliveryUnknown', tone: 'warn', headerKey: 'headerSyncDeliveryUnknown', transient: false, attention: true, severity: 6 },
       unavailable: { labelKey: 'syncLabelUnavailable', tone: 'err', headerKey: 'headerSyncUnavailable', transient: false, attention: true, severity: 7 },
     });
@@ -1594,6 +1644,8 @@ window.__ModuleLoader__.load({
           return { status: check.status, text: t('modelCheckLoadingTimeout'), tone: 'warn', isAlert: false, canRefresh: false };
         case 'unverified':
           return { status: check.status, text: t('modelCheckUnverified'), tone: 'warn', isAlert: false, canRefresh: true };
+        case 'tab_unresponsive':
+          return { status: check.status, text: t('modelCheckTabUnresponsive'), tone: 'warn', isAlert: false, canRefresh: false, canOpenChat: true };
         case 'no_levels':
           return { status: check.status, text: t('modelCheckNoLevels'), tone: 'info', isAlert: false, canRefresh: false };
         default:
@@ -1689,20 +1741,6 @@ window.__ModuleLoader__.load({
       return false;
     }
 
-    function isGeminiModelSelected(props) {
-      try {
-        if (!props || typeof props.useProjection !== 'function') return false;
-        const ms = props.useProjection('modelSelection');
-        if (!ms || typeof ms !== 'object') return false;
-        return (
-          Boolean(ms.next && ms.next.provider === GEMINI_PROVIDER_ID)
-          || Boolean(ms.current && ms.current.provider === GEMINI_PROVIDER_ID)
-        );
-      } catch (_) {
-        return false;
-      }
-    }
-
     function useIsBlankSession(props) {
       try {
         if (!props || typeof props.useSession !== 'function') return false;
@@ -1776,6 +1814,12 @@ window.__ModuleLoader__.load({
           if (st === 'unavailable') {
             return { msg: safeMsg || t('syncStatusUnavailable'), tone: 'err' };
           }
+          if (st === 'tab_unresponsive') {
+            return { msg: t('syncStatusTabUnresponsive'), tone: 'warn' };
+          }
+          if (st === 'model_unverified') {
+            return { msg: t('syncStatusModelUnverified'), tone: 'warn' };
+          }
           if (st === 'interrupted') {
             return { msg: safeMsg || t('syncStatusInterrupted'), tone: 'warn' };
           }
@@ -1790,6 +1834,9 @@ window.__ModuleLoader__.load({
           }
           if (action.ok === false) {
             return { msg: safeMsg || t('actionFailed'), tone: 'err' };
+          }
+          if (reqMode === 'resume_input') {
+            return { msg: t('syncRetryQueueResumeNotice'), tone: 'info' };
           }
           if (st === 'merged' || reqMode === 'merge') {
             return { msg: pulled > 0 ? t('syncMerged', { count: pulled }) : t('syncMergedEmpty'), tone: 'info' };
@@ -3866,7 +3913,7 @@ window.__ModuleLoader__.load({
           const needsVerifyTag = Boolean(
             actualWebModel
             && modelCheck
-            && ['checking', 'busy', 'loading_timeout', 'unverified'].includes(modelCheck.status)
+            && ['checking', 'busy', 'loading_timeout', 'unverified', 'tab_unresponsive'].includes(modelCheck.status)
           );
           return h('div', { className: 'lmcp-model-summary', 'data-model-summary': 'true' },
             dshLabel
@@ -4684,6 +4731,13 @@ window.__ModuleLoader__.load({
             ? myBinding.syncToken.trim()
             : '';
           const queuedInput = Boolean(myBinding && myBinding.queuedInput);
+          const rawRetryQueueCount = myBinding ? Number(myBinding.retryQueueCount) : 0;
+          const retryQueueCount = Number.isFinite(rawRetryQueueCount) && rawRetryQueueCount > 0
+            ? Math.floor(rawRetryQueueCount)
+            : 0;
+          const retryQueueToken = (myBinding && typeof myBinding.retryQueueToken === 'string' && myBinding.retryQueueToken.trim())
+            ? myBinding.retryQueueToken.trim()
+            : '';
           const revisionCount = (myBinding && Number.isFinite(Number(myBinding.revisionCount)))
             ? Math.max(0, Math.floor(Number(myBinding.revisionCount)))
             : 0;
@@ -4723,6 +4777,8 @@ window.__ModuleLoader__.load({
             isSyncAttention,
             syncToken,
             queuedInput,
+            retryQueueCount,
+            retryQueueToken,
             revisionCount,
             rawSyncMessage,
             isDivergedHere,
@@ -4742,7 +4798,7 @@ window.__ModuleLoader__.load({
           const currentSessionId = props && props.sessionId ? String(props.sessionId) : '';
           const [dockOpen, setOpen] = useDockOpen(currentSessionId);
           const [state, setState] = useState(() => bridgeStore.getSnapshot());
-          const isGeminiModel = isGeminiModelSelected(props);
+          const isGeminiModel = isGeminiModelFromSelection(readModelSelectionProjection(props));
 
           useEffect(() => bridgeStore.subscribe('slow', (next) => setState(next)), []);
 
@@ -4884,7 +4940,8 @@ window.__ModuleLoader__.load({
           const info = deriveCdpStatus(state, currentSessionId);
           const navAvailable = hasPluginNavigation();
           const modelCheck = resolveMatchingModelCheck(info.cdpInfo, currentSessionId, selectedModel);
-          const modelCheckFeedback = formatModelCheckFeedback(modelCheck, t, ctrl.lang);
+          const modelCheckFeedback = ['tab_unresponsive', 'model_unverified'].includes(info.syncStatus)
+            ? null : formatModelCheckFeedback(modelCheck, t, ctrl.lang);
           const modelSelectionKey = (selectedModel && selectedModel.provider === GEMINI_PROVIDER_ID && selectedModel.model)
             ? `${selectedModel.provider}::${selectedModel.model}::${selectedModel.reasoningEffort}`
             : '';
@@ -4943,7 +5000,7 @@ window.__ModuleLoader__.load({
           // Safety: disarm any pending two-step confirmation when switching session, collapsing, or sync state changes.
           useEffect(() => {
             ctrl.cancelConfirm();
-          }, [currentSessionId, info.syncStatus, info.syncToken, info.failedFollowup ? info.failedFollowup.id : '', dockOpen, expanded, ctrl.cancelConfirm]);
+          }, [currentSessionId, info.syncStatus, info.syncToken, info.retryQueueCount, info.retryQueueToken, info.failedFollowup ? info.failedFollowup.id : '', dockOpen, expanded, ctrl.cancelConfirm]);
 
           const bindingKey = info.myBinding
             ? `${info.myBinding.chatUrl || ''}:${info.myBinding.alias || ''}`
@@ -4955,7 +5012,8 @@ window.__ModuleLoader__.load({
             setReplyPreview(null);
           }, [currentSessionId, bindingKey, info.syncToken]);
 
-          const safeSyncDetail = pickLocalizedSyncMessage(info.rawSyncMessage, ctrl.lang);
+          const hideRawSyncDetail = info.syncStatus === 'tab_unresponsive' || info.syncStatus === 'model_unverified' || info.retryQueueCount > 0;
+          const safeSyncDetail = hideRawSyncDetail ? '' : pickLocalizedSyncMessage(info.rawSyncMessage, ctrl.lang);
           const syncDisabled = ctrl.busy || info.isSyncBusy || info.browserBusyHere;
           const isFirstDeliveryUnknown = !info.isBoundHere && info.syncStatus === 'delivery_unknown';
           const isFirstDeliveryAttention = !info.isBoundHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted');
@@ -4989,6 +5047,15 @@ window.__ModuleLoader__.load({
               sessionId: currentSessionId,
               mode: 'stop_waiting',
               waitId: info.responseWait.id,
+            }));
+          };
+
+          const handleResumeInput = () => {
+            if (!currentSessionId || info.retryQueueCount !== 1 || !info.retryQueueToken) return;
+            ctrl.runAction((f) => f.syncCdpSession({
+              sessionId: currentSessionId,
+              mode: 'resume_input',
+              waitId: info.retryQueueToken,
             }));
           };
 
@@ -5043,10 +5110,67 @@ window.__ModuleLoader__.load({
             );
           };
 
-          const waitingForCheck = info.queuedInput && info.isBoundHere && ['in_sync', 'dsh_ahead', 'unknown'].includes(info.syncStatus);
+          const hasRetryQueue = info.retryQueueCount > 0;
+          const isHealthySyncStatus = !info.syncStatus || ['in_sync', 'dsh_ahead', 'unknown'].includes(info.syncStatus);
+          const canResumeSingleRetry = Boolean(
+            info.retryQueueCount === 1
+            && info.retryQueueToken
+            && isGeminiModel
+            && info.myBinding
+            && currentSessionId
+            && isHealthySyncStatus
+          );
+          const waitingForRetryQueue = hasRetryQueue && Boolean(info.myBinding && currentSessionId) && isHealthySyncStatus;
+          const waitingForCheck = !hasRetryQueue && info.queuedInput && info.isBoundHere && ['in_sync', 'dsh_ahead', 'unknown'].includes(info.syncStatus);
           const webRecheck = ['incomplete', 'delivery_unmatched', 'web_busy'].includes(info.syncStatus);
+          const getQueuedHintText = () => {
+            if (info.retryQueueCount > 1) return t('syncRetryQueueMultiHint', { count: info.retryQueueCount });
+            if (info.retryQueueCount === 1) return t('syncRetryQueueSingleBlockedHint');
+            if (info.queuedInput && (info.syncStatus === 'tab_unresponsive' || info.syncStatus === 'model_unverified')) {
+              return t('syncQueuedInputHintNoAuto');
+            }
+            if (info.queuedInput) return t('syncQueuedInputHint');
+            return '';
+          };
           const renderSyncCallout = () => {
             const st = info.syncStatus;
+            if (waitingForRetryQueue) {
+              const isMulti = info.retryQueueCount > 1;
+              const desc = isMulti
+                ? t('syncRetryQueueMultiHint', { count: info.retryQueueCount })
+                : t(!isGeminiModel ? 'syncRetryQueueSwitch' : canResumeSingleRetry ? 'syncRetryQueueSingleHint' : 'syncRetryQueueSingleNoTokenHint');
+              return h('div', {
+                className: `lmcp-sync-callout ${isMulti ? 'warn' : 'info'}`,
+                role: isMulti ? 'alert' : 'status',
+                'data-retry-queue-count': String(info.retryQueueCount),
+              },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: `lmcp-dot ${isMulti ? 'warn' : 'accent'}`, 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' },
+                    isMulti ? t('syncRetryQueueMultiTitle', { count: info.retryQueueCount }) : t('syncRetryQueueSingleTitle')
+                  )
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, desc),
+                h('div', { className: 'lmcp-diverge-actions' },
+                  canResumeSingleRetry
+                    ? h('button', {
+                        className: 'lmcp-btn primary',
+                        type: 'button',
+                        disabled: syncDisabled,
+                        onClick: handleResumeInput,
+                      }, t('syncRetryQueueResumeOne'))
+                    : null,
+                  info.isBoundHere && currentSessionId
+                    ? h('button', {
+                        className: 'lmcp-btn',
+                        type: 'button',
+                        disabled: syncDisabled,
+                        onClick: () => handleSyncAction('pull'),
+                      }, t('syncActionRecheck'))
+                    : null
+                )
+              );
+            }
             if (waitingForCheck) return h('div', { className: 'lmcp-sync-callout info', role: 'status' },
               h('div', { className: 'lmcp-sync-callout-head' },
                 h('span', { className: 'lmcp-dot accent', 'aria-hidden': true }),
@@ -5058,13 +5182,15 @@ window.__ModuleLoader__.load({
               ));
             if (!st || st === 'in_sync' || st === 'unknown') return null;
             if (info.isSyncBusy) {
-              return safeSyncDetail
+              const busyHint = hasRetryQueue ? getQueuedHintText() : '';
+              return (safeSyncDetail || busyHint)
                 ? h('div', { className: 'lmcp-sync-callout info', role: 'status', 'aria-live': 'polite' },
                     h('div', { className: 'lmcp-sync-callout-head' },
                       h('span', { className: 'lmcp-dot pulse', 'aria-hidden': true }),
                       h('span', { className: 'lmcp-sync-callout-title' }, t(info.syncMeta.labelKey))
                     ),
-                    h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail)
+                    safeSyncDetail ? h('div', { className: 'lmcp-sync-callout-detail' }, safeSyncDetail) : null,
+                    busyHint ? h('div', { className: 'lmcp-sync-queued-note' }, busyHint) : null
                   )
                 : null;
             }
@@ -5087,8 +5213,9 @@ window.__ModuleLoader__.load({
                 onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
               }, t(labelKey))
             );
-            const queuedHintNode = info.queuedInput
-              ? h('div', { className: 'lmcp-sync-queued-note' }, t('syncQueuedInputHint'))
+            const queuedHintText = getQueuedHintText();
+            const queuedHintNode = queuedHintText
+              ? h('div', { className: 'lmcp-sync-queued-note' }, queuedHintText)
               : null;
             const recheckBtn = (isPrimary = false, label = 'syncActionRecheck') => (
               info.isBoundHere && currentSessionId
@@ -5111,6 +5238,7 @@ window.__ModuleLoader__.load({
                 : null
             );
             const rebindFreshBtn = () => {
+              if (hasRetryQueue) return null;
               const armed = isConfirmArmed('rebind_fresh');
               return h(React.Fragment, null,
                 h('button', {
@@ -5168,7 +5296,7 @@ window.__ModuleLoader__.load({
                     type: 'button',
                     disabled: syncDisabled,
                     onClick: () => handleSyncAction('accept_revision'),
-                  }, t(info.queuedInput && info.isBoundHere ? 'syncBtnAcceptRevisionSend' : 'syncBtnAcceptRevision')),
+                  }, t(info.queuedInput && !hasRetryQueue && info.isBoundHere ? 'syncBtnAcceptRevisionSend' : 'syncBtnAcceptRevision')),
                   openWebBtn('syncActionCompareWeb', false)
                 )
               );
@@ -5225,11 +5353,37 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'lmcp-sync-callout-title' }, t(info.syncMeta.labelKey))
                 ),
                 h('div', { className: 'lmcp-sync-callout-desc' }, t(description)),
-                info.queuedInput ? h('div', { className: 'lmcp-sync-queued-note' }, t('syncQueueCheckHint')) : null,
+                hasRetryQueue
+                  ? queuedHintNode
+                  : (info.queuedInput ? h('div', { className: 'lmcp-sync-queued-note' }, t('syncQueueCheckHint')) : null),
                 h('div', { className: 'lmcp-diverge-actions' },
                   st === 'delivery_unmatched' ? openWebBtn('syncActionOpenWebCheck', true) : null,
-                  recheckBtn(st !== 'delivery_unmatched', info.queuedInput ? 'syncQueueResume' : 'syncActionRecheck'),
+                  recheckBtn(st !== 'delivery_unmatched', info.queuedInput && !hasRetryQueue ? 'syncQueueResume' : 'syncActionRecheck'),
                   st !== 'delivery_unmatched' ? openWebBtn() : null
+                )
+              );
+            }
+
+            if (st === 'tab_unresponsive' || st === 'model_unverified') {
+              const checkModel = st === 'model_unverified';
+              return h('div', { className: 'lmcp-sync-callout warn', role: 'alert', 'data-sync-status': st },
+                h('div', { className: 'lmcp-sync-callout-head' },
+                  h('span', { className: 'lmcp-dot warn', 'aria-hidden': true }),
+                  h('span', { className: 'lmcp-sync-callout-title' }, t(info.syncMeta.labelKey))
+                ),
+                h('div', { className: 'lmcp-sync-callout-desc' }, t(checkModel ? 'syncDescModelUnverified' : 'syncDescTabUnresponsive')),
+                queuedHintNode,
+                h('div', { className: 'lmcp-diverge-actions' },
+                  info.isBoundHere
+                    ? openWebBtn('openChat', true)
+                    : openBrowserBtn('syncActionOpenBrowser', true),
+                  recheckBtn(),
+                  checkModel ? h('button', {
+                    className: 'lmcp-btn',
+                    type: 'button',
+                    disabled: ctrl.busy || info.browserBusy,
+                    onClick: handleRefreshModels,
+                  }, t('refreshModels')) : null
                 )
               );
             }
@@ -5277,7 +5431,7 @@ window.__ModuleLoader__.load({
                     type: 'button',
                     disabled: syncDisabled,
                     onClick: () => handleSyncAction('pull'),
-                  }, t(info.queuedInput ? 'syncQueueResume' : 'syncActionPull')),
+                  }, t(info.queuedInput && !hasRetryQueue ? 'syncQueueResume' : 'syncActionPull')),
                   openWebBtn('syncActionOpenWeb', false)
                 )
               );
@@ -5327,6 +5481,17 @@ window.__ModuleLoader__.load({
                   onClick: handleRefreshModels,
                 }, t('refreshModels'))
               : null;
+            const openChatBtn = modelCheckFeedback.canOpenChat && info.isBoundHere && currentSessionId
+              ? h('button', {
+                  className: 'lmcp-btn ghost',
+                  type: 'button',
+                  disabled: ctrl.busy,
+                  onClick: () => ctrl.runAction((f) => f.focusCdpTab({ sessionId: currentSessionId })),
+                }, t('openChat'))
+              : null;
+            const noticeActions = (refreshBtn || openChatBtn)
+              ? h('div', { className: 'lmcp-dock-right' }, openChatBtn, refreshBtn)
+              : null;
             if (standalone) {
               const stripCls = modelCheckFeedback.tone === 'err' ? 'err-strip' : (modelCheckFeedback.tone === 'warn' ? 'warn-strip' : 'info-strip');
               return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
@@ -5340,7 +5505,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: `lmcp-dot ${dotCls}` }),
                       h('span', { className: 'lmcp-meta', title: modelCheckFeedback.text }, modelCheckFeedback.text)
                     ),
-                    refreshBtn ? h('div', { className: 'lmcp-dock-right' }, refreshBtn) : null
+                    noticeActions
                   ),
                   isBlank ? renderNoticeBar(ctrl) : null
                 )
@@ -5356,11 +5521,11 @@ window.__ModuleLoader__.load({
                 h('span', { className: `lmcp-dot ${dotCls}` }),
                 h('span', { className: 'lmcp-meta', title: modelCheckFeedback.text }, modelCheckFeedback.text)
               ),
-              refreshBtn ? h('div', { className: 'lmcp-dock-right' }, refreshBtn) : null
+              noticeActions
             );
           };
 
-          if (isBlank && !info.responseWait && !canRecoverHere) {
+          if (isBlank && !info.responseWait && !canRecoverHere && !info.isSyncAttention && !hasRetryQueue) {
             if (!isGeminiModel || !state) {
               return renderModelCheckNotice(true);
             }
@@ -5428,6 +5593,23 @@ window.__ModuleLoader__.load({
 
           // Active session collapsed: show slim sync attention/web_ahead strip or pending-image strip when relevant.
           if (!dockOpen) {
+            const renderCollapsedRetryNotice = () => {
+              if (!hasRetryQueue) return null;
+              const isMulti = info.retryQueueCount > 1;
+              const txt = isMulti
+                ? t('syncRetryQueueMultiCompact', { count: info.retryQueueCount })
+                : t('syncRetryQueueSingleCompact');
+              return h('div', {
+                className: `lmcp-dock-inline-strip lmcp-collapsed-notice${isMulti ? ' warn' : ''}`,
+                role: isMulti ? 'alert' : 'status',
+                'data-retry-queue-count': String(info.retryQueueCount),
+              },
+                h('div', { className: 'lmcp-dock-left' },
+                  h('span', { className: `lmcp-dot ${isMulti ? 'warn' : 'accent'}` }),
+                  h('span', { className: 'lmcp-meta', title: txt }, txt)
+                )
+              );
+            };
             if (info.responseWait) {
               return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
                 h('div', { className: 'lmcp-dock-card info-strip' },
@@ -5445,10 +5627,18 @@ window.__ModuleLoader__.load({
             }
             if (info.isSyncAttention) {
               const isErr = info.syncStatus === 'unavailable';
+              const isTabUnresponsive = info.syncStatus === 'tab_unresponsive';
+              const isModelUnverified = info.syncStatus === 'model_unverified';
               let alertText = t('divergeAlertCompact');
               let btnLabel = t('divergeActionBtn');
               if (info.syncStatus === 'unavailable') {
                 alertText = t('syncAlertUnavailable');
+                btnLabel = t('syncActionInspect');
+              } else if (isTabUnresponsive) {
+                alertText = t('syncAlertTabUnresponsive');
+                btnLabel = t('syncActionInspect');
+              } else if (isModelUnverified) {
+                alertText = t('syncAlertModelUnverified');
                 btnLabel = t('syncActionInspect');
               } else if (info.syncStatus === 'delivery_unknown') {
                 alertText = canRecoverHere
@@ -5482,6 +5672,31 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'lmcp-meta', title: safeSyncDetail || alertText }, alertText)
                     ),
                     h('div', { className: 'lmcp-dock-right' },
+                      isTabUnresponsive || isModelUnverified
+                        ? h(React.Fragment, null,
+                            info.isBoundHere && currentSessionId
+                              ? h('button', {
+                                  className: 'lmcp-btn primary',
+                                  type: 'button',
+                                  disabled: ctrl.busy,
+                                  onClick: () => ctrl.runAction((f) => f.focusCdpTab({ sessionId: currentSessionId })),
+                                }, t('openChat'))
+                              : h('button', {
+                                  className: 'lmcp-btn primary',
+                                  type: 'button',
+                                  disabled: ctrl.busy,
+                                  onClick: () => ctrl.runAction((f) => f.launchCdpBrowser()),
+                                }, t('syncActionOpenBrowser')),
+                            info.isBoundHere && currentSessionId
+                              ? h('button', {
+                                  className: 'lmcp-btn',
+                                  type: 'button',
+                                  disabled: syncDisabled,
+                                  onClick: () => handleSyncAction('pull'),
+                                }, t('syncActionRecheck'))
+                              : null
+                          )
+                        : null,
                       canRecoverHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted')
                         ? h('button', {
                             className: 'lmcp-btn primary',
@@ -5491,10 +5706,57 @@ window.__ModuleLoader__.load({
                           }, t('syncActionRecoverReply'))
                         : null,
                       h('button', {
-                        className: canRecoverHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted') ? 'lmcp-btn ghost' : 'lmcp-btn',
+                        className: isTabUnresponsive || isModelUnverified || (canRecoverHere && (info.syncStatus === 'delivery_unknown' || info.syncStatus === 'interrupted')) ? 'lmcp-btn ghost' : 'lmcp-btn',
                         type: 'button',
                         onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
                       }, btnLabel)
+                    )
+                  ),
+                  renderCollapsedRetryNotice(),
+                  renderDockNoticeStrip(),
+                  renderModelCheckNotice(false)
+                )
+              );
+            }
+            if (waitingForRetryQueue) {
+              const isMulti = info.retryQueueCount > 1;
+              const queueText = isMulti
+                ? t('syncRetryQueueMultiCompact', { count: info.retryQueueCount })
+                : t(!isGeminiModel ? 'syncRetryQueueSwitch' : canResumeSingleRetry ? 'syncRetryQueueSingleCompact' : 'syncRetryQueueSingleNoTokenHint');
+              return h('section', { className: 'lmcp-dock-wrap', 'aria-label': t('dockRegionAria') },
+                h('div', {
+                  className: `lmcp-dock-card ${isMulti ? 'warn-strip' : 'info-strip'}`,
+                  role: isMulti ? 'alert' : 'status',
+                  'data-retry-queue-count': String(info.retryQueueCount),
+                },
+                  renderProgressBar(ctrl.busy || info.isSyncBusy),
+                  h('div', { className: 'lmcp-dock-inline-strip' },
+                    h('div', { className: 'lmcp-dock-left' },
+                      h('span', { className: `lmcp-dot ${isMulti ? 'warn' : 'accent'}` }),
+                      h('span', { className: 'lmcp-meta', title: queueText }, queueText)
+                    ),
+                    h('div', { className: 'lmcp-dock-right' },
+                      canResumeSingleRetry
+                        ? h('button', {
+                            className: 'lmcp-btn primary',
+                            type: 'button',
+                            disabled: syncDisabled,
+                            onClick: handleResumeInput,
+                          }, t('syncRetryQueueResumeOne'))
+                        : null,
+                      !canResumeSingleRetry && info.isBoundHere && currentSessionId
+                        ? h('button', {
+                            className: 'lmcp-btn',
+                            type: 'button',
+                            disabled: syncDisabled,
+                            onClick: () => handleSyncAction('pull'),
+                          }, t('syncActionRecheck'))
+                        : null,
+                      h('button', {
+                        className: 'lmcp-btn ghost',
+                        type: 'button',
+                        onClick: () => setDockOpenForSession(true, { expand: true, tab: 'chat' }),
+                      }, t('syncActionInspect'))
                     )
                   ),
                   renderDockNoticeStrip(),
@@ -5523,7 +5785,7 @@ window.__ModuleLoader__.load({
                         type: 'button',
                         disabled: syncDisabled,
                         onClick: () => handleSyncAction('pull'),
-                      }, t(info.queuedInput ? 'syncQueueResume' : 'syncActionPull')),
+                      }, t(info.queuedInput && !hasRetryQueue ? 'syncQueueResume' : 'syncActionPull')),
                       h('button', {
                         className: 'lmcp-btn ghost',
                         type: 'button',
@@ -5531,6 +5793,7 @@ window.__ModuleLoader__.load({
                       }, t('syncActionInspect'))
                     )
                   ),
+                  renderCollapsedRetryNotice(),
                   renderDockNoticeStrip(),
                   renderModelCheckNotice(false)
                 )
@@ -5606,6 +5869,9 @@ window.__ModuleLoader__.load({
             } else if (info.browserNeedsLogin) {
               dotCls = 'lmcp-dot warn';
               statusLabel = t('browserNeedsLogin');
+            } else if (hasRetryQueue) {
+              dotCls = 'lmcp-dot warn';
+              statusLabel = t(info.retryQueueCount > 1 ? 'syncRetryQueueMultiTitle' : 'syncRetryQueueSingleTitle', { count: info.retryQueueCount });
             } else if (info.browserConnected && info.isBoundHere) {
               dotCls = info.syncStatus === 'web_ahead' ? 'lmcp-dot accent' : 'lmcp-dot ok';
               const boundTitle = (info.myBinding && info.myBinding.title)
@@ -5827,7 +6093,8 @@ window.__ModuleLoader__.load({
                             ),
                             h('div', { className: 'lmcp-chat-actions' },
                               currentSessionId && info.isBoundHere && info.syncStatus !== 'history_edited' && !webRecheck
-                                && !waitingForCheck && !(info.queuedInput && info.syncStatus === 'web_ahead')
+                                && !waitingForCheck && !waitingForRetryQueue && !(info.queuedInput && !hasRetryQueue && info.syncStatus === 'web_ahead')
+                                && info.syncStatus !== 'tab_unresponsive' && info.syncStatus !== 'model_unverified'
                                 ? h('button', {
                                     className: 'lmcp-btn',
                                     type: 'button',
@@ -5847,8 +6114,8 @@ window.__ModuleLoader__.load({
                                     h('button', {
                                       className: `lmcp-btn ${armedUnbind ? 'danger-confirm' : 'ghost'}`,
                                       type: 'button',
-                                      disabled: syncDisabled,
-                                      title: t('newWebChatTip'),
+                                      disabled: syncDisabled || hasRetryQueue,
+                                      title: t(hasRetryQueue ? 'syncRetryQueueUnbind' : 'newWebChatTip'),
                                       onClick: () => ctrl.armOrRunConfirm(
                                         confirmKey('unbind_session'),
                                         () => ctrl.runAction((f) => f.unbindCdpSession({ sessionId: currentSessionId }))

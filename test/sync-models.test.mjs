@@ -111,7 +111,7 @@ function makeFakeTabEnv({
       }
 
       // Read/click thinking level (check before readMenu since thinking level script embeds readMenu text)
-      if (expr.includes('aria-expanded') && expr.includes('menuitemradio')) {
+      if (expr.includes('state.efforts') && expr.includes('menuitemradio')) {
         if (state.delayLevelReadMs > 0) {
           await new Promise(r => setTimeout(r, state.delayLevelReadMs));
         }

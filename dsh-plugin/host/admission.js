@@ -1,4 +1,38 @@
 import { GEMINI_CDP_PROVIDER_ID } from '../sync/envelope.js';
+import { hashText } from '../sync/messages.js';
+
+const unavailableChecks = new Set(['tab_unresponsive', 'unavailable', 'tab_not_open', 'tab_navigated', 'model_unverified']);
+const isPrompt = m => m?.role === 'user' && (!m.source?.kind || ['user', 'retry'].includes(m.source.kind));
+
+// The driver claims one next-turn item before pre-step. A new prompt can
+// wake that earlier claim and would otherwise drain every retry as a turn.
+function pendingPrompts(agent, claimed = []) {
+  const inbox = agent?.inbox;
+  const unique = new Map();
+  for (const m of [...claimed, ...(inbox?.nextTurn || []), ...(inbox?.nextStep || [])]) {
+    if (isPrompt(m) && validId(m.id)) unique.set(m.id, m);
+  }
+  return [...unique.values()];
+}
+
+// Only next-turn entries can be inspected in the queue above the composer.
+// DSH enforces unique IDs across both lists, so move in the same order as
+// native steering and restore the old position if insertion fails.
+function showPendingPrompts(inbox, ids) {
+  if (typeof inbox?.splice !== 'function') return;
+  for (const message of [...(inbox.nextStep || [])]) {
+    if (!isPrompt(message) || !ids.has(message.id)) continue;
+    const index = inbox.nextStep.findIndex(item => item.id === message.id);
+    if (index < 0) continue;
+    inbox.splice('next-step', index, 1, []);
+    try {
+      if (!hasInboxId(inbox.nextTurn, message.id)) inbox.splice('next-turn', inbox.nextTurn.length, 0, [message]);
+    } catch (error) {
+      if (!hasInboxId(inbox.nextTurn, message.id)) inbox.splice('next-step', index, 0, [message]);
+      throw error;
+    }
+  }
+}
 
 function normalizeProvider(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -56,15 +90,19 @@ function formatMismatchError(entry, currentProvider, currentChatUrl) {
   return '这条输入的目标状态已变化，已阻止发送。';
 }
 
-function readAgentProvider(agent) {
+function readAgentSelection(agent) {
   if (typeof agent?.model?.current !== 'function') return null;
   try {
     const selection = agent.model.current();
-    if (!selection || typeof selection !== 'object') return '';
-    return normalizeProvider(selection.provider);
+    return selection && typeof selection === 'object' ? selection : {};
   } catch {
     return null;
   }
+}
+
+function readAgentProvider(agent) {
+  const selection = readAgentSelection(agent);
+  return selection && normalizeProvider(selection.provider);
 }
 
 // The Host opens turn/start before pre-step. Do not nest a second turn there.
@@ -310,15 +348,84 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     }
   }
 
-  async function admit(payload) {
-    const { agent, messages, signal, step, modelSelection } = payload;
+  function retryQueue(sid, binding = bindingStore.get(sid)) {
+    if (closed || !binding?.parkedInputs?.some(p => p?.reviewRetry)) return {};
+    const agent = getAgent(sid);
+    const inputs = pendingPrompts(agent);
+    const retry = binding.parkedInputs.find(p => p?.reviewRetry && inputs.some(m => m.id === p.id));
+    if (!retry) return {};
+    const selection = readAgentSelection(agent);
+    const single = inputs.length === 1 && agent.inbox.nextTurn?.[0]?.id === retry.id
+      && selection?.provider === GEMINI_CDP_PROVIDER_ID && parkedChatUrlOf(retry) === binding.chatUrl;
+    return { retryQueueCount: inputs.length, ...(single ? {
+      retryQueueToken: hashText(JSON.stringify([sid, binding.chatUrl, binding.createdAt, retry.parkedAt,
+        retry.id, inputs[0].content, selection.model, selection.reasoningEffort])),
+    } : {}) };
+  }
+
+  function showReviewedInputs(sid, agent) {
+    if (!agent.inbox?.nextStep?.some(isPrompt)) return;
+    const binding = bindingStore.get(sid);
+    const ids = parkedList(sid, binding).filter(p => p.reviewRetry && p.chatUrl === binding?.chatUrl
+      && parkedProviderOf(p) === GEMINI_CDP_PROVIDER_ID).map(p => p.id);
+    if (ids.length) showPendingPrompts(agent.inbox, new Set(ids));
+  }
+
+  function protectWaitingInputs(sid, result, { failedTurn = false } = {}) {
+    if (closed || (!unavailableChecks.has(result?.status) && !result?.resumedTab)) return;
+    const binding = bindingStore.get(sid);
+    if (!binding?.chatUrl || (!failedTurn && !binding.parkedInputs?.length)) return;
+    const agent = getAgent(sid);
+    const inputs = pendingPrompts(agent);
+    if (!inputs.length || (result.resumedTab && !unavailableChecks.has(result.status) && inputs.length < 2)) return;
+    const parked = parkedList(sid, binding);
+    const waiting = parked.filter(p => parkedProviderOf(p) === GEMINI_CDP_PROVIDER_ID
+      && p.chatUrl === binding.chatUrl && inputs.some(m => m.id === p.id));
+    if (!failedTurn && !waiting.length) return;
+    const entries = waiting.filter(p => !p.reviewRetry).map(p => ({ ...p, auto: false, reviewRetry: true }));
+    if (readAgentProvider(agent) === GEMINI_CDP_PROVIDER_ID) {
+      for (const { id } of inputs) {
+        if (!parked.some(p => p.id === id)) entries.push({ id, provider: GEMINI_CDP_PROVIDER_ID,
+          chatUrl: binding.chatUrl, parkedAt: Date.now(), auto: false, reviewRetry: true });
+      }
+    }
+    if (entries.length) {
+      markParkedBatch(sid, entries);
+      held.delete(sid);
+    }
+    if (failedTurn || agent.status === 'idle') showReviewedInputs(sid, agent);
+  }
+
+  async function admit(payload, verifySelection) {
+    const { agent, messages } = payload;
     if (closed || !agent || !messages?.length) return true;
+    const sid = agent.id;
+    const messageIds = extractMessageIds(messages);
+    const wake = woken.get(sid);
+    try {
+      return await checkAdmission(payload, messageIds, verifySelection);
+    } catch (error) {
+      // AgentLoop returns uncommitted claims on error or cancellation. Retire
+      // only this wake, so a late failure cannot release a newer attempt.
+      if (wake?.agent === agent && messageIds.includes(wake.id) && woken.get(sid) === wake && getAgent(sid) === agent) {
+        const entry = findUniqueParkedEntry(sid, wake.id)?.entry;
+        if (entry && isAlreadyWoken(sid, agent, wake.id, parkedProviderOf(entry), parkedChatUrlOf(entry), entry.parkedAt)) {
+          // Invalidate the previous confirmation even within one clock tick.
+          // An automatic wake must not turn a failed check into a retry loop.
+          const parkedAt = Math.max(Date.now(), (Number(entry.parkedAt) || 0) + 1);
+          markParkedBatch(sid, [{ ...entry, parkedAt, auto: false }]);
+        }
+      }
+      throw error;
+    }
+  }
+
+  async function checkAdmission({ agent, messages, signal, step, modelSelection }, messageIds, verifySelection) {
     const sid = agent.id;
     const binding = bindingStore.get(sid);
     const bindingChatUrl = normalizeChatUrl(binding?.chatUrl);
     const targetProvider = normalizeProvider(modelSelection?.provider);
     const gemini = targetProvider === GEMINI_CDP_PROVIDER_ID;
-    const messageIds = extractMessageIds(messages);
     const gen = generationOf(sid);
     const parkSnap = parkSeq;
     signal?.throwIfAborted();
@@ -330,8 +437,11 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
       throw new Error(formatMismatchError(initialParked.conflict, targetProvider, bindingChatUrl));
     }
 
+    const retries = gemini ? parkedList(sid, binding).filter(p => p.reviewRetry) : [];
+    const claimedRetry = retries.some(p => messageIds.includes(p.id));
     // A steering message can start another step without a turn-stopping event.
     if (step !== 1) {
+      if (claimedRetry) throw new Error('这条消息还在等待确认，请在队列中核对后再发送。');
       if (binding?.pendingDelivery?.checkpoint) {
         await adapter.confirmSessionDelivery(sid);
         signal?.throwIfAborted();
@@ -361,7 +471,25 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
       return true;
     }
     signal?.throwIfAborted();
-    const result = await adapter.syncSessionFromWeb(sid, { mode: gemini ? 'preflight' : 'peek', signal });
+    const retry = claimedRetry || (messages.some(isPrompt) && retries.some(p =>
+      hasInboxId(agent.inbox?.nextTurn, p.id) || hasInboxId(agent.inbox?.nextStep, p.id)));
+    const multiple = () => pendingPrompts(agent, messages).length > 1;
+    // When a second attempt wakes the failed head, avoid even probing the
+    // picker. Keep the original messages visible for review in the Host queue.
+    let result = retry && multiple() ? { status: 'review_inputs' }
+      : await adapter.syncSessionFromWeb(sid, { mode: gemini ? 'preflight' : 'peek', signal });
+    if (gemini && verifySelection && ['in_sync', 'dsh_ahead'].includes(result.status)) {
+      signal?.throwIfAborted();
+      if (closed || generationOf(sid) !== gen || getAgent(sid) !== agent || currentChatUrlOf(sid) !== bindingChatUrl) {
+        throw new Error('会话绑定在检查期间发生变化，输入未发送。');
+      }
+      if ((retry || result.resumedTab) && multiple()) result = { status: 'review_inputs' };
+      else {
+        const checked = await verifySelection();
+        if (checked?.ok === false) result = checked;
+        else if (checked?.resumedTab) result = { ...result, resumedTab: true };
+      }
+    }
     signal?.throwIfAborted();
     if (closed || generationOf(sid) !== gen || getAgent(sid) !== agent || currentChatUrlOf(sid) !== bindingChatUrl) {
       throw new Error('会话绑定在检查期间发生变化，输入未发送。');
@@ -371,6 +499,7 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
       throw new Error(formatMismatchError(afterParked.conflict, targetProvider, bindingChatUrl));
     }
     const reParkedConcurrently = hasNewerPark(sid, messageIds, parkSnap);
+    if ((retry || result.resumedTab) && multiple()) result = { status: 'review_inputs' };
 
     // Local work on a different model must remain possible while Chrome is offline.
     // Its next exchange will be classified as DSH-only, not acknowledged as sent.
@@ -387,6 +516,24 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     }
     if (typeof agent.inbox?.splice !== 'function' || typeof agent.wake !== 'function') {
       throw new Error(result.message || '请先同步网页对话后再发送。');
+    }
+    if (gemini && (retry || unavailableChecks.has(result.status) || result.status === 'review_inputs') && messages.some(isPrompt)) {
+      const inputs = pendingPrompts(agent, messages);
+      const ids = extractMessageIds([...messages, ...inputs]);
+      const guard = findParkedState(sid, ids, targetProvider, bindingChatUrl);
+      if (guard.conflict) throw new Error(formatMismatchError(guard.conflict, targetProvider, bindingChatUrl));
+      const parkedAt = Date.now();
+      markParkedBatch(sid, ids.map(id => ({ id, provider: targetProvider, chatUrl: bindingChatUrl, auto: false, parkedAt,
+        ...(inputs.some(m => m.id === id) ? { reviewRetry: true } : {}) })));
+      // Only next-turn is visible/removable in DSH. Keep runtime context in
+      // next-step, and preserve every human prompt with its original attachments.
+      const context = messages.filter(m => !isPrompt(m) && !hasInboxId(agent.inbox.nextStep, m.id));
+      if (context.length) agent.inbox.splice('next-step', 0, 0, context);
+      const claimed = messages.filter(m => isPrompt(m) && !hasInboxId(agent.inbox.nextTurn, m.id));
+      if (claimed.length) agent.inbox.splice('next-turn', 0, 0, claimed);
+      showPendingPrompts(agent.inbox, new Set(ids));
+      held.delete(sid);
+      return false;
     }
     const tail = messages.at(-1);
     const tailId = validId(tail?.id);
@@ -415,8 +562,15 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     return false;
   }
 
-  function resume(sid, result, { manual = false } = {}) {
+  function resume(sid, result, { manual = false, retryToken } = {}) {
+    // Both idle imports and panel/background sync can encounter a stalled
+    // tab after the original input was parked for an unrelated reason.
+    protectWaitingInputs(sid, result);
     if (closed || !sid || !result?.ok || result.hasDraft || !['pulled', 'in_sync', 'dsh_ahead'].includes(result.status)) return;
+    const review = retryQueue(sid);
+    if (retryToken || review.retryQueueCount) {
+      if (!manual || !retryToken || retryToken !== review.retryQueueToken) return false;
+    }
     let waiting = held.get(sid);
     if (waiting) {
       if (!isHeldActive(sid, waiting) || !matchesHeldProvider(waiting, { strict: false })) {
@@ -450,6 +604,7 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     woken.set(sid, wakeToken);
     try {
       waiting.agent.wake();
+      return true;
     } catch (error) {
       if (woken.get(sid) === wakeToken) woken.delete(sid);
       if (!closed && generationOf(sid) === gen && !held.has(sid) && isHeldActive(sid, waiting) && matchesHeldProvider(waiting, { strict: false })) {
@@ -462,6 +617,9 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
   async function idle(agent) {
     const sid = agent?.id;
     if (!sid || closed) return;
+    // A check during generation can mark a next-step input for review. Move
+    // it only after the host has finished its active step and returned claims.
+    if (agent.status === 'idle' && getAgent(sid) === agent) showReviewedInputs(sid, agent);
     let waiting = held.get(sid);
     if (waiting) {
       if (waiting.agent !== agent) {
@@ -519,7 +677,7 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     // resumed session still blocks cross-model sends and can rebuild held safely.
   }
   return {
-    admit, idle, resume, queued, detach,
+    admit, idle, resume, queued, retryQueue, protectWaitingInputs, detach,
     clear: (sid) => {
       if (!sid) return;
       bumpGeneration(sid);

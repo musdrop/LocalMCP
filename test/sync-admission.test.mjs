@@ -68,6 +68,194 @@ function createFixture({ initialChatUrl = chatUrl, syncImpl = async () => ({ ok:
   return { store, state, agent, adapter, gate, makeGate, admit };
 }
 
+test('failed model verification parks before host validation and rechecks the exact reviewed input after reload', async () => {
+  const f = createFixture();
+  const modelSelection = { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium', reasoningEffort: 'low' };
+  f.agent.model = { current: () => modelSelection };
+  const msg = user('check', 'm1');
+  const payload = { agent: f.agent, step: 1, messages: [msg], modelSelection };
+  assert.equal(await f.gate.admit(payload, async () => ({ status: 'model_unverified', ok: false })), false);
+  const token = f.gate.retryQueue(sid).retryQueueToken;
+  assert.ok(token);
+  assert.equal(f.agent.inbox.nextTurn[0], msg);
+  f.gate.dispose();
+  const gate = f.makeGate();
+  const ok = { status: 'in_sync', ok: true };
+  await gate.idle(f.agent);
+  gate.resume(sid, ok);
+  gate.resume(sid, ok, { manual: true });
+  assert.equal(f.state.wakes, 0);
+  for (const change of [{ model: 'web:Neon' }, { reasoningEffort: 'high' }, { provider: 'workbuddy' }]) {
+    f.agent.model.current = () => ({ ...modelSelection, ...change });
+    assert.notEqual(gate.retryQueue(sid).retryQueueToken, token);
+    assert.equal(gate.resume(sid, ok, { manual: true, retryToken: token }), false);
+  }
+  f.agent.model.current = () => modelSelection;
+  f.agent.inbox.nextTurn[0] = user('edited', 'm1');
+  assert.equal(gate.resume(sid, ok, { manual: true, retryToken: token }), false);
+  const updated = gate.retryQueue(sid).retryQueueToken;
+  assert.notEqual(updated, token);
+  f.agent.inbox.nextTurn.push(user('another', 'm2'));
+  assert.equal(gate.resume(sid, ok, { manual: true, retryToken: updated }), false);
+  assert.equal(f.state.wakes, 0);
+  f.agent.inbox.nextTurn.pop();
+  gate.resume(sid, ok, { manual: true, retryToken: updated });
+  gate.resume(sid, ok, { manual: true, retryToken: updated });
+  assert.equal(f.state.wakes, 1);
+  assert.equal(await gate.admit({ ...payload, messages: [f.agent.inbox.nextTurn.shift()] }, async () => undefined), true);
+  assert.equal(f.store.get(sid).parkedInputs, undefined);
+});
+
+test('a returned claim can be reviewed again after cancellation or a failed pre-step, without a second wake', async () => {
+  for (const failure of ['cancel', 'sync', 'verify', 'switch']) {
+    let status = 'tab_unresponsive';
+    const ready = { ok: true, status: 'in_sync' };
+    const f = createFixture({ syncImpl: async () => {
+      if (status === 'error') throw new Error('sync failed');
+      return { status, ok: status === 'in_sync' };
+    } });
+    const selection = { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' };
+    f.agent.model = { current: () => selection };
+    const msg = user('review me', 'review');
+    assert.equal(await f.admit(msg), false);
+    const resume = retryToken => f.gate.resume(sid, ready, { manual: true, retryToken });
+    const token = f.gate.retryQueue(sid).retryQueueToken;
+    assert.equal(resume(token), true);
+    status = failure === 'sync' ? 'error' : 'in_sync';
+    const payload = { agent: f.agent, messages: [f.agent.inbox.nextTurn.shift()], step: 1,
+      modelSelection: failure === 'switch' ? { provider: 'other' } : selection,
+      signal: failure === 'cancel' ? AbortSignal.abort(new Error('cancelled')) : undefined };
+    await assert.rejects(f.gate.admit(payload, async () => { throw new Error('verification failed'); }),
+      /cancelled|sync failed|verification failed|原定发送到 Gemini/);
+    f.agent.inbox.nextTurn.push(msg); // AgentLoop returns the uncommitted claim on error.
+    status = 'in_sync';
+    await f.gate.idle(f.agent);
+    f.gate.resume(sid, ready);
+    resume(token);
+    assert.equal(f.state.wakes, 1, failure);
+    const fresh = f.gate.retryQueue(sid).retryQueueToken;
+    assert.ok(fresh);
+    assert.equal(resume(fresh), true, failure);
+    resume(fresh);
+    assert.equal(f.state.wakes, 2);
+    assert.equal(await f.admit(f.agent.inbox.nextTurn.shift()), true);
+    assert.equal(f.store.get(sid).parkedInputs, undefined);
+  }
+});
+
+test('an automatic wake that throws before admission stays paused until manual sync', async () => {
+  let status = 'web_ahead';
+  const f = createFixture({ syncImpl: async () => {
+    if (status === 'error') throw new Error('read failed');
+    return { ok: true, status };
+  } });
+  f.agent.model = { current: () => ({ provider: GEMINI_CDP_PROVIDER_ID }) };
+  const msg = user('first', 'head');
+  assert.equal(await f.admit(msg), false);
+  status = 'pulled';
+  await f.gate.idle(f.agent);
+  assert.equal(f.state.wakes, 1);
+  status = 'error';
+  await assert.rejects(f.admit(f.agent.inbox.nextTurn.shift()), /read failed/);
+  f.agent.inbox.nextTurn.push(msg);
+  status = 'in_sync';
+  await f.gate.idle(f.agent);
+  assert.equal(f.state.wakes, 1);
+  assert.equal(f.gate.resume(sid, { status, ok: true }, { manual: true }), true);
+  assert.equal(f.state.wakes, 2);
+});
+
+test('a review marked while running becomes visible at idle without moving runtime context', async () => {
+  const f = createFixture({ syncImpl: async () => ({ status: 'web_busy', ok: false }) });
+  f.agent.model = { current: () => ({ provider: GEMINI_CDP_PROVIDER_ID }) };
+  const msg = user('review me', 'a');
+  const context = { ...user('note', 'meta'), source: { kind: 'runtime-context' } };
+  assert.equal(await f.admit([context, msg, user('last', 'b')]), false);
+  f.agent.status = 'running';
+  f.gate.resume(sid, { status: 'tab_unresponsive', ok: false });
+  assert.deepEqual(f.agent.inbox.nextStep, [context, msg]);
+  f.agent.inbox.nextTurn.shift();
+  f.agent.status = 'idle';
+  await f.gate.idle(f.agent);
+  assert.deepEqual(f.agent.inbox.nextStep, [context]);
+  assert.deepEqual(f.agent.inbox.nextTurn, [msg]);
+  assert.ok(f.gate.retryQueue(sid).retryQueueToken);
+  assert.equal(f.state.wakes, 0);
+});
+
+test('losing the tab during an idle import or a later poll pauses the original queue through reload', async () => {
+  for (const initial of ['web_ahead', 'web_busy']) {
+    let status = initial;
+    const f = createFixture({ syncImpl: async () => ({ status, ok: status === 'pulled' }) });
+    f.agent.model = { current: () => ({ provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' }) };
+    assert.equal(await f.admit(user('parked', 'old')), false);
+    assert.deepEqual(f.gate.retryQueue(sid), {});
+    f.agent.inbox.nextTurn.push(user('later', 'new'));
+    status = 'tab_unresponsive';
+    if (initial === 'web_ahead') await f.gate.idle(f.agent);
+    else f.gate.resume(sid, { status, ok: false });
+    assert.deepEqual(f.gate.retryQueue(sid), { retryQueueCount: 2 });
+    assert.ok(f.store.get(sid).parkedInputs.every(p => p.reviewRetry && !p.auto));
+    f.gate.dispose();
+    const gate = f.makeGate();
+    status = 'pulled';
+    const ready = { status, ok: true };
+    f.agent.inbox.nextTurn.shift();
+    await gate.idle(f.agent);
+    gate.resume(sid, ready);
+    gate.resume(sid, ready, { manual: true });
+    assert.equal(f.state.wakes, 0);
+    const { retryQueueToken } = gate.retryQueue(sid);
+    assert.ok(retryQueueToken);
+    assert.equal(gate.resume(sid, ready, { manual: true, retryToken: retryQueueToken }), true);
+    assert.equal(f.state.wakes, 1);
+    gate.dispose();
+  }
+});
+
+test('a second attempt while the picker wakes stays pending even if verification succeeds', async () => {
+  const f = createFixture();
+  const modelSelection = { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium', reasoningEffort: 'low' };
+  const payload = { agent: f.agent, step: 1, messages: [user('first', 'a')], modelSelection };
+  assert.equal(await f.gate.admit(payload, async () => {
+    f.agent.inbox.nextTurn.push(user('second', 'b'));
+    return { resumedTab: true };
+  }), false);
+  assert.deepEqual(f.gate.retryQueue(sid), { retryQueueCount: 2 });
+  await assert.rejects(f.gate.admit({ ...payload, step: 2 }), /等待确认/);
+});
+
+test('recovered preflight keeps concurrent user retries visible with attachments, separate from system context', async () => {
+  const d = createDeferred();
+  const f = createFixture({ syncImpl: () => d.promise });
+  const context = { ...user('note', 'meta'), source: { kind: 'runtime-context' } };
+  const attachment = { ...user('attachment', 'a'), content: [{ type: 'image', image: { id: 'ref' } }] };
+  const pending = f.admit([context, attachment]);
+  f.agent.inbox.nextStep.push(user('steer', 'b'));
+  f.agent.inbox.nextTurn.push(user('retry', 'c'));
+  d.resolve({ status: 'in_sync', resumedTab: true, ok: true });
+  assert.equal(await pending, false);
+  assert.equal(f.gate.retryQueue(sid).retryQueueCount, 3);
+  assert.deepEqual(f.agent.inbox.nextStep, [context]);
+  assert.deepEqual(f.agent.inbox.nextTurn.map(m => m.id), ['a', 'c', 'b']);
+  assert.equal(f.agent.inbox.nextTurn[0], attachment);
+  assert.equal(JSON.stringify(f.store.get(sid)).includes('attachment'), false);
+  const claimed = f.agent.inbox.nextTurn.shift();
+  assert.equal(await f.admit(claimed), false);
+  assert.equal(f.state.syncCalls.length, 1);
+  assert.equal(f.agent.inbox.nextTurn.length, 3);
+  f.agent.inbox.nextTurn.splice(0, 2);
+  await assert.rejects(f.admit(f.agent.inbox.nextTurn[0], { provider: 'workbuddy' }), /原定发送到 Gemini/);
+});
+
+test('ordinary queued turns are unaffected by the retry review guard', async () => {
+  const f = createFixture();
+  f.agent.inbox.nextTurn.push(user('later', 'normal2'));
+  assert.equal(await f.admit(user('first', 'normal1')), true);
+  assert.deepEqual(f.gate.retryQueue(sid), {});
+  assert.deepEqual(f.agent.inbox.nextTurn.map(m => m.id), ['normal2']);
+});
+
 test('resume keeps parked marker across wake so a subsequent model switch is still blocked until right target admits', async () => {
   let webStatus = 'web_ahead';
   const f = createFixture({ syncImpl: async () => ({ ok: true, status: webStatus }) });
@@ -612,7 +800,8 @@ function createReloadFixture({
   return { store, state, handle, agent: handle.agent, adapter, makeGate, admit };
 }
 
-test('reload rehydrates manual-only parked input via real agent.model.current(), preserves manual policy, and prevents duplicate resume', async () => {
+for (const blocked of ['incomplete', 'unavailable']) {
+test(`reload rehydrates a manual queue after ${blocked}, preserves confirmation policy and prevents duplicate resume`, async () => {
   let webStatus = 'draft';
   const f = createReloadFixture({ syncImpl: async () => ({ ok: true, status: webStatus }) });
   const gate1 = f.makeGate();
@@ -637,16 +826,25 @@ test('reload rehydrates manual-only parked input via real agent.model.current(),
   gate2.resume(sid, { ok: false, status: 'pulled' }, { manual: true });
   gate2.resume(sid, { ok: true, status: 'pulled', hasDraft: true }, { manual: true });
   gate2.resume(sid, { ok: true, status: 'diverged' }, { manual: true });
-  gate2.resume(sid, { ok: true, status: 'unavailable' }, { manual: true });
+  gate2.resume(sid, { ok: false, status: blocked }, { manual: true });
   assert.equal(f.state.wakes, 0);
 
+  const confirmation = () => {
+    const { retryQueueToken } = gate2.retryQueue(sid);
+    assert.equal(!!retryQueueToken, blocked === 'unavailable');
+    return { manual: true, retryToken: retryQueueToken };
+  };
+  if (blocked === 'unavailable') {
+    gate2.resume(sid, { ok: true, status: 'pulled' }, { manual: true });
+    assert.equal(f.state.wakes, 0, 'sync after a lost connection must wait for review');
+  }
   // Ready manual resume rebuilds held and wakes once; repeated manual/auto calls do NOT double-wake.
-  gate2.resume(sid, { ok: true, status: 'pulled' }, { manual: true });
+  gate2.resume(sid, { ok: true, status: 'pulled' }, confirmation());
   assert.equal(f.state.wakes, 1);
   assert.equal(f.store.get(sid).parkedInputs.length, 1);
   assert.equal(gate2.queued(sid), true);
-  gate2.resume(sid, { ok: true, status: 'pulled' }, { manual: true });
-  gate2.resume(sid, { ok: true, status: 'in_sync' }, { manual: true });
+  gate2.resume(sid, { ok: true, status: 'pulled' }, confirmation());
+  gate2.resume(sid, { ok: true, status: 'in_sync' }, confirmation());
   await gate2.idle(f.agent);
   assert.equal(f.state.wakes, 1);
 
@@ -654,7 +852,7 @@ test('reload rehydrates manual-only parked input via real agent.model.current(),
   f.agent.inbox.nextTurn.length = 0;
   webStatus = 'draft';
   assert.equal(await f.admit(msg, { provider: GEMINI_CDP_PROVIDER_ID, targetGate: gate2 }), false);
-  gate2.resume(sid, { ok: true, status: 'in_sync' }, { manual: true });
+  gate2.resume(sid, { ok: true, status: 'in_sync' }, confirmation());
   assert.equal(f.state.wakes, 2);
 
   // Finally admit under matching provider clears parkedInputs.
@@ -664,6 +862,7 @@ test('reload rehydrates manual-only parked input via real agent.model.current(),
   assert.equal(f.store.get(sid).parkedInputs, undefined);
   assert.equal(gate2.queued(sid), false);
 });
+}
 
 test('reload rehydrates auto parked input cleanly and concurrent idle/resume wake at most once', async () => {
   const pullDeferred = createDeferred();

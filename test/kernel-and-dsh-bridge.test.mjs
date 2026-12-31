@@ -2263,6 +2263,9 @@ test('Gemini Web CDP acceptance: anti-cross-talk tab selection, thought/chrome D
   let capturedBaselineInScript = -1;
 
   const mockFetch = async (reqUrl) => {
+    // This fixture exposes only page endpoints. A connection failure here
+    // would leave the status of the old tab unknown and prevent reopening.
+    if (reqUrl.endsWith('/json/version')) return { ok: false, status: 404 };
     if (reqUrl.endsWith('/json/list')) {
       // Simulate OLD-CLOSED-TAB gone, only an unrelated chat tab open
       return {
@@ -4234,6 +4237,7 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
   const providedServices = new Map();
   const disposers = [];
   const bindingsPath = path.join(dir, 'host-bindings.json');
+  let hostAdapter;
   const hostAgent = {
     id: 'session-host-life-1',
     status: 'idle',
@@ -4256,7 +4260,7 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
       },
     },
     llm: {
-      registerAdapter() { return () => {}; },
+      registerAdapter(_providers, adapter) { hostAdapter = adapter; return () => {}; },
     },
     typert: {
       register() { return () => {}; },
@@ -4360,6 +4364,68 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
   const syncCmdRes = await registeredCommands.get('gemini').handler({ agent: hostAgent, rawInput: 'cdp sync' });
   assert.equal(syncCmdRes.kind, 'error');
   assert.match(syncCmdRes.text, /尚未绑定/);
+
+  // Exercise the Host waterfall, both unbind commands and the actual plugin
+  // service. A normal sync cannot release the message even after recovery.
+  const sid = hostAgent.id;
+  const chatUrl = 'https://gemini.google.com/app/paused';
+  hostAdapter.bindingStore.set(sid, { chatUrl });
+  const selection = { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium', reasoningEffort: 'low' };
+  let wakes = 0;
+  hostAgent.model = { current: () => selection };
+  hostAgent.wake = () => { wakes++; };
+  hostAgent.inbox = { nextTurn: [], nextStep: [], splice(key, index, count, items) {
+    this[key === 'next-turn' ? 'nextTurn' : 'nextStep'].splice(index, count, ...items);
+  } };
+  t.mock.method(hostAdapter, 'syncSessionFromWeb', async () => ({ status: 'in_sync', ok: true }));
+  t.mock.method(hostAdapter, 'recheckSelectionForStep', async () => ({ status: 'model_unverified', ok: false }));
+  const pending = { id: 'retry', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'offline' }] };
+  const decision = await listeners.get('agent/pre-step')[0]({ agent: hostAgent, messages: [pending], modelSelection: selection,
+    step: 1, signal: new AbortController().signal }, () => assert.fail('must stop before validation'));
+  assert.deepEqual(decision, { kind: 'enter', messages: [] });
+  const sessionId = sid;
+  const syncInput = (mode, waitId) => svc.syncCdpSession({ sessionId, mode, waitId });
+  const paused = (await svc.getState()).cdp.bindings[sid];
+  assert.equal(paused.retryQueueCount, 1);
+  assert.ok(paused.retryQueueToken);
+  await assert.rejects(svc.unbindCdpSession({ sessionId }), /等待确认/);
+  for (const rawInput of ['unbind', 'cdp unbind']) {
+    const result = await registeredCommands.get('gemini').handler({ agent: hostAgent, rawInput });
+    assert.equal(result.kind, 'error');
+    assert.match(result.text, /等待确认/);
+  }
+  for (const mode of ['rebind_fresh', 'dsh_wins']) {
+    const result = await svc.syncCdpSession({ sessionId, mode, syncToken: paused.syncToken });
+    assert.equal(result.cdpAction.status, 'stale_confirmation');
+  }
+  assert.equal(hostAdapter.bindingStore.get(sid).chatUrl, chatUrl);
+  await syncInput('pull');
+  await syncInput('pull_only');
+  assert.equal((await syncInput('resume_input', 'old')).cdpAction.status, 'stale_confirmation');
+  hostAdapter.syncSessionFromWeb.mock.mockImplementationOnce(async () => ({
+    status: 'pulled', ok: true, hasDraft: true, pulledCount: 1,
+  }));
+  const blocked = (await syncInput('resume_input', paused.retryQueueToken)).cdpAction;
+  assert.equal(blocked.status, 'draft');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.pulledCount, 1);
+  assert.equal(wakes, 0);
+  assert.equal((await syncInput('resume_input', paused.retryQueueToken)).cdpAction.ok, true);
+  await syncInput('resume_input', paused.retryQueueToken);
+  assert.equal(wakes, 1);
+  hostAgent.inbox.nextTurn.length = 0;
+  // A later turn loses its CDP response while new input is queued. Never
+  // return the submitted message to the inbox, even when it needs review.
+  hostAgent.inbox.nextStep.push({ ...pending, id: 'during-send' });
+  hostAgent.inbox.nextTurn.push({ ...pending, id: 'during-send-2' });
+  for (const fn of listeners.get('agent/error')) fn({ agent: hostAgent, error: { code: 'CDP_EVALUATE_TIMEOUT' } });
+  assert.equal((await svc.getState()).cdp.bindings[sid].retryQueueCount, 2);
+  assert.deepEqual(hostAgent.inbox.nextTurn.map(m => m.id), ['during-send-2', 'during-send']);
+  assert.equal(hostAgent.inbox.nextStep.length, 0);
+  await syncInput('pull');
+  assert.equal(wakes, 1);
+  hostAgent.inbox.nextTurn.length = 0;
+  assert.equal((await svc.unbindCdpSession({ sessionId })).cdpAction.removed, true);
 
   // workspace/session-deleted cleans exposed session & binding
   await svc.exposeSession({ sessionId: hostAgent.id, makeDefault: true });

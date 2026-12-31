@@ -498,7 +498,12 @@ export function createCdpClient(wsUrl, {
             const timer = setTimeout(() => {
               pending.delete(id);
               cleanup();
-              rejCmd(new Error(`CDP command "${method}" timed out`));
+              const timeout = new Error(`CDP command "${method}" timed out`);
+              if (method === 'Runtime.evaluate') {
+                rejCmd(Object.assign(new Error('Gemini 网页标签页无响应，可能已休眠。请点「打开对话」，等网页加载完成后重新检查。', { cause: timeout }), {
+                  code: 'CDP_EVALUATE_TIMEOUT',
+                }));
+              } else rejCmd(timeout);
             }, cmdTimeoutMs);
             if (typeof timer.unref === 'function') timer.unref();
             if (cmdSignal) {

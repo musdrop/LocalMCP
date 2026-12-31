@@ -132,9 +132,14 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/pre-step', async (payload, next) => {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
     const isTargetCdp = payload && payload.modelSelection && payload.modelSelection.provider === GEMINI_CDP_PROVIDER_ID;
-    if (sid && !await gate.admit(payload)) return { kind: 'enter', messages: [] };
+    let checked = false;
+    const verifySelection = () => {
+      checked = true;
+      return geminiAdapter.recheckSelectionForStep(sid, payload.modelSelection, payload.signal);
+    };
+    if (sid && !await gate.admit(payload, verifySelection)) return { kind: 'enter', messages: [] };
     if (sid && isTargetCdp) {
-      await geminiAdapter.recheckSelectionForStep(sid, payload.modelSelection, payload.signal);
+      if (!checked) await verifySelection();
       markStepActive(sid, payload.signal);
     }
     return next();
@@ -282,6 +287,13 @@ export function apply(ctx, config = {}) {
 
   const gate = createAdmissionGate({ bindingStore: geminiBindingStore, adapter: geminiAdapter,
     getAgent: sid => ctx.agents.get(sid), logger: ctx.logger });
+  const retryQueueWarning = '队列中还有等待确认的消息。请先在输入框上方发送或移除这些消息，再更换网页对话。';
+  function hasWaitingRetries(sid) {
+    const binding = geminiBindingStore.get(sid);
+    if (!binding?.parkedInputs?.some(p => p?.reviewRetry)) return false;
+    const agent = ctx.agents.get(sid);
+    return !agent || agent.status !== 'idle' || !!gate.retryQueue(sid, binding).retryQueueCount;
+  }
   function clearSessionSync(sid) {
     geminiAdapter.retireSessionTabs(sid);
     modelChecks.clear(sid);
@@ -290,9 +302,21 @@ export function apply(ctx, config = {}) {
     geminiAdapter.clearSyncState(sid);
   }
   const synchronize = async (sid, options) => {
+    if (['rebind_fresh', 'dsh_wins'].includes(options.mode) && hasWaitingRetries(sid)) {
+      return { ok: false, status: 'stale_confirmation', message: retryQueueWarning };
+    }
+    if (options.mode === 'pull' && !options.retryToken && gate.queued(sid)) {
+      gate.protectWaitingInputs(sid, { status: geminiAdapter.getSyncState(sid).syncStatus });
+    }
     const result = await geminiAdapter.syncSessionFromWeb(sid, options);
     if (result.status === 'rebound_fresh') gate.clear(sid);
-    else if (result.status !== 'delivery_cleared' && options.mode !== 'recover_reply') gate.resume(sid, result, { manual: options.mode !== 'auto_pull' });
+    else if (result.status !== 'delivery_cleared' && options.mode !== 'recover_reply') {
+      const resumed = gate.resume(sid, result, { manual: options.mode !== 'auto_pull', retryToken: options.retryToken });
+      if (options.retryToken && result.ok && !resumed) {
+        if (result.hasDraft) return { ...result, ok: false, status: 'draft' };
+        return { ok: false, status: 'stale_confirmation', message: '队列或会话状态已变化，未发送。请重新核对。' };
+      }
+    }
     return result;
   };
   ctx.effect(() => {
@@ -384,6 +408,12 @@ export function apply(ctx, config = {}) {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
     if (sid) {
       clearStepActive(sid);
+      // After step/start the submitted prompt belongs to the transcript and
+      // delivery journal. Only review *other* attempts still in the inbox.
+      if (payload.error?.code === 'CDP_EVALUATE_TIMEOUT' && ctx.agents.get(sid) === payload.agent) {
+        try { gate.protectWaitingInputs(sid, { status: 'tab_unresponsive' }, { failedTurn: true }); }
+        catch (error) { ctx.logger?.warn?.(`[gemini] ${sid}: ${error.message}`); }
+      }
       runtime.releaseProvisionalSession(sid);
     }
   });
@@ -464,6 +494,7 @@ export function apply(ctx, config = {}) {
           if (!sid) {
             return { kind: 'error', text: '无法确定当前 DSH 会话。' };
           }
+          if (hasWaitingRetries(sid)) return { kind: 'error', text: retryQueueWarning };
           clearSessionSync(sid);
           await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
           const removed = geminiBindingStore.delete(sid);
@@ -519,6 +550,7 @@ export function apply(ctx, config = {}) {
           if (extra.toLowerCase() === 'unbind') {
             const sid = agent && agent.id ? String(agent.id) : '';
             if (sid) {
+              if (hasWaitingRetries(sid)) return { kind: 'error', text: retryQueueWarning };
               clearSessionSync(sid);
               await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
             }
@@ -768,6 +800,7 @@ export function apply(ctx, config = {}) {
           ...geminiAdapter.getSyncState(b.sessionId, b),
           webModel: mapUiWebModels(geminiAdapter.currentModels({ sessionId: b.sessionId, binding: b })).find(m => m.selected) || null,
           queuedInput: gate.queued(b.sessionId, b),
+          ...gate.retryQueue(b.sessionId, b),
           chatUrl: b.chatUrl || '',
           title: b.title || '',
           alias: b.alias || '',
@@ -902,6 +935,7 @@ export function apply(ctx, config = {}) {
     }
     async unbindCdpSession(request) {
       const sid = request && request.sessionId ? String(request.sessionId) : '';
+      if (hasWaitingRetries(sid)) throw new Error(retryQueueWarning);
       clearSessionSync(sid);
       if (sid) await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
       const removed = geminiBindingStore.delete(sid);
@@ -930,9 +964,13 @@ export function apply(ctx, config = {}) {
       const mode = (request && typeof request.mode === 'string') ? request.mode : 'pull';
       const guarded = ['merge', 'accept_revision', 'retry_delivery', 'rebind_fresh', 'dsh_wins', 'recover_reply'].includes(mode);
       const followup = ['arm_followup', 'disarm_followup', 'discard_followup'].includes(mode);
-      if (!guarded && !followup && !['pull', 'pull_only', 'stop_waiting'].includes(mode)) throw new Error('无效的同步操作。');
+      if (!guarded && !followup && !['pull', 'pull_only', 'stop_waiting', 'resume_input'].includes(mode)) throw new Error('无效的同步操作。');
       let syncRes;
-      if (followup) syncRes = geminiAdapter.updateFollowup(sid, request.waitId, mode);
+      if (mode === 'resume_input') {
+        syncRes = request.waitId && gate.retryQueue(sid).retryQueueToken === request.waitId
+          ? await synchronize(sid, { mode: 'pull', retryToken: request.waitId })
+          : { ok: false, status: 'stale_confirmation', message: '队列已变化，未发送。请重新核对。' };
+      } else if (followup) syncRes = geminiAdapter.updateFollowup(sid, request.waitId, mode);
       else if (mode === 'stop_waiting') syncRes = geminiAdapter.stopWaiting(sid, request.waitId);
       else syncRes = await synchronize(sid, { mode, syncToken: guarded ? (request.syncToken || '') : undefined });
       if (syncRes.status === 'rebound_fresh') writer.clearSession(sid);

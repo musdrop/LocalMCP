@@ -1311,6 +1311,9 @@ export function buildReadModelMenuOptionsScript(expectedChatId) {
       .find(el => isVisible(el) && el.getAttribute('aria-hidden') !== 'true');
     return {
       options: options.filter(o => !duplicates.has(o.label.toLowerCase())), menu: menus.length > 0,
+      menuCount: menus.length,
+      background: document.hidden === true && document.visibilityState === 'hidden' && document.hasFocus?.() === false,
+      thinkingExpanded: thinking?.getAttribute('aria-expanded') === 'true',
       ambiguous: Array.from(duplicates),
       hasModelRows: Boolean(modeMenu?.querySelector?.('[data-mode-id]')),
       hasThinkingLevels: isVisible(thinking) && !thinking.disabled && !thinking.hasAttribute?.('disabled') && thinking.getAttribute('aria-disabled') !== 'true',

@@ -48,6 +48,7 @@ function unavailable(status, message, efforts) {
 export async function syncModelPicker(client, cdpSessionId, {
   modelLabel = '', reasoningEffort, expectedChatId, signal, timeoutMs = 2200, pollIntervalMs = 100,
   inspectOnly = false, onSnapshot = () => {}, startupTimeoutMs = 0, startupPage, onWaiting,
+  page = startupPage, allowMenuRecovery = false,
 } = {}) {
   const target = modelLabel.toLowerCase();
   const requested = reasoningEffort !== undefined;
@@ -66,7 +67,7 @@ export async function syncModelPicker(client, cdpSessionId, {
       notified = true;
       onWaiting?.();
     }
-    const result = await evalJson(client, guardPickerPage(script, startupPage), cdpSessionId, { signal, timeoutMs: Math.max(1000, timeoutMs) });
+    const result = await evalJson(client, guardPickerPage(script, page), cdpSessionId, { signal, timeoutMs: Math.max(1000, timeoutMs) });
     if (result?.code === 'CHAT_ID_MISMATCH') throw unavailable('unverified', '核对模型时网页对话已变化，已停止操作。');
     return result;
   };
@@ -79,6 +80,47 @@ export async function syncModelPicker(client, cdpSessionId, {
   let switched = false;
   let sawAmbiguous = false;
   const readMenu = buildReadModelMenuOptionsScript(expectedChatId);
+  const menuBusy = () => unavailable('busy', 'Gemini 网页模型菜单仍在使用，消息未发送。请在绑定页按 Esc 收起菜单后重试。');
+  const closeWait = Math.min(320, Math.max(60, settle));
+
+  // A menu can stay mounted during its exit animation. Never toggle the
+  // trigger while it is closing, or the next check can reopen it.
+  async function waitForClose(read, initial, signal) {
+    let menu = initial;
+    const until = performance.now() + closeWait;
+    while (menu?.menu && performance.now() < until) {
+      await sleep(Math.min(tick, 40), signal);
+      menu = await read();
+    }
+    return menu;
+  }
+
+  async function dismissMenu({ backgroundOnly = false } = {}) {
+    // Cleanup must also run on cancellation. Keep the original document,
+    // account and chat guards even after the request signal has aborted.
+    const cleanupEval = script => evalJson(client, guardPickerPage(script, page), cdpSessionId, { timeoutMs: 800 });
+    const read = () => cleanupEval(readMenu);
+    let expanded = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (backgroundOnly || attempt) await checkIdleBeforeChange(backgroundOnly ? evaluate : cleanupEval);
+      const menu = await read();
+      if (!menu || menu.code || menu.menuCount > 1) return false;
+      if (!menu.menu && !menu.options?.length) return true;
+      if (page?.hidden && menu.background === false) return false;
+      if (backgroundOnly && (!menu.background || menu.menuCount !== 1 || signal?.aborted)) return false;
+      // On a visible page, retry only if Escape just collapsed the levels.
+      if (attempt && (menu.menuCount !== 1 || (!menu.background && !(expanded && !menu.thinkingExpanded)))) return false;
+      expanded = menu.thinkingExpanded;
+      await client.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+      }, cdpSessionId, { timeoutMs: 800 });
+      if (!menu.menu) return true;
+      const after = await waitForClose(read, await read());
+      if (!after || after.code || (backgroundOnly && !after.background)) return false;
+      if (!after.menu) return true;
+    }
+    return false;
+  }
   const hasAmbiguous = m => Array.isArray(m?.ambiguous) && m.ambiguous.length > 0;
   const isMenuComplete = (m, opts) => (
     Array.isArray(opts)
@@ -88,10 +130,10 @@ export async function syncModelPicker(client, cdpSessionId, {
     && (!m?.menu || opts.filter(o => o.selected).length === 1)
   );
 
-  async function checkIdleBeforeChange() {
-    const page = await evaluate(buildReadyAndBaselineScript({ probe: true }));
+  async function checkIdleBeforeChange(run = evaluate) {
+    const page = await run(buildReadyAndBaselineScript({ probe: true }));
     if (!page?.ready) throw unconfirmed();
-    if (page.busy || page.hasDraft || page.editing) throw unavailable('busy', 'Gemini 网页正在生成或有草稿，已暂停切换。');
+    if (page.busy || page.hasDraft || page.editing || page.attachmentCount) throw unavailable('busy', 'Gemini 网页正在生成或有草稿，已暂停切换。');
     if (startupPage && (page.userQueryCount !== startupPage.userQueryCount || page.responseCount !== startupPage.responseCount)) {
       throw unavailable('unverified', '核对模型时网页内容已变化，消息未发送。');
     }
@@ -109,7 +151,20 @@ export async function syncModelPicker(client, cdpSessionId, {
       opened = await evaluate(buildOpenModelMenuScript(expectedChatId));
     }
     if (!opened?.found) throw notReady();
-    if (!ownsMenu && opened.alreadyOpen) throw unavailable('busy', 'Gemini 网页模型菜单已打开，请关闭后重试。');
+    if (!ownsMenu && opened.alreadyOpen) {
+      const visible = await waitForClose(() => evaluate(readMenu), await evaluate(readMenu), signal);
+      if (visible?.menu) {
+        // Only a send to this exact idle, background chat may recover a
+        // leftover picker. Discovery and model previews leave it alone.
+        if (!allowMenuRecovery || inspectOnly || !target || !expectedChatId || !Number.isFinite(page?.documentId)
+            || page.tabTaken || !page.hidden || !visible.background || visible.menuCount !== 1) throw menuBusy();
+        if (!await dismissMenu({ backgroundOnly: true })) throw menuBusy();
+      }
+      await checkIdleBeforeChange();
+      opened = await evaluate(buildOpenModelMenuScript(expectedChatId));
+      if (opened?.alreadyOpen) throw menuBusy();
+      if (!opened?.found) throw notReady();
+    }
     ownsMenu ||= Boolean(opened.openedMenu);
     const openedAt = performance.now();
     const menuDeadline = deadline(openedAt);
@@ -188,6 +243,7 @@ export async function syncModelPicker(client, cdpSessionId, {
     throw unconfirmed();
   }
 
+  let failed = false;
   try {
     let menu = await openMenu();
     sawAmbiguous ||= hasAmbiguous(menu);
@@ -250,13 +306,16 @@ export async function syncModelPicker(client, cdpSessionId, {
     if (inspectOnly) return { efforts: state.efforts, complete };
     if (!applied) throw unconfirmed();
     return { efforts: state.efforts, complete, verified: { modelLabel: label, reasoningEffort, currentText: pill.currentText } };
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     if (ownsMenu) {
-      // Avoid sending Escape to the composer when the option closed its menu.
-      const visible = await evalJson(client, guardPickerPage(readMenu, startupPage), cdpSessionId, { timeoutMs: 800 }).catch(() => null);
-      if (visible?.menu || visible?.options?.length) await client.send('Input.dispatchKeyEvent', {
-        type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
-      }, cdpSessionId, { timeoutMs: 800 }).catch(() => {});
+      const closed = await dismissMenu().catch(() => false);
+      if (!failed && !closed) {
+        signal?.throwIfAborted();
+        throw menuBusy();
+      }
     }
   }
 }

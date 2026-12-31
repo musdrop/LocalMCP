@@ -3,6 +3,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { createGeminiBindingStore, createGeminiCdpLlmAdapter, GEMINI_CDP_PROVIDER_ID, selectMatchingGeminiTab } from '../dsh-plugin/gemini-cdp-llm.js';
 import { extractGeminiChatId } from '../dsh-plugin/chat-identity.js';
+import { createAdmissionGate } from '../dsh-plugin/host/admission.js';
 
 const blank = 'https://gemini.google.com/app';
 
@@ -39,10 +40,11 @@ function reload(p, { type = 'reload', entry = p.win.navigation.currentEntry.key,
 
 // A page can accept keystrokes well before its model control is interactive.
 // Only the browser is simulated. Exercise the real picker, submission and journal.
-function browser(t, { ws = false, onCreate, onWaiting, onProbe, onClose, dropReply, isTabSessionBusy, useDefaults = false, readyTimeoutMs = 180, modelMenuTimeoutMs = 35 } = {}) {
+function browser(t, { ws = false, browserEndpoint = true, onCreate, onWaiting, onProbe, onClose, dropReply, isTabSessionBusy, useDefaults = false, readyTimeoutMs = 180, modelMenuTimeoutMs = 35 } = {}) {
   const store = createGeminiBindingStore({ stateFile: null });
   const runtime = { cdpUrl: ws ? 'ws://127.0.0.1:9333/devtools/browser/one' : 'http://127.0.0.1:9333' };
   const tabs = [], sent = [], inputs = [], checks = [], closed = [], focused = [];
+  const loaded = [], forcedReloads = [];
   const prompts = new Map();
   let sequence = 0;
   function create(url) {
@@ -63,8 +65,21 @@ function browser(t, { ws = false, onCreate, onWaiting, onProbe, onClose, dropRep
   }
   const other = create(blank);
   other.ready = true;
+  const visiblePages = () => tabs.filter(p => !p.noPage);
+  function activate(id) {
+    focused.push(id);
+    tabs.find(p => p.id === id || p.shell?.targetId === id)?.onActivate?.();
+  }
   const fetchImpl = async url => {
-    if (url.endsWith('/json/list')) return { ok: true, json: async () => tabs };
+    if (url.endsWith('/json/list')) return { ok: true, json: async () => visiblePages() };
+    if (url.endsWith('/json/version')) {
+      if (browserEndpoint instanceof Error) throw browserEndpoint;
+      return { ok: browserEndpoint, json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:9333/devtools/browser/one' }) };
+    }
+    if (url.includes('/json/activate/')) {
+      activate(url.split('/').at(-1));
+      return { ok: true };
+    }
     if (url.includes('/json/new?')) return { ok: true, json: async () => create(decodeURIComponent(url.split('?')[1])) };
     if (url.includes('/json/close/')) {
       await onClose?.();
@@ -95,9 +110,10 @@ function browser(t, { ws = false, onCreate, onWaiting, onProbe, onClose, dropRep
       return { found: true, openedMenu: true };
     }
     if (x.includes('hasModelRows')) {
-      if (!p.menu) return { menu: false, options: [] };
-      if (p.skeleton) return { menu: true, hasModelRows: true, options: [] };
-      return { menu: true, options: [{ label: p.label || 'Helium', selected: true }] };
+      const menu = { menu: p.menu, menuCount: Number(p.menu), background: p.baseline.hidden === true };
+      if (!p.menu) return { ...menu, options: [] };
+      if (p.skeleton) return { ...menu, hasModelRows: true, options: [] };
+      return { ...menu, options: [{ label: p.label || 'Helium', selected: true }] };
     }
     if (x.includes('alreadySelected') && !x.includes('sendSels')) return { found: p.ready, alreadySelected: p.ready, currentText: 'Helium' };
     if (x.includes('at-mentions-menu-redesign-panel')) return { selected: true, text: 'LocalMCP' };
@@ -123,18 +139,38 @@ function browser(t, { ws = false, onCreate, onWaiting, onProbe, onClose, dropRep
       const { id, method, params, sessionId } = JSON.parse(raw);
       const p = tabs.find(tab => tab.id === (sessionId || this.id));
       let result = {};
-      if (method === 'Target.getTargets') result = { targetInfos: tabs };
+      if (method === 'Target.getTargets') {
+        const shells = params.filter?.some(entry => entry.type === 'tab') ? tabs.map(t => t.shell).filter(Boolean) : [];
+        result = { targetInfos: [...visiblePages(), ...shells] };
+      }
+      if (method === 'Target.loadTarget') {
+        loaded.push(params.targetId);
+        const target = tabs.find(t => t.shell?.targetId === params.targetId);
+        if (!target?.onLoad) throw Error('Target.loadTarget not supported');
+        target.onLoad();
+      }
+      if (method === 'Page.reload') forcedReloads.push(p.id);
       if (method === 'Target.createTarget') result = { targetId: create(params.url).id };
       if (method === 'Target.closeTarget') result = { success: close(params.targetId) };
       if (method === 'Target.attachToTarget') result = { sessionId: params.targetId };
-      if (method === 'Target.activateTarget') focused.push(params.targetId);
+      if (method === 'Target.activateTarget') activate(params.targetId);
       if (method === 'Page.bringToFront') focused.push(p.id);
+      if (method === 'Page.setWebLifecycleState') {
+        assert.equal(params.state, 'active');
+        p.wakes = (p.wakes || 0) + 1;
+        p.onThaw?.();
+        if (p.stalled === 'frozen') p.stalled = false;
+        if (p.stalledReply === 'frozen') p.stalledReply = false;
+      }
       if (method === 'Runtime.evaluate') {
+        if (p.stalled && params.expression.includes('ready: inputFound')) return;
+        if (p.stalledReply && params.expression.includes('baselineIdSet')) return;
         if (params.expression.includes('baselineIdSet') && dropReply?.(p)) {
           queueMicrotask(() => this.close());
           return;
         }
         result = { result: { value: evaluate(p, params.expression) } };
+        if (p.dropClickReply && params.expression.includes('sendSels')) return;
       }
       if (method === 'Input.dispatchKeyEvent' && params.key === 'Escape') p.menu = false;
       if (method === 'Input.insertText') { inputs.push(p.id); p.typed += params.text; }
@@ -164,8 +200,368 @@ function browser(t, { ws = false, onCreate, onWaiting, onProbe, onClose, dropRep
     }
     return result;
   }
-  return { tabs, send, sent, inputs, adapter, store, runtime, checks, create, closed, focused, loadAdapter };
+  return { tabs, send, sent, inputs, adapter, store, runtime, checks, create, closed, focused, loaded, forcedReloads, loadAdapter };
 }
+
+// Let the actual transport fire its timeout without waiting ten seconds for
+// each missing CDP reply. The fake WebSocket itself has no open event handle.
+function shortenCdpTimers(t) {
+  const delay = globalThis.setTimeout;
+  const keepAlive = delay(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => delay(fn, [2500, 10000].includes(ms) ? 40 : ms, ...args));
+}
+
+test('a lost CDP reply after the send click preserves the original delivery and blocks another click', async t => {
+  shortenCdpTimers(t);
+  const h = browser(t, { onCreate(p) { p.ready = true; }, modelMenuTimeoutMs: 150 });
+  assert.equal((await h.send()).kind, 'stop');
+  const p = h.tabs[1];
+  p.dropClickReply = true;
+  const reason = await h.send();
+  assert.equal(reason.kind, 'error');
+  assert.equal(reason.failure.code, 'CDP_EVALUATE_TIMEOUT');
+  assert.equal(reason.failure.retryable, false);
+  const pending = h.store.get('new').pendingDelivery;
+  assert.equal(pending.userMessageId, 'q2');
+  assert.equal(h.adapter.getSyncState('new').syncStatus, 'delivery_unknown');
+  p.dropClickReply = false;
+  assert.equal((await h.send()).kind, 'error');
+  assert.equal(h.store.get('new').pendingDelivery.id, pending.id);
+  assert.deepEqual(h.sent, [p.id, p.id]);
+  assert.equal(p.wakes, undefined);
+});
+
+test('a stalled response reader may resume once and never submits an already sent question again', async t => {
+  shortenCdpTimers(t);
+  for (const stall of ['frozen', 'discarded']) {
+    const h = browser(t, { ws: true, onCreate(p) { p.ready = true; }, modelMenuTimeoutMs: 150 });
+    assert.equal((await h.send()).kind, 'stop');
+    const p = h.tabs[1];
+    p.stalledReply = stall;
+    const reason = await h.send();
+    if (stall === 'frozen') assert.equal(reason.kind, 'stop');
+    else {
+      assert.equal(reason.kind, 'error');
+      assert.equal(reason.failure.code, 'CDP_EVALUATE_TIMEOUT');
+      assert.equal(reason.failure.retryable, false);
+      assert.ok(h.store.get('new').pendingDelivery);
+    }
+    assert.equal(p.wakes, 1);
+    assert.deepEqual(h.focused, []);
+    assert.deepEqual(h.sent, [p.id, p.id]);
+  }
+});
+
+test('a frozen bound tab resumes on the same target with no foreground activation or repeat submission', async t => {
+  shortenCdpTimers(t);
+  const h = browser(t, { ws: true, onCreate(p) { p.ready = true; }, modelMenuTimeoutMs: 150 });
+  assert.equal((await h.send()).kind, 'stop');
+  const p = h.tabs[1];
+  p.stalled = 'frozen';
+  const result = await h.adapter.syncSessionFromWeb('new', { mode: 'preflight', signal: AbortSignal.timeout(9000) });
+  assert.equal(result.status, 'in_sync');
+  assert.equal(result.resumedTab, true);
+  assert.equal(p.wakes, 1);
+  assert.equal(h.tabs.length, 2);
+  assert.deepEqual(h.focused, []);
+  assert.deepEqual(h.sent, [p.id]);
+  assert.equal((await h.send()).kind, 'stop');
+  assert.deepEqual(h.sent, [p.id, p.id]);
+});
+
+async function boundBrowser(t, options) {
+  const h = browser(t, { ...options, onCreate(p) { p.ready = true; }, modelMenuTimeoutMs: 150 });
+  assert.equal((await h.send()).kind, 'stop');
+  const p = h.tabs[1], original = p.id;
+  const selection = { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' };
+  const queue = [];
+  const agent = { id: 'new', status: 'idle', model: { current: () => selection }, wake() { assert.fail('unexpected queue wake'); },
+    inbox: { nextTurn: queue, nextStep: [], splice(key, i, n, items) { this[key === 'next-turn' ? 'nextTurn' : 'nextStep'].splice(i, n, ...items); } } };
+  const gate = createAdmissionGate({ bindingStore: h.store, getAgent: () => agent, adapter: h.adapter });
+  t.after(() => gate.dispose());
+  const prompt = id => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'second question' }] });
+  const admit = (signal = AbortSignal.timeout(7000)) => gate.admit({ agent, messages: [prompt('q2')], modelSelection: selection, step: 1, signal },
+    () => h.adapter.recheckSelectionForStep('new', selection, signal));
+  function discard(noPage = true) {
+    p.noPage = noPage;
+    p.stalled = 'discarded';
+    p.parentId = `tab-${original}`;
+    p.shell = { targetId: p.parentId, type: 'tab', url: p.url, subtype: 'unloaded' };
+  }
+  function restore(newId = false) {
+    if (p.shell) delete p.shell.subtype;
+    if (newId) {
+      p.id = p.targetId = `${original}-restored`;
+      p.webSocketDebuggerUrl = `ws://127.0.0.1:9333/devtools/page/${p.id}`;
+    }
+    p.stalled = p.noPage = false;
+    reload(p);
+  }
+  return { ...h, p, original, gate, queue, prompt, admit, restore, discard };
+}
+
+for (const ws of [false, true]) {
+  const link = ws ? 'browser WS' : 'HTTP';
+  test(`unloaded tab over ${link} loads in the background, reconnects to its new page and admits one send`, async t => {
+    shortenCdpTimers(t);
+    const h = await boundBrowser(t, { ws });
+    const { p, original } = h;
+    h.discard();
+    for (const mode of ['auto_pull', 'peek', 'pull']) assert.equal((await h.adapter.syncSessionFromWeb('new', { mode })).status, 'tab_not_open');
+    assert.deepEqual(h.loaded, []);
+    p.onLoad = () => {
+      // The command returns before a page target or its conversation exists.
+      setTimeout(() => {
+        h.restore(true);
+        let probes = 0;
+        p.beforeBaseline = () => {
+          p.baseline.readyState = ++probes < 2 ? 'loading' : 'complete';
+          p.history = probes < 3 ? [] : undefined;
+        };
+      }, 15);
+    };
+    assert.equal(await h.admit(), true);
+    assert.deepEqual(h.loaded, [p.parentId]);
+    assert.notEqual(original, p.id);
+    assert.equal((await h.send()).kind, 'stop');
+    assert.deepEqual(h.sent, [original, p.id]);
+    assert.equal(h.store.get('new').tabId, p.id);
+    assert.equal(h.tabs.length, 2);
+    assert.deepEqual(h.focused, []);
+    assert.deepEqual(h.forcedReloads, []);
+    assert.deepEqual(h.closed, []);
+  });
+
+  test(`stalled original page over ${link} activates once on admission, rechecks the document and sends once`, async t => {
+    shortenCdpTimers(t);
+    const h = await boundBrowser(t, { ws });
+    const { p, original } = h;
+    p.stalled = 'activate';
+    const before = p.win;
+    for (const mode of ['auto_pull', 'peek', 'pull']) assert.equal((await h.adapter.syncSessionFromWeb('new', { mode })).status, 'tab_unresponsive');
+    assert.deepEqual(h.focused, []);
+    p.onActivate = () => h.restore();
+    assert.equal(await h.admit(), true);
+    assert.notEqual(p.win, before);
+    assert.deepEqual(h.focused, [original]);
+    assert.equal((await h.send()).kind, 'stop');
+    assert.deepEqual(h.sent, [original, original]);
+    assert.deepEqual(h.forcedReloads, []);
+    assert.equal(h.tabs.length, 2);
+  });
+}
+
+test('an unloaded tab with a stale page target can load without foreground activation', async t => {
+  shortenCdpTimers(t);
+  const h = await boundBrowser(t, { ws: true });
+  h.discard(false);
+  h.p.onLoad = () => h.restore(true);
+  const result = await h.adapter.syncSessionFromWeb('new', { mode: 'preflight' });
+  assert.equal(result.status, 'in_sync');
+  assert.equal(result.resumedTab, true);
+  assert.deepEqual(h.loaded, [h.p.parentId]);
+  assert.deepEqual(h.focused, []);
+  assert.deepEqual(h.sent, [h.original]);
+});
+
+test('failed browser discovery cannot turn a discarded tab into a duplicate chat', async t => {
+  const h = await boundBrowser(t, { browserEndpoint: new Error('connection reset') });
+  h.discard();
+  assert.equal(await h.admit(), false);
+  assert.equal(h.tabs.length, 2);
+  assert.deepEqual(h.focused, []);
+  assert.deepEqual(h.sent, [h.original]);
+  assert.equal(h.gate.retryQueue('new').retryQueueCount, 1);
+});
+
+test('a thaw followed by an editing block still protects retries that arrived while waiting', async t => {
+  shortenCdpTimers(t);
+  const h = await boundBrowser(t, {});
+  h.p.stalled = 'frozen';
+  h.p.onThaw = () => {
+    h.queue.push(h.prompt('retry'));
+    h.p.baseline.editing = true;
+  };
+  assert.equal(await h.admit(), false);
+  assert.equal(h.adapter.getSyncState('new').syncStatus, 'draft');
+  assert.equal(h.gate.retryQueue('new').retryQueueCount, 2);
+  assert.deepEqual(h.queue.map(m => m.id), ['q2', 'retry']);
+  assert.deepEqual(h.focused, []);
+  assert.deepEqual(h.sent, [h.original]);
+});
+
+test('activation can acknowledge before Chrome replaces the stale page under its original tab', async t => {
+  shortenCdpTimers(t);
+  const h = await boundBrowser(t, {});
+  h.discard(false);
+  delete h.p.shell.subtype; // No unloaded signal on older Chrome.
+  h.p.onActivate = () => setTimeout(() => h.restore(true), 15);
+  assert.equal(await h.admit(), true);
+  assert.notEqual(h.p.id, h.original);
+  assert.equal((await h.send()).kind, 'stop');
+  assert.deepEqual(h.sent, [h.original, h.p.id]);
+  assert.deepEqual(h.focused, [h.original]);
+  assert.deepEqual(h.forcedReloads, []);
+});
+
+test('a hidden empty document gets a chance to populate, then a single activation recovers the original chat', async t => {
+  const h = await boundBrowser(t, {});
+  const { p } = h;
+  const empty = { hidden: true, responseCount: 0, userQueryCount: 0 };
+  p.baseline = empty;
+  let reads = 0;
+  p.beforeBaseline = () => { if (++reads === 2) p.baseline = {}; };
+  assert.equal((await h.adapter.syncSessionFromWeb('new', { mode: 'preflight' })).status, 'in_sync');
+  assert.deepEqual(h.focused, []);
+  p.baseline = empty;
+  p.onActivate = () => { h.restore(); p.baseline = {}; };
+  assert.equal(await h.admit(), true);
+  assert.deepEqual(h.focused, [h.original]);
+  assert.deepEqual(h.forcedReloads, []);
+  assert.deepEqual(h.sent, [h.original]);
+});
+
+test('Open chat activates the existing unloaded tab and a changed account after load cannot pass admission', async t => {
+  const h = await boundBrowser(t, { ws: true });
+  h.discard();
+  h.p.onActivate = () => h.restore();
+  assert.equal((await h.adapter.focusBoundTab('new')).focused, true);
+  assert.deepEqual(h.focused, [h.p.parentId]);
+  assert.deepEqual(h.loaded, []);
+  assert.equal(h.tabs.length, 2);
+  h.discard();
+  h.p.onLoad = () => {
+    h.restore();
+    h.p.baseline.href = h.p.url.replace('/app/', '/u/2/app/');
+  };
+  assert.equal(await h.admit(), false);
+  assert.equal(h.adapter.getSyncState('new').syncStatus, 'unavailable');
+  assert.deepEqual(h.loaded, [h.p.parentId]);
+  assert.deepEqual(h.focused, [h.p.parentId]);
+  assert.deepEqual(h.sent, [h.original]);
+  assert.deepEqual(h.forcedReloads, []);
+});
+
+test('unloaded tab activation on older Chrome preserves drafts and concurrent retries', async t => {
+  shortenCdpTimers(t);
+  const h = await boundBrowser(t, {});
+  h.discard();
+  h.p.onActivate = () => { h.restore(true); h.p.baseline.hasDraft = true; };
+  const result = await h.adapter.syncSessionFromWeb('new', { mode: 'preflight' });
+  assert.equal(result.status, 'draft');
+  assert.equal(result.resumedTab, true);
+  assert.deepEqual(h.loaded, [h.p.parentId]);
+  assert.deepEqual(h.focused, [h.p.parentId]);
+  assert.deepEqual(h.forcedReloads, []);
+  assert.deepEqual(h.sent, [h.original]);
+
+  const other = await boundBrowser(t, { browserEndpoint: false });
+  other.p.stalled = 'activate';
+  other.p.onActivate = () => { other.restore(); other.queue.push(other.prompt('retry')); };
+  assert.equal(await other.admit(), false);
+  assert.deepEqual(other.focused, [other.original]);
+  assert.deepEqual(other.queue.map(m => m.id), ['q2', 'retry']);
+  assert.equal(other.gate.retryQueue('new').retryQueueCount, 2);
+  assert.deepEqual(other.sent, [other.original]);
+});
+
+test('recovery refuses ambiguous unloaded tabs, a changed account, a changed binding or cancellation', async t => {
+  shortenCdpTimers(t);
+  const h = await boundBrowser(t, { ws: true });
+  const { p } = h;
+  h.discard();
+  const copy = h.create(p.url);
+  copy.noPage = true;
+  copy.shell = { ...p.shell, targetId: 'another-tab' };
+  const check = signal => h.adapter.syncSessionFromWeb('new', { mode: 'preflight', signal });
+  assert.equal((await check()).status, 'tab_navigated');
+  assert.equal(h.tabs.length, 3);
+  h.tabs.pop();
+  h.restore();
+  delete p.shell;
+  const url = p.url;
+  p.stalled = 'activate';
+  p.onThaw = () => { p.url = url.replace('/app/', '/u/1/app/'); };
+  assert.equal((await check()).status, 'tab_navigated');
+  p.url = url;
+  const controller = new AbortController();
+  p.onThaw = () => controller.abort();
+  await assert.rejects(check(controller.signal), { name: 'AbortError' });
+  p.onThaw = () => h.store.set('new', { chatUrl: `${blank}/different` });
+  assert.equal((await check()).status, 'tab_navigated');
+  assert.deepEqual(h.focused, []);
+  assert.deepEqual(h.loaded, []);
+  assert.deepEqual(h.forcedReloads, []);
+  assert.deepEqual(h.sent, [h.original]);
+});
+
+test('unresponsive page, three attempts, page recovery and user review produce only one new web turn', async t => {
+  shortenCdpTimers(t);
+  const h = browser(t, { onCreate(p) { p.ready = true; }, modelMenuTimeoutMs: 150 });
+  assert.equal((await h.send()).kind, 'stop');
+  const p = h.tabs[1];
+  const modelSelection = { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' };
+  const queue = [];
+  let wakes = 0;
+  const agent = { id: 'new', status: 'idle', model: { current: () => modelSelection }, wake() { wakes++; },
+    inbox: { nextTurn: queue, nextStep: [], splice(key, i, n, items) {
+      assert.equal(key, 'next-turn');
+      queue.splice(i, n, ...items);
+    } } };
+  const gate = createAdmissionGate({ bindingStore: h.store, getAgent: () => agent, adapter: h.adapter });
+  t.after(() => gate.dispose());
+  const claim = () => gate.admit({ agent, messages: [queue.shift()], modelSelection, step: 1, signal: AbortSignal.timeout(12000) });
+  const enqueue = id => queue.push({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: id === 'q2' ? 'second question' : 'test again' }] });
+  p.stalled = 'discarded';
+  enqueue('retry-1');
+  assert.equal(await claim(), false);
+  assert.equal(h.adapter.getSyncState('new').syncStatus, 'tab_unresponsive');
+  assert.match(h.adapter.getSyncState('new').syncMessage, /无响应/);
+  assert.equal(p.wakes, 1);
+  enqueue('retry-2');
+  assert.equal(await claim(), false);
+  p.stalled = false;
+  enqueue('q2');
+  assert.equal(await claim(), false);
+  assert.equal(gate.retryQueue('new').retryQueueCount, 3);
+  assert.deepEqual(queue.map(m => m.id), ['retry-1', 'retry-2', 'q2']);
+  const ok = await h.adapter.syncSessionFromWeb('new', { mode: 'pull' });
+  assert.equal(ok.status, 'in_sync');
+  gate.resume('new', ok, { manual: true });
+  assert.equal(wakes, 0);
+  assert.deepEqual(h.sent, [p.id]);
+  queue.splice(0, 2); // User removes redundant retries in the native queue.
+  const { retryQueueToken } = gate.retryQueue('new');
+  assert.ok(retryQueueToken);
+  assert.equal(gate.resume('new', ok, { manual: true, retryToken: retryQueueToken }), true);
+  assert.equal(wakes, 1);
+  assert.equal(await claim(), true);
+  assert.equal((await h.send()).kind, 'stop');
+  assert.deepEqual(h.sent, [p.id, p.id]);
+  assert.deepEqual(h.focused, [p.id], 'one foreground attempt, no repeated focus on subsequent queue changes');
+  assert.deepEqual(h.forcedReloads, []);
+  assert.equal(gate.queued('new'), false);
+  assert.equal(queue.length, 0);
+});
+
+test('bound send leaves a foreground picker untouched, then recovers in the background and submits exactly once', async t => {
+  const h = browser(t, { onCreate(p) { p.ready = true; }, modelMenuTimeoutMs: 150 });
+  assert.equal((await h.send()).kind, 'stop');
+  const p = h.tabs[1];
+  p.menu = true;
+  p.baseline.hidden = false;
+  assert.match((await h.send()).failure.message, /Esc/);
+  assert.equal(p.menu, true);
+  assert.deepEqual(h.sent, [p.id]);
+  assert.equal(h.store.get('new').pendingDelivery, undefined);
+  p.baseline.hidden = true;
+  const result = await h.send();
+  assert.equal(result.kind, 'stop', JSON.stringify(result));
+  assert.equal(p.menu, false);
+  assert.deepEqual(h.sent, [p.id, p.id]);
+  assert.deepEqual(h.focused, []);
+});
 
 for (const phase of ['button', 'overlay', 'empty menu', 'partial model list']) {
   test(`first send waits for the ${phase} to become usable and sends once`, async t => {
@@ -397,7 +793,8 @@ for (const ws of [false, true]) {
     advance(601);
     assert.equal(await h.adapter.collectIdleTabs(), 0);
     assert.deepEqual(h.store.getMeta('managedGeminiTabsV1').owned, []);
-    assert.equal((await h.send('returned')).kind, 'stop', 'a single matching page remains usable without being re-adopted');
+    const returned = await h.send('returned');
+    assert.equal(returned.kind, 'stop', `a single matching page remains usable without being re-adopted: ${JSON.stringify(returned)}`);
     assert.equal((await h.adapter.syncSessionFromWeb('reloaded', { mode: 'auto_pull' })).status, 'in_sync');
     advance(601);
     assert.equal(await h.adapter.collectIdleTabs(), 0);
@@ -429,7 +826,8 @@ for (const ws of [false, true]) {
     assert.match((await h.send()).failure.message, /草稿/);
     assert.deepEqual(h.sent, [original.tabId]);
     restored.baseline = {};
-    assert.equal((await h.send()).kind, 'stop');
+    const sent = await h.send();
+    assert.equal(sent.kind, 'stop', JSON.stringify(sent));
     assert.deepEqual(h.sent, [original.tabId, restored.id]);
     assert.equal(manual.opens, 0);
     advance(601);

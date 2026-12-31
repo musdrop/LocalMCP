@@ -9,7 +9,8 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { createHistoryPort } from './cdp/history.js';
+import { createHistoryPort, readReadyProbe, resumeBoundTab } from './cdp/history.js';
+import { recoverBoundPage } from './cdp/tab-recovery.js';
 import { createTabManager, FIRST_TAB_TTL_MS, tabSettings } from './cdp/managed-tabs.js';
 import { GEMINI_THINKING_LEVELS } from './cdp/dom-selectors.js';
 import { openModelProbe, syncModelPicker } from './cdp/model-picker.js';
@@ -244,7 +245,7 @@ export function createGeminiCdpLlmAdapter({
   let activeDiscoveryPromise = null;
   const activeDiscoveryPromises = new Map();
   const modelProbes = new Map();
-  const stepAccounts = new WeakMap();
+  const stepChecks = new WeakMap();
   const probingTabKeys = new Set();
   const probingTabQueues = new Map();
   const modelCatalog = createModelCatalog({
@@ -535,7 +536,22 @@ export function createGeminiCdpLlmAdapter({
       source: computeModelSource(rt), wsUrl: turn.tab.wsUrl, expires: now + FIRST_TAB_TTL_MS });
   }
 
-  async function acquireTargetSession(binding, signal, { existingOnly = false, retryTab, sid } = {}) {
+  async function recoverPage(sid, binding, rt, transport, browserClient, signal, { previous, focus = false } = {}) {
+    const source = computeModelSource(rt);
+    const tab = await recoverBoundPage({ transport, browserClient, fetchImpl, WebSocketImpl, binding, previous, signal, focus,
+      waitMs: Math.min(4000, readyTimeoutMs),
+      canUse(candidate) {
+        const live = bindingStore.get(sid);
+        return live?.chatUrl === binding.chatUrl && live.tabId === binding.tabId && live.createdAt === binding.createdAt
+          && source === computeModelSource(readRuntimeSettings()) && (focus || !live.pendingDelivery)
+          && !bindingStore.isTabClaimedByOther?.(sid, candidate.id, extractGeminiChatId(candidate.url))
+          && !isTabBusyInActiveTurns(candidate, sid) && !isTabBeingProbed(candidate);
+      } });
+    if (tab?.activated) managedTabs.focused(tab.id, sid);
+    return tab;
+  }
+
+  async function acquireTargetSession(binding, signal, { existingOnly = false, retryTab, sid, preflight = false } = {}) {
     await managedTabs.beforeUse();
     const rt = readRuntimeSettings();
     const transport = await resolveCdpTransport({
@@ -558,8 +574,10 @@ export function createGeminiCdpLlmAdapter({
       return tab;
     }
 
-    if (transport.mode === 'http') {
-      const tabs = [];
+    const http = transport.mode === 'http';
+    const tabs = [];
+    let browserClient;
+    if (http) {
       for (const t of Array.isArray(transport.rawTabs) ? transport.rawTabs : []) {
         if (!t || t.type !== 'page' || !t.webSocketDebuggerUrl) continue;
         if (!isGeminiUrl(t.url)) continue;
@@ -568,86 +586,74 @@ export function createGeminiCdpLlmAdapter({
           tabs.push({ id: String(t.id || ''), title: String(t.title || ''), url: String(t.url || ''), wsUrl });
         } catch (_) { /* skip invalid non-loopback tab entry */ }
       }
-      let tab = selectTarget(tabs);
-      if (!tab && existingOnly) return null;
-      let openedExistingChat = false;
-      let createdNewTab = false;
-      if (!tab) {
-        const targetUrl = (binding && binding.chatUrl) ? binding.chatUrl : GEMINI_APP_URL;
-        openedExistingChat = Boolean(binding && isGeminiChatUrl(binding.chatUrl));
-        tab = await openHttpTab(transport.baseUrl, targetUrl, { fetchImpl, signal });
-        createdNewTab = true;
-      }
-      let client;
-      try {
-        client = await createCdpClient(tab.wsUrl, { WebSocketImpl, signal });
-      } catch (err) {
-        if (createdNewTab && tab && tab.id) {
-          await fetchWithTimeout(fetchImpl, `${transport.baseUrl}/json/close/${encodeURIComponent(tab.id)}`, { method: 'GET' }).catch(() => {});
+    } else {
+      browserClient = await getBrowserClient(transport.wsUrl, signal);
+      const { targetInfos } = await browserClient.send('Target.getTargets', {}, undefined, { signal });
+      for (const t of Array.isArray(targetInfos) ? targetInfos : []) {
+        if (t?.type === 'page' && isGeminiUrl(t.url)) {
+          tabs.push({ id: String(t.targetId), title: String(t.title || ''), url: t.url, wsUrl: transport.wsUrl });
         }
-        throw err;
       }
+    }
+
+    async function restore(previous) {
+      signal?.throwIfAborted();
+      if (!http && !browserClient.isOpen()) browserClient = await getBrowserClient(transport.wsUrl, signal);
+      return recoverPage(sid, binding, rt, transport, browserClient, signal, { previous });
+    }
+    let tab = selectTarget(tabs);
+    if (!tab && existingOnly) return null;
+    let resumedTab = false;
+    if (!tab && binding?.chatUrl) {
+      tab = await restore();
+      resumedTab = !!tab;
+    }
+    const created = !tab;
+    if (created) {
+      signal?.throwIfAborted();
+      const url = binding?.chatUrl || GEMINI_APP_URL;
+      if (http) tab = await openHttpTab(transport.baseUrl, url, { fetchImpl, signal });
+      else {
+        const { targetId } = await browserClient.send('Target.createTarget', { url }, undefined, { signal });
+        tab = { id: String(targetId || ''), title: 'Gemini', url, wsUrl: transport.wsUrl };
+      }
+    }
+
+    async function connect(page, resumed) {
+      signal?.throwIfAborted();
+      let client = browserClient, cdpSessionId;
+      if (http) client = await createCdpClient(page.wsUrl, { WebSocketImpl, signal });
+      else {
+        const attached = await client.send('Target.attachToTarget', { targetId: page.id, flatten: true }, undefined, { signal });
+        if (!attached?.sessionId) throw new Error(`Failed to attach to Chrome target ${page.id}`);
+        cdpSessionId = String(attached.sessionId);
+      }
+      // After recovery the only permitted reconnect is to a replacement
+      // document under the same verified browser tab. No second activation.
+      const reconnect = preflight && !created && binding?.chatUrl && (resumed ? page.tabTargetId : page.id === binding.tabId)
+        ? async () => connect(await restore(page), true) : undefined;
       return {
-        tab,
-        client,
-        cdpSessionId: undefined,
-        openedExistingChat,
-        created: createdNewTab,
-        reusedFirstTab: !createdNewTab && retryTab,
+        tab: page, client, cdpSessionId, created, resumedTab: resumed,
+        reconnect,
+        openedExistingChat: resumed || (created && isGeminiChatUrl(binding?.chatUrl)),
+        reusedFirstTab: !created && retryTab,
         release: async () => {
-          try { client.close(); } catch (_) { /* ignore */ }
+          if (http) client.close();
+          else await client.send('Target.detachFromTarget', { sessionId: cdpSessionId }, undefined, { timeoutMs: 1500 }).catch(() => {});
         },
       };
     }
-
-    const browserClient = await getBrowserClient(transport.wsUrl, signal);
-    const targetsRes = await browserClient.send('Target.getTargets', {}, undefined, { signal });
-    const infos = Array.isArray(targetsRes && targetsRes.targetInfos) ? targetsRes.targetInfos : [];
-    const geminiPages = infos.filter((t) => t && t.type === 'page' && isGeminiUrl(t.url));
-
-    const chosen = selectTarget(geminiPages);
-    if (!chosen && existingOnly) return null;
-    let openedExistingChat = false;
-    let createdNewTarget = false;
-
-    let tab;
-    if (chosen) {
-      tab = { id: String(chosen.targetId), title: String(chosen.title || ''), url: String(chosen.url || ''), wsUrl: transport.wsUrl };
-    } else {
-      const targetUrl = (binding && binding.chatUrl) ? binding.chatUrl : GEMINI_APP_URL;
-      openedExistingChat = Boolean(binding && isGeminiChatUrl(binding.chatUrl));
-      const created = await browserClient.send('Target.createTarget', { url: targetUrl }, undefined, { signal });
-      tab = { id: String((created && created.targetId) || ''), title: 'Gemini', url: targetUrl, wsUrl: transport.wsUrl };
-      createdNewTarget = true;
-    }
-
-    let cdpSessionId;
     try {
-      const attached = await browserClient.send('Target.attachToTarget', { targetId: tab.id, flatten: true }, undefined, { signal });
-      cdpSessionId = attached && attached.sessionId ? String(attached.sessionId) : undefined;
-      if (!cdpSessionId) {
-        throw new Error(`Failed to attach to Chrome target ${tab.id}`);
-      }
+      return await connect(tab, resumedTab);
     } catch (err) {
-      if (createdNewTarget && tab.id) {
-        await browserClient.send('Target.closeTarget', { targetId: tab.id }).catch(() => {});
+      if (created && tab.id) {
+        if (http) await fetchWithTimeout(fetchImpl, `${transport.baseUrl}/json/close/${encodeURIComponent(tab.id)}`, { method: 'GET' }).catch(() => {});
+        else await browserClient.send('Target.closeTarget', { targetId: tab.id }).catch(() => {});
       }
+      signal?.throwIfAborted();
+      if (preflight && !created && !resumedTab && binding?.chatUrl && tab.id === binding.tabId) return connect(await restore(tab), true);
       throw err;
     }
-
-    return {
-      tab,
-      client: browserClient,
-      cdpSessionId,
-      openedExistingChat,
-      created: createdNewTarget,
-      reusedFirstTab: !createdNewTarget && retryTab,
-      release: async () => {
-        try {
-          await browserClient.send('Target.detachFromTarget', { sessionId: cdpSessionId });
-        } catch (_) { /* ignore */ }
-      },
-    };
   }
 
   function tabLockKeys(tab) {
@@ -939,7 +945,7 @@ export function createGeminiCdpLlmAdapter({
         }
       }
       const snapshot = await checkPicker(client, cdpSessionId, {
-        signal,
+        signal, page,
         inspectOnly: true,
         expectedChatId,
         pageUrl: page.href,
@@ -1065,7 +1071,7 @@ export function createGeminiCdpLlmAdapter({
     return promise;
   }
 
-  async function applySelection(target, selection, expectedChatId, signal, startupPage) {
+  async function applySelection(target, selection, expectedChatId, signal, page, startingUp = false) {
     const modelLabel = parseWebModelLabel(selection?.model);
     if (!modelLabel) {
       if (selection?.reasoningEffort !== undefined) throw Object.assign(new Error('请先选中具体的 Gemini 网页模型，再选择推理等级。'), {
@@ -1076,7 +1082,8 @@ export function createGeminiCdpLlmAdapter({
     try {
       const { verified } = await checkPicker(target.client, target.cdpSessionId, {
         modelLabel, reasoningEffort: selection?.reasoningEffort, expectedChatId, signal,
-        startupPage, startupTimeoutMs: startupPage ? readyTimeoutMs : 0,
+        page, startupPage: startingUp ? page : undefined, startupTimeoutMs: startingUp ? readyTimeoutMs : 0,
+        allowMenuRecovery: Boolean(target.sessionId && target.tab?.id && target.tab.id === target.binding?.tabId),
         onWaiting: () => onSelectionResult?.(target.sessionId, selection, { status: 'checking' }),
         temporary: !target.sessionId, pageUrl: target.latestHref || target.tab?.url,
         sessionId: target.sessionId || '', tabId: target.tab?.id || '', isOwn: target.sessionId ? true : undefined,
@@ -1114,7 +1121,7 @@ export function createGeminiCdpLlmAdapter({
       const start = performance.now();
       let page;
       do {
-        page = await evalJson(client, buildReadyAndBaselineScript({ probe: true }), cdpSessionId, { signal });
+        page = await readReadyProbe(handle, { binding, signal, wake: beforeSend });
         if (page?.ready || page?.needsLogin || !handle.temporary) break;
         await sleep(Math.min(pollIntervalMs, 120), signal);
       } while (performance.now() - start < readyTimeoutMs);
@@ -1124,12 +1131,14 @@ export function createGeminiCdpLlmAdapter({
       if (busy() || isTabBusyInActiveTurns(handle.tab) || page.busy || page.hasDraft || page.editing || latest?.pendingDelivery
           || latest?.chatUrl !== binding?.chatUrl || latest?.tabId !== binding?.tabId) return { status: 'busy' };
       const { efforts } = await checkPicker(client, cdpSessionId, {
-        signal, modelLabel, reasoningEffort: selection.reasoningEffort, expectedChatId, inspectOnly: true,
+        signal, page, modelLabel, reasoningEffort: selection.reasoningEffort, expectedChatId, inspectOnly: true,
         temporary: handle.temporary, pageUrl: page.href,
         sessionId: sid, tabId: handle.tab?.id || '', isOwn: handle.temporary ? false : true,
       });
-      return { status: !efforts ? 'unverified' : efforts.length ? 'ok' : 'no_levels', efforts };
+      return { status: !efforts ? 'unverified' : efforts.length ? 'ok' : 'no_levels', efforts,
+        ...(page.resumedTab && { resumedTab: true }) };
     } catch (err) {
+      if (err?.code === 'CDP_EVALUATE_TIMEOUT') return { status: 'tab_unresponsive', message: err.message };
       return { status: err?.status || 'unverified', efforts: err?.efforts };
     } finally {
       if (releaseLease) releaseLease();
@@ -1658,12 +1667,15 @@ export function createGeminiCdpLlmAdapter({
       // DSH checks declared levels before it calls stream(). Revisit an
       // expired or unknown explicit choice while we still know the session.
       const account = resolveRequestedAccount({ sessionId: sid });
-      if (signal) stepAccounts.set(signal, account);
+      const check = { account, model, reasoningEffort };
+      if (signal) stepChecks.set(signal, check);
       const label = parseWebModelLabel(model);
       if (!label || !GEMINI_THINKING_LEVELS.some(e => e.id === reasoningEffort) || activeTurns.has(sid)) return;
       if (modelProbes.has(sid)) await modelProbes.get(sid).catch(() => {});
       signal?.throwIfAborted();
-      if (currentModels(account).find(m => m.label === label)?.reasoningEfforts?.includes(reasoningEffort)) {
+      const current = currentModels(account).find(m => m.label === label);
+      if (current?.reasoningEfforts?.includes(reasoningEffort)) {
+        check.efforts = current.reasoningEfforts;
         if (account !== modelCatalog.activeAccount) {
           modelCatalog.activateAccount(account);
           syncDiscoveredWebModelsRef();
@@ -1679,6 +1691,17 @@ export function createGeminiCdpLlmAdapter({
         syncDiscoveredWebModelsRef();
       }
       onSelectionResult?.(sid, selection, result);
+      if (result.status === 'ok') {
+        check.efforts = result.efforts;
+        if (result.resumedTab) return { resumedTab: true };
+      } else if (!['model_missing', 'no_levels', 'effort_missing'].includes(result.status)) {
+        // No live evidence is different from an observed list without this
+        // level. Stop before the Host interprets an empty list as unsupported.
+        check.error = result.message || '暂时无法核对 Gemini 网页模型和推理等级。请查看对应标签页，确认加载完成且没有草稿后重试。';
+        const status = result.status === 'tab_unresponsive' ? result.status : 'model_unverified';
+        setSyncState(sid, status, check.error);
+        return { status, message: check.error, ok: false };
+      }
     },
     currentModels,
     getModelCatalogAccount() {
@@ -1782,6 +1805,8 @@ export function createGeminiCdpLlmAdapter({
         }
         let tab = managedTabs.select(tabs, binding, sessionId);
         if (!tab && binding.chatUrl) {
+          const restored = await recoverPage(sessionId, binding, rt, transport, null, signal, { focus: true });
+          if (restored) return { focused: true, url: restored.url, title: restored.title };
           tab = await openHttpTab(transport.baseUrl, binding.chatUrl, { fetchImpl, signal });
         }
         if (!tab) return { focused: false, reason: 'not_found' };
@@ -1803,6 +1828,8 @@ export function createGeminiCdpLlmAdapter({
       const url = chosen ? String(chosen.url || '') : (binding.chatUrl || GEMINI_APP_URL);
       const title = chosen ? String(chosen.title || '') : (binding.title || 'Gemini');
       if (!targetId && binding.chatUrl) {
+        const restored = await recoverPage(sessionId, binding, rt, transport, browserClient, signal, { focus: true });
+        if (restored) return { focused: true, url: restored.url, title: restored.title };
         const created = await browserClient.send('Target.createTarget', { url: binding.chatUrl }, undefined, { signal });
         targetId = String((created && created.targetId) || '');
       }
@@ -1881,9 +1908,18 @@ export function createGeminiCdpLlmAdapter({
       };
     },
     async prepareCall(provider = GEMINI_CDP_PROVIDER_ID, model = GEMINI_CDP_MODEL_ID, signal, options = {}) {
-      const account = stepAccounts.get(signal);
+      const check = stepChecks.get(signal);
+      const account = check?.account;
+      const sameStep = provider === GEMINI_CDP_PROVIDER_ID && check?.model === model && !!check?.reasoningEffort
+        && ((!options?.account && !options?.sessionId) || resolveRequestedAccount(options) === account);
+      if (sameStep && check.error) throw Object.assign(new Error(check.error), { submitted: false, code: 'MODEL_SELECTION_UNVERIFIED' });
       const resolved = await this.resolveModel(provider, model, signal,
         account && !options?.sessionId && !options?.account ? { account } : options);
+      // A slow step can cross the cache TTL between pre-step and prepareCall.
+      // Only use evidence collected for this exact signal, account and model.
+      if (sameStep && !resolved.reasoning && check.efforts?.includes(check.reasoningEffort)) {
+        resolved.reasoning = { efforts: GEMINI_THINKING_LEVELS.filter(e => check.efforts.includes(e.id)).map(e => ({ ...e })) };
+      }
       return {
         model: resolved,
         stream: (streamOptions) => this.stream(streamOptions),
@@ -2057,7 +2093,7 @@ export function createGeminiCdpLlmAdapter({
           // Do not take a stale binding snapshot while its ledger commit is pending.
           if (sessionSyncLocks.has(sessionId)) await sessionSyncLocks.get(sessionId);
           const rt = readRuntimeSettings();
-          const binding = sessionId ? bindingStore.get(sessionId) : null;
+          let binding = sessionId ? bindingStore.get(sessionId) : null;
           const queuedPassive = sessionId && pendingSessionInjections.has(sessionId)
             ? pendingSessionInjections.get(sessionId)
             : [];
@@ -2122,7 +2158,8 @@ export function createGeminiCdpLlmAdapter({
           let prevHistCount = -1;
           while (Date.now() < readyDeadline) {
             if (turn.disposed || (signal && signal.aborted)) break;
-            readyState = await evalJson(client, buildReadyAndBaselineScript({ probe: true }), cdpSessionId);
+            readyState = await readReadyProbe(targetHandle, { binding, signal, wake: !turn.triedResume });
+            if (readyState?.resumedTab) turn.triedResume = true;
             // The sidebar can become interactive before the composer. Arm the
             // observer on the first expected document, never on a later return.
             if (targetHandle.created && createdDoc === undefined && Number.isFinite(readyState?.documentId)
@@ -2206,7 +2243,7 @@ export function createGeminiCdpLlmAdapter({
           const documentAge = Date.now() - readyState.documentId;
           const startingUp = firstSend || targetHandle.openedExistingChat || (documentAge >= 0 && documentAge < readyTimeoutMs);
           try {
-            turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal, startingUp ? readyState : undefined);
+            turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal, readyState, startingUp);
           } catch (error) {
             if (firstSend && tracked && error?.submitted === false && ['loading_timeout', 'unverified'].includes(error.status)) {
               rememberFirstTab(turn, readyState, rt);
@@ -2220,7 +2257,14 @@ export function createGeminiCdpLlmAdapter({
           // change old replies without changing the last container or count.
           if (binding?.chatUrl && onWebTurnsPulled) {
             const check = await coordinator.sync(sessionId, { mode: 'before_send', target: targetHandle, signal });
+            if (check.status === 'tab_unresponsive') {
+              throw Object.assign(new Error(check.message), { code: 'CDP_EVALUATE_TIMEOUT', submitted: false });
+            }
             if (!['in_sync', 'dsh_ahead'].includes(check.status)) throw new Error(check.message || '同步尚未完成，已暂停发送。');
+            // Preflight may just have proved delivery of a previously uncertain prompt.
+            const settled = bindingStore.get(sessionId);
+            if (settled?.chatUrl !== binding.chatUrl || settled.pendingDelivery) throw new Error('投递状态或绑定已变化，请核对后重试。');
+            turn.binding = binding = settled;
           }
           const outbound = buildGeminiOutboundPrompt({
             messages: msgs, system: options?.system, binding, sessionId, sessionAlias, sessionMeta,
@@ -2347,6 +2391,13 @@ export function createGeminiCdpLlmAdapter({
               continue;
             }
             consecutiveEvalErrors += 1;
+            if (evalErr?.code === 'CDP_EVALUATE_TIMEOUT') {
+              // The question may already be delivered. Only resume reading
+              // this turn, never restart the send on another target.
+              if (turn.triedResume || !await resumeBoundTab(turn, turn.binding, signal)) throw evalErr;
+              turn.triedResume = true;
+              continue;
+            }
             const clientOpen = turn.client && typeof turn.client.isOpen === 'function' ? turn.client.isOpen() : true;
             if (!clientOpen || isCdpDisconnectError(evalErr)) {
               const reconnectCount = Number(turn.reconnectCount) || 0;
@@ -2515,7 +2566,7 @@ export function createGeminiCdpLlmAdapter({
                 }
                 if (!nextBaseline.ready) throw new Error('网页输入框尚未就绪，已暂停补发。');
                 if (!turn.runningTools) {
-                  turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal);
+                  turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal, nextBaseline);
                   if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length || turn.runningTools) continue;
                   const queuedBatch = turn.pendingInjections.slice();
                   const queuedImages = turn.pendingImages.slice();
@@ -2628,6 +2679,9 @@ export function createGeminiCdpLlmAdapter({
 
         yield { type: 'finish', reason: { kind: 'stop' } };
       } catch (err) {
+        if (err?.code === 'CDP_EVALUATE_TIMEOUT' && sessionId && !bindingStore.get(sessionId)?.pendingDelivery) {
+          setSyncState(sessionId, 'tab_unresponsive', err.message);
+        }
         if (err?.code === 'WEB_TURN_CHANGED' && turn?.binding?.chatUrl && onWebTurnsPulled) {
           coordinator.holdAfterAdmission(sessionId, turn.binding.chatUrl);
         }
@@ -2658,7 +2712,7 @@ export function createGeminiCdpLlmAdapter({
             failure: {
               message: (err && err.message) || String(err),
               code: err?.code || 'CDP_ERROR',
-              ...(err?.submitted === false || err?.code === 'SUBMIT_UNCONFIRMED' ? { retryable: false } : {}),
+              ...(err?.submitted === false || ['SUBMIT_UNCONFIRMED', 'CDP_EVALUATE_TIMEOUT'].includes(err?.code) ? { retryable: false } : {}),
             },
           },
         };

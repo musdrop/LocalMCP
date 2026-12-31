@@ -1326,6 +1326,167 @@ test('Review fix ③: draft is an attention blocker with Open web + Recheck acti
   h.dispose();
 });
 
+test('tab_unresponsive and model_unverified prioritize wake/recheck actions, hide raw errors, and block resume_input', async () => {
+  const rawSecret = 'RAW_TIMEOUT_AND_PROMPT_SECRET';
+  for (const lang of ['zh', 'en']) {
+    const zh = lang === 'zh';
+    const sid = `sess-tab-${lang}`;
+    const b = { syncStatus: 'tab_unresponsive', syncMessage: rawSecret, queuedInput: true, retryQueueCount: 1, retryQueueToken: 'rq-tok-1' };
+    const h = createHarness({
+      lang,
+      initialState: makeBaseState(sid, b, { modelChecks: { [sid]: { model: 'web:Helium', reasoningEffort: 'low', status: 'effort_missing' } } }),
+      syncHandler: async (req) => ({ ...makeBaseState(sid, b), cdpAction: { kind: 'sync', ok: false, mode: req.mode, status: 'tab_unresponsive', message: rawSecret } }),
+    });
+    const { headerRoot, dockRoot } = await mountDock(h, sid, { expanded: false });
+    dockRoot.render({ ...makeSlotProps(sid), useProjection: k => k === 'modelSelection'
+      ? { current: { provider: 'gemini-web-cdp', model: 'web:Helium', reasoningEffort: 'low' } } : null });
+    assert.equal(collectNodes(dockRoot.getTree()).some(n => n.props?.['data-model-check-status'] === 'effort_missing'), false);
+    assert.match(collectNodes(headerRoot.getTree()).find((n) => n.tag === 'button').props['aria-label'], zh ? /网页标签页无响应/ : /Web tab unresponsive/);
+    const openCollapsed = findButtons(dockRoot.getTree(), zh ? '打开对话' : 'Open chat');
+    assert.ok(openCollapsed.length === 1 && /\bprimary\b/.test(openCollapsed[0].props.className));
+    assert.equal(findButtons(dockRoot.getTree(), zh ? '重新检查' : 'Recheck').length, 1);
+    assert.equal(findButtons(dockRoot.getTree(), zh ? '检查并发送这条' : 'Check and send this one').length, 0);
+    assert.equal(findButtons(dockRoot.getTree(), zh ? '检查并继续发送' : 'Recheck and send').length, 0);
+    assert.ok(!JSON.stringify(dockRoot.getTree()).includes(rawSecret));
+    openCollapsed[0].props.onClick();
+    await h.flushMicrotasks();
+    assert.equal(h.rpcCalls.filter((c) => c.method === 'focusCdpTab').length, 1);
+    findButtons(dockRoot.getTree(), zh ? '查看' : 'Inspect')[0].props.onClick();
+    dockRoot.rerender();
+    const tree = dockRoot.getTree();
+    assert.ok(collectNodes(tree).find((n) => n.props?.['data-sync-status'] === 'tab_unresponsive'));
+    assert.ok(!JSON.stringify(tree).includes(rawSecret));
+    assert.equal(findButtons(tree, zh ? '检查并发送这条' : 'Check and send this one').length, 0);
+    assert.equal(findButtons(tree, zh ? '同步网页记录' : 'Sync web chat').length, 0);
+    assert.doesNotMatch(textOf(tree), /不可用|已无可选|unavailable|no longer offers/i);
+    if (!zh) assert.ok(!CJK_RE.test(textOf(tree)));
+    findButtons(tree, zh ? '重新检查' : 'Recheck')[0].props.onClick();
+    await h.flushMicrotasks();
+    assert.deepEqual(h.plain(h.rpcCalls.filter((c) => c.method === 'syncCdpSession').map((c) => c.req)), [{ sessionId: sid, mode: 'pull' }]);
+    assert.ok(!JSON.stringify(dockRoot.getTree()).includes(rawSecret));
+    dockRoot.unmount(); headerRoot.unmount(); h.dispose();
+
+    const mh = createHarness({ lang, initialState: makeBaseState(sid, { syncStatus: 'model_unverified', syncMessage: rawSecret, queuedInput: true }) });
+    const mm = await mountDock(mh, sid, { expanded: true });
+    const mtree = mm.dockRoot.getTree();
+    assert.ok(collectNodes(mtree).find((n) => n.props?.['data-sync-status'] === 'model_unverified'));
+    assert.ok(!JSON.stringify(mtree).includes(rawSecret));
+    assert.ok(findButtons(mtree, zh ? '打开对话' : 'Open chat').length >= 1);
+    assert.equal(findButtons(mtree, zh ? '重新检查' : 'Recheck').length, 1);
+    assert.ok(findButtons(mtree, zh ? '刷新模型' : 'Refresh models').length >= 1);
+    assert.equal(findButtons(mtree, zh ? '检查并继续发送' : 'Recheck and send').length, 0);
+    assert.equal(findButtons(mtree, zh ? '检查并发送这条' : 'Check and send this one').length, 0);
+    if (!zh) assert.ok(!CJK_RE.test(textOf(mtree)));
+    mm.dockRoot.unmount(); mm.headerRoot.unmount(); mh.dispose();
+  }
+  // Blank unbound first send still surfaces tab_unresponsive
+  const bh = createHarness({ lang: 'en', initialState: makeBaseState('sess-blank-sleep', { chatUrl: '', syncStatus: 'tab_unresponsive', retryQueueCount: 1, retryQueueToken: 't1' }) });
+  const broot = bh.createRoot(bh.registeredSlots.get('conversation.input.dock').Comp);
+  broot.render({ sessionId: 'sess-blank-sleep', useProjection: (k) => (k === 'modelSelection' ? { current: { provider: 'gemini-web-cdp', model: 'web:Helium', reasoningEffort: 'low' } } : null), useSession: (sel) => sel({ blank: true }) });
+  await bh.flushMicrotasks(); broot.rerender();
+  assert.equal(findButtons(broot.getTree(), 'Open browser').length, 1);
+  assert.equal(findButtons(broot.getTree(), 'Check and send this one').length, 0);
+  broot.unmount(); bh.dispose();
+});
+
+test('modelCheck tab_unresponsive avoids effort-missing copy and offers Open chat', async () => {
+  const sid = 'sess-check-sleep';
+  for (const lang of ['zh', 'en']) {
+    const zh = lang === 'zh';
+    const h = createHarness({
+      lang,
+      initialState: makeBaseState(sid, { syncStatus: 'in_sync', webModel: { id: 'web:Helium', label: 'Helium', selected: true, reasoningEffort: 'low' } },
+        { modelChecks: { [sid]: { model: 'web:Helium', reasoningEffort: 'low', status: 'tab_unresponsive' } } }),
+    });
+    h.setDockOpenStorage(sid, true);
+    const root = h.createRoot(h.registeredSlots.get('conversation.input.dock').Comp);
+    root.render({ sessionId: sid, useProjection: (k) => (k === 'modelSelection' ? { current: { provider: 'gemini-web-cdp', model: 'web:Helium', reasoningEffort: 'low' } } : null), useSession: (sel) => sel({ blank: false }) });
+    await h.flushMicrotasks(); root.rerender();
+    collectNodes(root.getTree()).find((n) => n.tag === 'button' && n.props.className === 'lmcp-dock-toggle-btn').props.onClick();
+    root.rerender();
+    const node = collectNodes(root.getTree()).find((n) => n.props?.['data-model-check-status'] === 'tab_unresponsive');
+    assert.ok(node && node.props.role === 'status');
+    assert.doesNotMatch(textOf(node), /不可用|已无可选|unavailable|no longer offers/i);
+    assert.equal(findButtons(node, zh ? '打开对话' : 'Open chat').length, 1);
+    assert.equal(findButtons(node, zh ? '刷新模型' : 'Refresh models').length, 0);
+    assert.match(textOf(collectNodes(root.getTree()).find((n) => n.props?.['data-model-summary'] === 'true')), zh ? /待复核/ : /Needs verification/);
+    if (!zh) assert.ok(!CJK_RE.test(textOf(node)));
+    root.unmount(); h.dispose();
+  }
+});
+
+test('retryQueueCount gates mode=resume_input with waitId and keeps Recheck pull-only', async () => {
+  const sid = 'sess-retry';
+  const rawSecret = 'RAW_RETRY_SECRET';
+  for (const lang of ['zh', 'en']) {
+    const zh = lang === 'zh';
+    const ph = createHarness({
+      lang,
+      initialState: makeBaseState(sid, { syncStatus: 'in_sync', queuedInput: true, retryQueueCount: 1, retryQueueToken: 'wait-tok-99', syncMessage: rawSecret }),
+      syncHandler: async (req) => ({ ...makeBaseState(sid, { syncStatus: 'in_sync', queuedInput: true, retryQueueCount: 1, retryQueueToken: 'wait-tok-99' }), cdpAction: { kind: 'sync', ok: true, mode: req.mode, status: 'in_sync' } }),
+    });
+    const pm = await mountDock(ph, sid, { expanded: true });
+    assert.ok(!JSON.stringify(pm.dockRoot.getTree()).includes(rawSecret));
+    assert.equal(findButtons(pm.dockRoot.getTree(), zh ? '新开网页对话' : 'New web chat')[0].props.disabled, true);
+    pm.dockRoot.render({ ...pm.props, useProjection: key => key === 'modelSelection'
+      ? { current: { provider: 'gemini-web-cdp' }, next: { provider: 'workbuddy' } } : null });
+    assert.equal(findButtons(pm.dockRoot.getTree(), zh ? '检查并发送这条' : 'Check and send this one').length, 0);
+    assert.match(textOf(pm.dockRoot.getTree()), zh ? /切回 Gemini Web/ : /Switch back to Gemini Web/);
+    pm.dockRoot.render(pm.props);
+    assert.match(textOf(pm.dockRoot.getTree()), zh ? /继续发送队列/ : /Resume queue/);
+    assert.equal(findButtons(pm.dockRoot.getTree(), zh ? '检查并继续发送' : 'Recheck and send').length, 0);
+    findButtons(pm.dockRoot.getTree(), zh ? '重新检查' : 'Recheck')[0].props.onClick();
+    await ph.flushMicrotasks();
+    findButtons(pm.dockRoot.getTree(), zh ? '检查并发送这条' : 'Check and send this one')[0].props.onClick();
+    await ph.flushMicrotasks();
+    assert.deepEqual(ph.plain(ph.rpcCalls.filter((c) => c.method === 'syncCdpSession').map((c) => c.req)),
+      [{ sessionId: sid, mode: 'pull' }, { sessionId: sid, mode: 'resume_input', waitId: 'wait-tok-99' }]);
+    pm.dockRoot.unmount(); pm.headerRoot.unmount(); ph.dispose();
+
+    for (const syncStatus of ['in_sync', 'web_ahead', 'history_edited', 'web_busy', 'tab_unresponsive']) {
+      const mh = createHarness({
+        lang,
+        initialState: makeBaseState(sid, {
+          syncStatus, revisionCount: syncStatus === 'history_edited' ? 2 : 0, queuedInput: true, retryQueueCount: 3, retryQueueToken: 'unused-tok', syncMessage: rawSecret,
+          divergence: syncStatus === 'web_ahead' ? { webAheadCount: 1, dshAheadCount: 0 } : undefined,
+        }),
+      });
+      const mm = await mountDock(mh, sid, { expanded: true });
+      const txt = textOf(mm.dockRoot.getTree());
+      assert.ok(!JSON.stringify(mm.dockRoot.getTree()).includes(rawSecret) && /3/.test(txt));
+      assert.equal(findButtons(mm.dockRoot.getTree(), zh ? '检查并发送这条' : 'Check and send this one').length, 0);
+      assert.equal(findButtons(mm.dockRoot.getTree(), zh ? '检查并继续发送' : 'Recheck and send').length, 0);
+      assert.equal(findButtons(mm.dockRoot.getTree(), zh ? '确认并继续发送' : 'Confirm and send').length, 0);
+      if (!zh) assert.ok(!CJK_RE.test(txt));
+      mm.dockRoot.unmount(); mm.headerRoot.unmount(); mh.dispose();
+    }
+  }
+  // Missing token, negative count, and wait_not_active error stay safe
+  const nh = createHarness({ lang: 'en', initialState: makeBaseState(sid, { syncStatus: 'in_sync', queuedInput: true, retryQueueCount: 1, retryQueueToken: '' }) });
+  const nm = await mountDock(nh, sid, { expanded: true });
+  assert.equal(findButtons(nm.dockRoot.getTree(), 'Check and send this one').length, 0);
+  assert.equal(findButtons(nm.dockRoot.getTree(), 'Recheck').length, 1);
+  nm.dockRoot.unmount(); nm.headerRoot.unmount(); nh.dispose();
+
+  const eh = createHarness({ lang: 'en', initialState: makeBaseState(sid, { syncStatus: 'in_sync', queuedInput: true, retryQueueCount: -2 }) });
+  const em = await mountDock(eh, sid, { expanded: true });
+  assert.equal(collectNodes(em.dockRoot.getTree()).find((n) => n.props?.['data-retry-queue-count']), undefined);
+  em.dockRoot.unmount(); em.headerRoot.unmount(); eh.dispose();
+
+  const fh = createHarness({
+    lang: 'en',
+    initialState: makeBaseState(sid, { syncStatus: 'in_sync', queuedInput: true, retryQueueCount: 1, retryQueueToken: 'stale-tok' }),
+    syncHandler: async (req) => ({ ...makeBaseState(sid, { syncStatus: 'in_sync', queuedInput: true, retryQueueCount: 1, retryQueueToken: 'new-tok' }), cdpAction: { kind: 'sync', ok: false, mode: req.mode, code: 'wait_not_active', message: rawSecret } }),
+  });
+  const fm = await mountDock(fh, sid, { expanded: true });
+  findButtons(fm.dockRoot.getTree(), 'Check and send this one')[0].props.onClick();
+  await fh.flushMicrotasks();
+  fm.dockRoot.rerender();
+  assert.ok(!JSON.stringify(fm.dockRoot.getTree()).includes(rawSecret));
+  assert.match(textOf(fm.dockRoot.getTree()), /no active wait|expired|not active/i);
+  fm.dockRoot.unmount(); fm.headerRoot.unmount(); fh.dispose();
+});
+
 test('Advanced tab cleanup settings validate both languages, preserve edits on polls and disable the limit when off', async () => {
   const sid = 'sess-tab-cleanup-settings';
 

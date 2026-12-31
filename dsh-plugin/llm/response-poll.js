@@ -86,7 +86,7 @@ export function createResponseReader({
   async function releaseRemote(client, cdpSessionId) {
     if (!client || typeof client.send !== 'function') return;
     try {
-      await evalJson(client, buildReleaseScript(key), cdpSessionId);
+      await evalJson(client, buildReleaseScript(key), cdpSessionId, { timeoutMs: 1000 });
     } catch (_) {
       // Closed tab/client already discarded its JS context.
     }

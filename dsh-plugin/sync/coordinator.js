@@ -9,7 +9,8 @@ const messages = {
   stale_confirmation: '待处理内容已变化，请重新检查后再确认。',
   incomplete: '暂时无法确认网页问答是否连续，已暂停同步。请核对网页记录后再检查。',
   unavailable: '无法确认网页状态，请检查登录和浏览器连接后再同步。',
-  tab_navigated: '目标标签页已切换对话，已暂停同步。',
+  tab_unresponsive: 'Gemini 网页标签页无响应，可能已休眠。请点「打开对话」，等网页加载完成后重新检查。',
+  tab_navigated: '无法确认原标签页对应的账号和对话，已暂停同步。',
   tab_not_open: '对应网页未打开。',
   draft: '网页有未发送的文字或附件，或正在编辑历史提问，请先在网页处理。',
   web_busy: '网页正在生成回复，请稍后同步。',
@@ -94,10 +95,11 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
     const inspect = inspectOnly.has(mode);
     const guarded = () => mode !== 'before_send' && busy(sid, inspect);
     let transient = false;
+    let resumedTab = false;
     const progress = name => { transient = true; status(sid, name); };
     const report = (name, data = {}) => {
       const result = { ok: !messages[name] && !['unbound', 'invalid_session'].includes(name),
-        status: name, pulledCount: 0, ...(messages[name] ? { message: messages[name] } : {}), ...data };
+        status: name, pulledCount: 0, ...(messages[name] ? { message: messages[name] } : {}), ...(resumedTab && { resumedTab }), ...data };
       if (name === 'unbound' || name === 'rebound_fresh') observations.delete(sid);
       if (name !== 'busy' && name !== 'stale_confirmation') {
         transient = false;
@@ -158,6 +160,7 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
       const current = () => store.get(sid)?.chatUrl === binding.chatUrl;
       if (mode !== 'auto_pull') progress('checking');
       let page = await readWeb(sid, binding, { mode, signal, target });
+      resumedTab = !!page.resumedTab;
       signal?.throwIfAborted();
       if (!current()) return report('unbound');
       if (guarded()) return report('busy');
@@ -172,7 +175,8 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
         await delay(stableMs, undefined, { signal });
         if (!current()) return report('unbound');
         if (guarded()) return report('busy');
-        page = await readWeb(sid, binding, { mode: 'pull', signal, target });
+        page = await readWeb(sid, binding, { mode: mode === 'auto_pull' ? 'auto_pull' : 'pull', signal, target });
+        resumedTab ||= !!page.resumedTab;
         signal?.throwIfAborted();
         if (!current()) return report('unbound');
         if (guarded()) return report('busy');
@@ -290,6 +294,8 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
       return committedImport(written, 'pulled', { ...counts, pulledCount: confirmed, diverged: false, chatUrl: binding.chatUrl });
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (error?.code === 'CDP_EVALUATE_TIMEOUT') return report('tab_unresponsive');
+      if (error?.code === 'CHAT_ID_MISMATCH') return report('tab_navigated');
       return report('unavailable', { message: error.message || messages.unavailable });
     } finally {
       if (transient) status(sid, 'restore');

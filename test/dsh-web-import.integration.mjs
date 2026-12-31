@@ -224,6 +224,54 @@ try {
     console.log('admission: parked input resumed once after web history, strict restore passed');
   } finally { gate.dispose(); loader.dispose(); await held.dispose(); }
 
+  // Use a real AgentLoop claim, including a steer arriving while the tab is
+  // silent. Neither a fresh follow-up nor a generic wake may drain this batch.
+  const retrySid = 'offline-retries';
+  const retryHandle = await ctx.agents.create({ sessionId: retrySid, agentOptions: { provider: GEMINI_CDP_PROVIDER_ID, model: 'web:Helium' } });
+  const retryAgent = retryHandle.agent;
+  store.set(retrySid, { chatUrl });
+  const ready = { status: 'in_sync', ok: true };
+  let stalled = true;
+  const retryGate = createAdmissionGate({ bindingStore: store, getAgent: id => ctx.agents.get(id), adapter: {
+    async syncSessionFromWeb() {
+      if (!stalled) return ready;
+      retryAgent.steer(input('second-try'));
+      return { status: 'tab_unresponsive', ok: false };
+    },
+  } });
+  retryAgent.ctx.on('agent/pre-step', async (payload, next) =>
+    await retryGate.admit(payload) ? next() : { kind: 'enter', messages: [] });
+  try {
+    const initial = requests.length;
+    retryAgent.followup(input('first-try'));
+    await retryAgent.whenIdle();
+    stalled = false;
+    retryAgent.followup(input('keep-this'));
+    await retryAgent.whenIdle();
+    retryGate.resume(retrySid, ready, { manual: true });
+    retryAgent.wake();
+    await retryAgent.whenIdle();
+    if (failures.length) throw failures[0];
+    assert.equal(requests.length, initial);
+    assert.deepEqual(retryAgent.inbox.nextTurn.map(m => m.id), ['first-try', 'second-try', 'keep-this']);
+    assert.equal(retryAgent.inbox.nextStep.length, 0);
+    assert.equal(retryAgent.inbox.remove('first-try'), true);
+    assert.equal(retryAgent.inbox.remove('second-try'), true);
+    const { retryQueueToken } = retryGate.retryQueue(retrySid);
+    assert.ok(retryQueueToken);
+    retryGate.resume(retrySid, ready, { manual: true });
+    await retryAgent.whenIdle();
+    assert.equal(requests.length, initial);
+    assert.equal(retryGate.resume(retrySid, ready, { manual: true, retryToken: retryQueueToken }), true);
+    await retryAgent.whenIdle();
+    if (failures.length) throw failures[0];
+    assert.equal(requests.length, initial + 1);
+    assert.deepEqual(requests.at(-1).filter(m => m.source.kind === 'user').map(m => m.id), ['keep-this']);
+    assert.equal(retryAgent.inbox.hasPending, false);
+    assert.equal(await reopen(retryAgent.session), 4);
+    console.log('offline retries: three attempts, only the selected prompt reached the adapter, strict restore passed');
+  } finally { retryGate.dispose(); await retryHandle.dispose(); }
+
   // Also exercise the shipped compressed storage path and a new driver. A
   // second reopening verifies the first resumed driver's next turn number.
   testRoot = await mkdtemp(join(temp, 'localmcp-import-'));

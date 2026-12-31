@@ -61,7 +61,8 @@ export async function submitBoundPrompt(turn, baseline, journal, {
       if (err?.code === 'MENTION_NOT_SELECTED' || err?.code === 'MENTION_MISMATCH') turn.onConnectorStatus?.('failed');
       // Deterministic pre-submit composer errors (draft, mention, verification,
       // navigation) did not click send; clear the fence we just created.
-      // Raw CDP timeout errors have no code and keep the fence for review.
+      // CDP timeouts cannot prove an action was canceled. They do not set
+      // submitted=false, so the pending delivery remains available for review.
       if (err && err.submitted === false && typeof err.code === 'string' && typeof journal.cancelUnsent === 'function') {
         try { journal.cancelUnsent(turn); } catch (_) { /* best effort */ }
       }

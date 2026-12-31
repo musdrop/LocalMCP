@@ -25,6 +25,7 @@ import {
   guardPickerPage,
 } from '../dsh-plugin/cdp/dom-scripts.js';
 import { syncModelPicker } from '../dsh-plugin/cdp/model-picker.js';
+import { readReadyProbe } from '../dsh-plugin/cdp/history.js';
 import { createGeminiBindingStore, createGeminiCdpLlmAdapter, GEMINI_CDP_PROVIDER_ID } from '../dsh-plugin/gemini-cdp-llm.js';
 import { watchModelSelections } from '../dsh-plugin/host/model-selection.js';
 import {
@@ -1297,8 +1298,18 @@ function makePickerPage() {
   }
   button.onClick = open;
   const client = { async send(method, params) {
-    if (method === 'Input.dispatchKeyEvent' && params.key === 'Escape') { state.escapes++; close(); return {}; }
+    if (method === 'Input.dispatchKeyEvent' && params.key === 'Escape') {
+      state.escapes++;
+      if (state.onEscape) state.onEscape();
+      else close();
+      return {};
+    }
     assert.equal(method, 'Runtime.evaluate');
+    if (state.page?.hidden !== undefined) {
+      doc.hidden = state.page.hidden;
+      doc.visibilityState = doc.hidden ? 'hidden' : 'visible';
+      doc.hasFocus = () => !doc.hidden;
+    }
     const value = params.expression.includes('ready: inputFound')
       ? { ready: true, busy: false, href: win.location.href, ...state.page }
       : run(params.expression);
@@ -1310,6 +1321,105 @@ function makePickerPage() {
   });
   return { ...env, state, client, sync, root, button, open, close, updateButton };
 }
+
+function backgroundPicker() {
+  const fixture = makePickerPage();
+  const { doc, win, run, state, updateButton } = fixture;
+  Object.assign(doc, { hidden: true, visibilityState: 'hidden', hasFocus: () => false });
+  win.performance = { timeOrigin: 1234 };
+  state.model = 'Helium';
+  updateButton();
+  const page = run(buildReadyAndBaselineScript({ probe: true }));
+  return { ...fixture, settings: { page, modelLabel: 'Helium', timeoutMs: 160, allowMenuRecovery: true } };
+}
+
+test('picker waits through both exit animations and never presses Escape on the closing previous menu', async () => {
+  const { sync, state, open, close, root, settings } = backgroundPicker();
+  open();
+  setTimeout(close, 12);
+  state.onEscape = () => setTimeout(close, 12);
+  await sync({ ...settings, inspectOnly: true });
+  assert.equal(state.opens, 2);
+  assert.equal(state.escapes, 1);
+  assert.equal(root.childNodes.length, 0);
+});
+
+test('picker closes the remaining parent after Escape collapses thinking levels, ready for the next send', async () => {
+  const { sync, state, close, root, settings } = backgroundPicker();
+  state.onEscape = () => {
+    if (state.escapes === 1) {
+      const group = root.querySelector('[value="thinking_level"]');
+      assert.equal(group.getAttribute('aria-expanded'), 'true');
+      group.setAttribute('aria-expanded', 'false');
+      group.childNodes = [];
+    } else close();
+  };
+  await sync({ ...settings, inspectOnly: true });
+  assert.equal(root.childNodes.length, 0);
+  assert.equal(state.escapes, 2);
+  assert.equal((await sync(settings)).verified.modelLabel, 'Helium');
+  assert.equal(state.escapes, 3);
+  assert.deepEqual(state.clicks, []);
+});
+
+test('picker only recovers one idle background menu for the same bound document on send', async () => {
+  const { sync, state, open, root, settings } = backgroundPicker();
+  open();
+  assert.equal((await sync(settings)).verified.modelLabel, 'Helium');
+  assert.equal(state.opens, 2);
+  assert.equal(state.escapes, 2);
+  assert.deepEqual(state.clicks, []);
+  assert.equal(root.childNodes.length, 0);
+  for (const reason of ['foreground', 'focused', 'probe', 'different tab', 'unknown document', 'hasDraft', 'editing', 'busy', 'attachmentCount', 'multiple']) {
+    const f = backgroundPicker();
+    f.open();
+    if (reason === 'foreground') f.doc.visibilityState = 'visible';
+    else if (reason === 'focused') f.doc.hasFocus = () => true;
+    else if (reason === 'probe') f.settings.inspectOnly = true;
+    else if (reason === 'different tab') f.settings.allowMenuRecovery = false;
+    else if (reason === 'unknown document') delete f.settings.page;
+    else if (reason === 'multiple') f.root.appendChild(f.el('gem-menu', { attrs: { 'data-test-id': 'gem-mode-menu' } }));
+    else f.state.page = { [reason]: 1 };
+    await assert.rejects(f.sync(f.settings), { status: 'busy', submitted: false }, reason);
+    assert.equal(f.state.escapes, 0, reason);
+    assert.equal(f.state.opens, 1, reason);
+    assert.deepEqual(f.state.clicks, [], reason);
+  }
+});
+
+test('picker stops recovery on a tab switch or reload and bounds attempts if a menu is stuck', async () => {
+  for (const change of ['foreground', 'reload', 'draft', 'stuck']) {
+    const { sync, settings, state, open, doc, win } = backgroundPicker();
+    open();
+    state.onEscape = () => {
+      if (change === 'foreground') doc.hidden = false;
+      if (change === 'reload') win.performance.timeOrigin++;
+      if (change === 'draft') state.page = { hasDraft: true };
+    };
+    await assert.rejects(sync(settings), { submitted: false });
+    assert.equal(state.opens, 1);
+    assert.equal(state.escapes, change === 'stuck' ? 2 : 1);
+    assert.deepEqual(state.clicks, []);
+  }
+});
+
+test('picker cleanup survives cancellation and never masks the original selection error', async () => {
+  const f = backgroundPicker();
+  const controller = new AbortController();
+  f.state.onExpand = () => controller.abort();
+  await assert.rejects(f.sync({ ...f.settings, signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(f.state.escapes, 1);
+  assert.equal(f.root.childNodes.length, 0);
+  for (const modelLabel of ['Helium', 'Missing']) {
+    const { sync, settings, state } = backgroundPicker();
+    state.onEscape = () => {};
+    await assert.rejects(sync({ ...settings, modelLabel }), {
+      status: modelLabel === 'Missing' ? 'model_missing' : 'busy', submitted: false,
+    });
+    assert.equal(state.escapes, 2);
+    assert.deepEqual(state.clicks, []);
+  }
+});
 
 test('a first-send picker never changes or dismisses a menu on a replacement document or account', async () => {
   for (const change of ['reload', 'account']) {
@@ -1614,6 +1724,52 @@ test('a saved level is rechecked before host validation after an idle timeout, w
   assert.ok(model.reasoning.efforts.some(e => e.id === selection.reasoningEffort));
   assert.equal(results.at(-1).result.status, 'ok');
   assert.deepEqual(page.state.clicks, ['Helium']);
+});
+
+test('Helium low survives TTL during the checked step only and an unreadable picker never implies unsupported', async t => {
+  const { adapter, page, resolve } = makePickerAdapter();
+  const selection = { model: 'web:Helium', reasoningEffort: 'low' };
+  const signal = new AbortController().signal;
+  const prepare = (signal, options) => adapter.prepareCall(GEMINI_CDP_PROVIDER_ID, selection.model, signal, options);
+  await adapter.recheckSelectionForStep('bound', selection, signal);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 301_000);
+  assert.equal(await resolve(selection.model), undefined);
+  assert.deepEqual((await prepare(signal)).model.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high']);
+  assert.equal((await prepare(new AbortController().signal)).model.reasoning, undefined);
+  assert.equal((await prepare(signal, { account: '1' })).model.reasoning, undefined);
+  page.state.page = { hasDraft: true };
+  for (const status of ['model_unverified', 'tab_unresponsive']) {
+    if (status === 'tab_unresponsive') t.mock.method(adapter, 'probeModelSelection', async () => ({ status, message: '标签页无响应' }));
+    const next = new AbortController().signal;
+    const check = await adapter.recheckSelectionForStep('bound', selection, next);
+    assert.equal(check.status, status);
+    assert.equal(adapter.getSyncState('bound').syncStatus, status);
+    await assert.rejects(prepare(next), { code: 'MODEL_SELECTION_UNVERIFIED', submitted: false });
+  }
+});
+
+test('only an explicit read of the original chat can resume its tab, and identity is checked again afterwards', async () => {
+  const url = 'https://gemini.google.com/u/1/app/chat1234';
+  const binding = { tabId: 'original', chatUrl: url };
+  const tab = { id: binding.tabId, url };
+  const timeout = Object.assign(new Error('timeout'), { code: 'CDP_EVALUATE_TIMEOUT' });
+  const calls = [];
+  const client = { async send(method) {
+    calls.push(method);
+    if (method === 'Page.setWebLifecycleState') return {};
+    if (calls.length === 1) throw timeout;
+    return { result: { value: { ready: true, href: url.replace('/u/1/', '/u/2/') } } };
+  } };
+  for (const [target, wake, signal] of [[tab, false], [{ ...tab, id: 'other' }, true],
+    [{ ...tab, url: url + 'changed' }, true], [{ ...tab, url: url.replace('/u/1/', '/u/2/') }, true], [tab, true, AbortSignal.abort()]]) {
+    calls.length = 0;
+    await assert.rejects(readReadyProbe({ client, tab: target }, { binding, wake, signal }), signal ? { name: 'AbortError' } : timeout);
+    assert.deepEqual(calls, ['Runtime.evaluate']);
+  }
+  calls.length = 0;
+  await assert.rejects(readReadyProbe({ client, tab }, { binding, wake: true }), { code: 'CHAT_ID_MISMATCH' });
+  assert.deepEqual(calls, ['Runtime.evaluate', 'Page.setWebLifecycleState', 'Runtime.evaluate']);
 });
 
 test('unbound selection uses only its disposable background page and closes it even on cancellation', async () => {
