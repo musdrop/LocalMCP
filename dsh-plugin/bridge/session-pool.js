@@ -6,6 +6,8 @@ import path from 'node:path';
 
 import { BRIDGE_VERSION, createSessionMcpHttpServer } from '../mcp-server.js';
 import { PROMPT_FORMAT_VERSION } from '../sync/envelope.js';
+import { escapeAttr } from '../sync/messages.js';
+import { createManualSessionPool } from './manual-pool.js';
 
 const ALIAS_RE = /^[\p{L}\p{N}][\p{L}\p{N}_-]{0,31}$/u;
 const DELIVERY_ROUTE_SEP = '~lmcp~';
@@ -102,14 +104,6 @@ function maskToken(tok) {
   return `${s.slice(0, 6)}••••••••${s.slice(-4)}`;
 }
 
-function escapeAttr(val) {
-  return String(val ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
 function summarizeArgs(args) {
   try {
     const raw = JSON.stringify(args || {});
@@ -190,7 +184,7 @@ function inferAnnotations(toolDef) {
 }
 
 // Keep the schema stable when sessions change so clients retain per-tool approvals.
-const STATIC_DSH_SESSION_HINT = 'Use the exact dsh_session from the current DSH prompt, including its delivery suffix. Never reuse an earlier suffix. For direct web requests use the session alias, short ID, or full ID. Omit only when a single session is active.';
+const STATIC_DSH_SESSION_HINT = 'Copy current dsh_session exactly. Never reuse an old suffix. For direct web calls use alias or short/full ID. Omit only with one active session.';
 
 function projectDshToolToMcp(toolDef) {
   const rawParams = (toolDef && toolDef.parameters && typeof toolDef.parameters === 'object')
@@ -281,6 +275,10 @@ async function convertDshBlocksToMcpContent(blocks, attachmentsSvc, signal) {
   return out;
 }
 
+function normalizeBindingStore(store) {
+  return (store && typeof store.list === 'function') ? store : null;
+}
+
 /**
  * Core multi-session bridge runtime (exported for direct unit/e2e testing as well as Host plugin use).
  */
@@ -300,25 +298,20 @@ export function createBridgeRuntime(ctx, config = {}) {
     ? config.maxActiveSessions
     : DEFAULT_MAX_ACTIVE_SESSIONS;
   const timeNow = typeof config.now === 'function' ? config.now : () => Date.now();
-  let bindingStore = (config.bindingStore && typeof config.bindingStore.list === 'function')
-    ? config.bindingStore
-    : null;
+  let bindingStore = normalizeBindingStore(config.bindingStore);
   const stateFileRec = config.ephemeralToken
     ? { file: null, token: String(config.token || crypto.randomBytes(24).toString('hex')) }
     : loadOrCreateBridgeState(config.stateFile, port);
 
   let token = config.token ? String(config.token) : stateFileRec.token;
-  // Non-binding session entries: sessionId -> { sessionId, alias, addedAt, lastActiveAt }.
-  // In manual mode (no bindingStore) these are the explicitly exposed sessions.
-  // In binding mode these are only provisional entries for a first Gemini Web turn
-  // before the chat binding is committed (or legacy exposeSession calls); bound
-  // sessions themselves are always derived from bindingStore so exposure follows
-  // binding automatically across restarts.
-  const exposedMap = new Map();
+  // Binding-mode provisional entries ONLY: first Gemini Web turn before the chat
+  // binding URL is committed. Bound sessions always come from bindingStore.
+  // Standalone manual-mode sessions live exclusively in `manualPool` below so
+  // manual authorizations and default targets can never leak across mode switches.
+  const provisionalMap = new Map();
   let lastPoolSignature = '';
   // Live per-session latest activity timestamps fed by DSH core session events
   const activityAtMap = new Map();
-  let defaultSessionId = null;
   let catalogEpoch = 1;
   let serverError = null;
   const recentCalls = [];
@@ -485,25 +478,29 @@ export function createBridgeRuntime(ctx, config = {}) {
     return 0;
   }
 
-  function collectTakenAliases(excludeSessionId = null) {
+  function collectBindingAliases(bindings, { excludeSessionId = null, deletedIds = null } = {}) {
     const taken = new Set();
-    for (const [sid, entry] of exposedMap.entries()) {
-      if (sid !== excludeSessionId && entry && entry.alias) taken.add(String(entry.alias).toLowerCase());
+    for (const [sid, entry] of provisionalMap.entries()) {
+      if (sid !== excludeSessionId && entry && entry.alias) {
+        taken.add(String(entry.alias).toLowerCase());
+      }
     }
-    if (bindingStore && typeof bindingStore.list === 'function') {
-      try {
-        for (const b of bindingStore.list() || []) {
-          if (b && b.sessionId && String(b.sessionId) !== excludeSessionId && typeof b.alias === 'string' && b.alias.trim()) {
-            taken.add(b.alias.trim().toLowerCase());
-          }
-        }
-      } catch (_) { /* ignore */ }
+    for (const b of Array.isArray(bindings) ? bindings : []) {
+      if (!b || !b.sessionId) continue;
+      const sid = String(b.sessionId);
+      if (sid === excludeSessionId || (deletedIds && deletedIds.has(sid))) continue;
+      if (typeof b.alias === 'string' && b.alias.trim()) {
+        taken.add(b.alias.trim().toLowerCase());
+      }
     }
     return taken;
   }
 
-  function allocateAlias(info, preferredAlias, excludeSessionId = null, precomputedTaken = null) {
-    const taken = precomputedTaken || collectTakenAliases(excludeSessionId);
+  function listBindings() {
+    try { return bindingStore.list() || []; } catch { return null; }
+  }
+
+  function allocateAlias(info, preferredAlias, taken = collectBindingAliases(listBindings(), { excludeSessionId: info.sessionId })) {
     const shortFallback = `s-${info.sessionId.slice(0, 6).toLowerCase().replace(/[^a-z0-9]/g, '') || 'dsh'}`;
     const rawPref = String(preferredAlias || '').trim();
     let base = rawPref && ALIAS_RE.test(rawPref)
@@ -526,47 +523,35 @@ export function createBridgeRuntime(ctx, config = {}) {
     return `${shortFallback}-${Date.now().toString(36).slice(-4)}`;
   }
 
-  function pruneDeadExposed() {
-    let changed = false;
-    for (const sid of Array.from(exposedMap.keys())) {
-      if (!ctx.agents.get(sid)) {
-        exposedMap.delete(sid);
-        changed = true;
-      }
+  const manualPool = createManualSessionPool({
+    getAgent: sid => ctx.agents.get(sid), describeAgent, allocateAlias, aliasRe: ALIAS_RE, now: timeNow, onChange: bumpEpoch,
+  });
+
+  function upsertProvisional(sid, info, preferredAlias, now) {
+    let entry = provisionalMap.get(sid);
+    if (!entry) {
+      entry = {
+        sessionId: sid,
+        alias: allocateAlias(info, preferredAlias),
+        addedAt: now,
+        lastActiveAt: now,
+      };
+      provisionalMap.set(sid, entry);
+      bumpEpoch();
+    } else {
+      entry.lastActiveAt = now;
     }
-    if (defaultSessionId && !exposedMap.has(defaultSessionId)) {
-      const firstKey = exposedMap.keys().next().value || null;
-      defaultSessionId = firstKey;
-      changed = true;
-    } else if (!defaultSessionId && exposedMap.size > 0) {
-      defaultSessionId = exposedMap.keys().next().value || null;
-      changed = true;
-    }
-    if (changed) bumpEpoch();
+    return entry;
   }
 
-  function getManualRecords() {
-    pruneDeadExposed();
-    const out = [];
-    for (const [sid, entry] of exposedMap.entries()) {
-      const agent = ctx.agents.get(sid);
-      if (!agent) continue;
-      const info = describeAgent(agent);
-      out.push({
-        ...info,
-        alias: entry.alias,
-        addedAt: entry.addedAt,
-        lastActiveAt: info.lastActiveAt || toEpochMs(entry.lastActiveAt),
-        binding: null,
-        provisional: false,
-        state: 'active',
-        isDefault: sid === defaultSessionId,
-        agent,
-      });
-    }
-    // Put default session first for predictable ordering
-    out.sort((a, b) => (a.isDefault === b.isDefault ? a.addedAt - b.addedAt : (a.isDefault ? -1 : 1)));
-    return out;
+  function deleteProvisional(sid) {
+    if (!provisionalMap.delete(sid)) return false;
+    bumpEpoch();
+    return true;
+  }
+
+  function findRecordById(pool, sid) {
+    return pool.callable.find((r) => r.sessionId === sid) || null;
   }
 
   function bindingActivityAt(binding, sid, agent) {
@@ -581,46 +566,22 @@ export function createBridgeRuntime(ctx, config = {}) {
   }
 
   /**
-   * Reconcile the tool bridge pool from bindingStore (binding-driven mode) or from
-   * manually exposed sessions (legacy/manual mode when no bindingStore is attached).
+   * Reconcile the binding-mode pool from bindingStore plus provisional entries.
    * Returns active (at most 5 most recent within 24h) and dormant bound records.
    */
-  function refreshBoundPool() {
+  function refreshBindingPool() {
     const now = timeNow();
-    if (!bindingStore) {
-      const active = getManualRecords();
-      const defaultRec = active.find((r) => r.isDefault) || active[0] || null;
-      return { callable: active, active, dormant: [], defaultRec, changed: false };
-    }
-
     let changed = false;
     const records = [];
-    let bindings = [];
-    let listFailed = false;
-    try {
-      bindings = bindingStore.list() || [];
-    } catch (_) {
-      bindings = [];
-      listFailed = true;
-    }
+    const snapshot = listBindings();
+    const listFailed = !snapshot;
+    const bindings = snapshot || [];
 
     const boundWithUrlIds = new Set();
     const deletedIds = new Set();
     let takenAliases = null;
     const ensureTakenAliases = () => {
-      if (takenAliases) return takenAliases;
-      takenAliases = new Set();
-      for (const [esid, entry] of exposedMap.entries()) {
-        if (entry && entry.alias) takenAliases.add(String(entry.alias).toLowerCase());
-      }
-      for (const entry of bindings) {
-        if (!entry || !entry.sessionId) continue;
-        const esid = String(entry.sessionId);
-        if (deletedIds.has(esid)) continue;
-        if (typeof entry.alias === 'string' && entry.alias.trim()) {
-          takenAliases.add(entry.alias.trim().toLowerCase());
-        }
-      }
+      if (!takenAliases) takenAliases = collectBindingAliases(bindings, { deletedIds });
       return takenAliases;
     };
 
@@ -660,7 +621,7 @@ export function createBridgeRuntime(ctx, config = {}) {
       let alias = typeof b.alias === 'string' && b.alias.trim() ? b.alias.trim() : '';
       if (!alias) {
         const taken = ensureTakenAliases();
-        alias = allocateAlias(info, '', sid, taken);
+        alias = allocateAlias(info, '', taken);
         taken.add(alias.toLowerCase());
         persistedPatch = { ...(persistedPatch || {}), alias };
       }
@@ -686,11 +647,11 @@ export function createBridgeRuntime(ctx, config = {}) {
       });
     }
 
-    // Provisional/manual entries in binding mode (first Gemini turn before commit or legacy API calls).
-    for (const [sid, entry] of Array.from(exposedMap.entries())) {
+    // Provisional entries in binding mode (first Gemini turn before chat URL commit).
+    for (const [sid, entry] of Array.from(provisionalMap.entries())) {
       const agent = ctx.agents.get(sid);
       if (!agent) {
-        exposedMap.delete(sid);
+        provisionalMap.delete(sid);
         changed = true;
         continue;
       }
@@ -702,7 +663,7 @@ export function createBridgeRuntime(ctx, config = {}) {
         } catch (_) { /* ignore */ }
       }
       if (hasBinding) {
-        exposedMap.delete(sid);
+        provisionalMap.delete(sid);
         changed = true;
         continue;
       }
@@ -760,31 +721,35 @@ export function createBridgeRuntime(ctx, config = {}) {
     return { callable: [...active, ...dormant], active, dormant, defaultRec, changed };
   }
 
+  function refreshActivePool() {
+    return bindingStore ? refreshBindingPool() : manualPool.getPool();
+  }
+
   function formatCandidateList(list) {
     return list
       .map((s) => `- ${s.alias} (#${s.shortId})${s.isDefault ? ' (default)' : ''}: ${s.cwd || '(no cwd)'}${s.remoteHost ? ` [remote:${s.remoteHost}]` : ''} [id: ${s.sessionId}]`)
       .join('\n');
   }
 
-  function wakeRecord(record) {
+  function touchRecordActivity(record, t = timeNow(), { wake = false } = {}) {
     if (!record) return;
-    const t = timeNow();
     const sid = String(record.sessionId);
-    if (bindingStore && record.binding) {
+    if (record.binding && (wake || toEpochMs(record.binding.lastActiveAt) < t)) {
       try {
         const updated = bindingStore.set(sid, { lastActiveAt: t });
         if (updated) record.binding = updated;
-      } catch (_) { /* ignore persistence failure */ }
-    } else if (exposedMap.has(sid)) {
-      const entry = exposedMap.get(sid);
-      entry.lastActiveAt = t;
+      } catch { /* best effort */ }
+    } else if (provisionalMap.has(sid)) {
+      provisionalMap.get(sid).lastActiveAt = t;
     }
     const prevActivity = activityAtMap.get(sid) || 0;
     if (t > prevActivity) activityAtMap.set(sid, t);
     record.lastActiveAt = t;
-    record.state = 'active';
-    record.woke = true;
-    bumpEpoch();
+    if (wake) {
+      record.state = 'active';
+      record.woke = true;
+      bumpEpoch();
+    }
   }
 
   function getLiveBinding(sessionId) {
@@ -799,16 +764,13 @@ export function createBridgeRuntime(ctx, config = {}) {
   }
 
   function resolveExposedTarget(selector, { wake = true } = {}) {
-    const pool = refreshBoundPool();
+    const pool = refreshActivePool();
     const list = pool.callable;
     const active = pool.active;
     if (list.length === 0) return { record: null, list, active, error: null };
     const raw = String(selector || '').trim();
     if (!raw) {
-      if (!bindingStore) {
-        // Legacy manual mode keeps the explicit default-target behavior.
-        return { record: list.find((s) => s.isDefault) || list[0], list, active, error: null };
-      }
+      if (!bindingStore) return { record: pool.defaultRec, list, active, error: null };
       if (active.length === 1) return { record: active[0], list, active, error: null };
       if (active.length === 0) {
         return {
@@ -888,7 +850,7 @@ export function createBridgeRuntime(ctx, config = {}) {
 
     if (found) {
       // Dormant bound sessions stay callable by name and automatically wake on use.
-      if (wake && found.state === 'dormant') wakeRecord(found);
+      if (wake && found.state === 'dormant') touchRecordActivity(found, timeNow(), { wake: true });
       return { record: found, list, active, error: null };
     }
 
@@ -926,7 +888,7 @@ export function createBridgeRuntime(ctx, config = {}) {
   }
 
   function getProjectedTools() {
-    return getProjectedToolsFor(refreshBoundPool().callable);
+    return getProjectedToolsFor(refreshActivePool().callable);
   }
 
   const mcpServer = createSessionMcpHttpServer({
@@ -937,7 +899,7 @@ export function createBridgeRuntime(ctx, config = {}) {
     getServerInfo: () => ({ name: 'LocalMCP', version: BRIDGE_VERSION }),
     getInstructions: () => '',
     getHealthMeta: ({ authenticated = true } = {}) => {
-      const pool = refreshBoundPool();
+      const pool = refreshActivePool();
       const exposed = pool.active;
       const base = {
         mode: 'multi-session-pool',
@@ -1013,7 +975,7 @@ export function createBridgeRuntime(ctx, config = {}) {
         record = resolved.record;
         matchedDeliveryId = pending.id;
         matchedRouteToken = pending.toolRoute;
-        if (record.state === 'dormant') wakeRecord(record);
+        if (record.state === 'dormant') touchRecordActivity(record, timeNow(), { wake: true });
       } else {
         const resolved = resolveExposedTarget(rawTarget);
         record = resolved.record;
@@ -1039,19 +1001,8 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
 
       // Web-side tool use is real activity: refresh lastActiveAt so the session stays awake in the LRU window.
-      const touchedAt = timeNow();
-      if (bindingStore) {
-        if (record.binding) {
-          try {
-            const updated = bindingStore.set(record.sessionId, { lastActiveAt: touchedAt });
-            if (updated) record.binding = updated;
-          } catch (_) { /* ignore persistence failure */ }
-        } else if (exposedMap.has(record.sessionId)) {
-          exposedMap.get(record.sessionId).lastActiveAt = touchedAt;
-        }
-        const prevActivity = activityAtMap.get(record.sessionId) || 0;
-        if (touchedAt > prevActivity) activityAtMap.set(record.sessionId, touchedAt);
-        record.lastActiveAt = touchedAt;
+      if (bindingStore && !record.woke) {
+        touchRecordActivity(record, timeNow());
       }
 
       // Verify target session owns the requested tool (fail-closed on lookup errors)
@@ -1286,7 +1237,7 @@ export function createBridgeRuntime(ctx, config = {}) {
   }
 
   function buildBridgeState() {
-    const pool = refreshBoundPool();
+    const pool = refreshActivePool();
     const exposed = pool.active;
     const dormant = pool.dormant;
     const defaultRec = pool.defaultRec;
@@ -1344,31 +1295,12 @@ export function createBridgeRuntime(ctx, config = {}) {
   function ensureSessionExposed(sessionId, { alias = '' } = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return null;
-    let agent = ctx.agents.get(sid);
+    if (!bindingStore) return manualPool.ensure(sid, { alias });
+
+    const agent = ctx.agents.get(sid);
     if (!agent) return null;
     const now = timeNow();
     const info = describeAgent(agent);
-
-    if (!bindingStore) {
-      let entry = exposedMap.get(sid);
-      if (!entry) {
-        entry = { sessionId: sid, alias: allocateAlias(info, alias, sid), addedAt: now, lastActiveAt: now };
-        exposedMap.set(sid, entry);
-        bumpEpoch();
-      } else {
-        entry.lastActiveAt = now;
-      }
-      return {
-        ...info,
-        alias: entry.alias,
-        addedAt: entry.addedAt,
-        lastActiveAt: now,
-        state: 'active',
-        isDefault: sid === defaultSessionId,
-        binding: null,
-        agent,
-      };
-    }
 
     let binding = null;
     try { binding = bindingStore.get(sid); } catch (_) { binding = null; }
@@ -1388,17 +1320,15 @@ export function createBridgeRuntime(ctx, config = {}) {
       }
       let bindingAlias = typeof binding.alias === 'string' && binding.alias.trim() ? binding.alias.trim() : '';
       if (!bindingAlias) {
-        bindingAlias = allocateAlias(info, String(alias || '').trim(), sid);
+        bindingAlias = allocateAlias(info, alias);
         patch.alias = bindingAlias;
       }
       if (Object.keys(patch).length > 0) {
         try { bindingStore.set(sid, patch); } catch (_) { /* ignore persistence failure */ }
       }
-      if (exposedMap.delete(sid)) bumpEpoch();
-      const pool = refreshBoundPool();
-      const rec = pool.callable.find((r) => r.sessionId === sid);
-      if (rec) return rec;
-      return {
+      deleteProvisional(sid);
+      const pool = refreshBindingPool();
+      return findRecordById(pool, sid) || {
         ...info,
         alias: bindingAlias,
         addedAt: toEpochMs(binding.createdAt) || now,
@@ -1410,18 +1340,9 @@ export function createBridgeRuntime(ctx, config = {}) {
       };
     }
 
-    let entry = exposedMap.get(sid);
-    if (!entry) {
-      entry = { sessionId: sid, alias: allocateAlias(info, String(alias || '').trim(), sid), addedAt: now, lastActiveAt: now };
-      exposedMap.set(sid, entry);
-      bumpEpoch();
-    } else {
-      entry.lastActiveAt = now;
-    }
-    const pool = refreshBoundPool();
-    const rec = pool.callable.find((r) => r.sessionId === sid);
-    if (rec) return rec;
-    return {
+    const entry = upsertProvisional(sid, info, String(alias || '').trim(), now);
+    const pool = refreshBindingPool();
+    return findRecordById(pool, sid) || {
       ...info,
       alias: entry.alias,
       addedAt: entry.addedAt,
@@ -1436,23 +1357,16 @@ export function createBridgeRuntime(ctx, config = {}) {
   function releaseProvisionalSession(sessionId) {
     const sid = String(sessionId || '').trim();
     if (!sid || !bindingStore) return false;
-    if (!exposedMap.has(sid)) return false;
-    exposedMap.delete(sid);
-    bumpEpoch();
-    refreshBoundPool();
+    if (!deleteProvisional(sid)) return false;
+    refreshBindingPool();
     return true;
-  }
-
-  function refreshPool() {
-    refreshBoundPool();
-    return buildBridgeState();
   }
 
   function getExposureState(sessionId) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { state: 'none', alias: '', lastActiveAt: null };
-    const pool = refreshBoundPool();
-    const rec = pool.callable.find((r) => r.sessionId === sid);
+    const pool = refreshActivePool();
+    const rec = findRecordById(pool, sid);
     if (!rec) return { state: 'none', alias: '', lastActiveAt: null };
     return { state: rec.state, alias: rec.alias, lastActiveAt: rec.lastActiveAt };
   }
@@ -1460,7 +1374,7 @@ export function createBridgeRuntime(ctx, config = {}) {
   function getExposureStates(snapshot) {
     const records = snapshot
       ? [...snapshot.exposedSessions, ...snapshot.dormantSessions]
-      : refreshBoundPool().callable;
+      : refreshActivePool().callable;
     const map = new Map();
     for (const rec of records) {
       map.set(rec.sessionId, {
@@ -1473,36 +1387,17 @@ export function createBridgeRuntime(ctx, config = {}) {
   }
 
   function exposeSession(sessionId, { makeDefault = false, alias = '' } = {}) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) throw new Error('sessionId is required');
-    const agent = ctx.agents.get(sid);
-    if (!agent) throw new Error(`未找到运行中的 DSH 会话：${sid}`);
-
     if (bindingStore) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) throw new Error('sessionId is required');
+      if (!ctx.agents.get(sid)) throw new Error(`未找到运行中的 DSH 会话：${sid}`);
       // Binding-driven mode: manual exposure is only a provisional helper; tool exposure
       // automatically follows the Gemini Web chat binding.
       ensureSessionExposed(sid, { alias });
       return buildBridgeState();
     }
 
-    pruneDeadExposed();
-    const info = describeAgent(agent);
-    const now = timeNow();
-    if (exposedMap.has(sid)) {
-      const existing = exposedMap.get(sid);
-      if (alias && alias.trim()) {
-        existing.alias = allocateAlias(info, alias.trim(), sid);
-      }
-      existing.lastActiveAt = now;
-      if (makeDefault || !defaultSessionId) defaultSessionId = sid;
-    } else {
-      const assignedAlias = allocateAlias(info, alias.trim());
-      exposedMap.set(sid, { sessionId: sid, alias: assignedAlias, addedAt: now, lastActiveAt: now });
-      if (makeDefault || !defaultSessionId || exposedMap.size === 1) {
-        defaultSessionId = sid;
-      }
-    }
-    bumpEpoch();
+    manualPool.expose(sessionId, { makeDefault, alias });
     return buildBridgeState();
   }
 
@@ -1510,23 +1405,18 @@ export function createBridgeRuntime(ctx, config = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) throw new Error('sessionId is required');
     if (bindingStore) {
-      let changed = false;
-      if (exposedMap.delete(sid)) changed = true;
+      let changed = provisionalMap.delete(sid);
+      activityAtMap.delete(sid);
       try {
         if (bindingStore.delete(sid)) changed = true;
       } catch (_) { /* ignore */ }
       if (changed) {
         bumpEpoch();
-        refreshBoundPool();
+        refreshBindingPool();
       }
       return buildBridgeState();
     }
-    if (exposedMap.delete(sid)) {
-      if (defaultSessionId === sid) {
-        defaultSessionId = exposedMap.keys().next().value || null;
-      }
-      bumpEpoch();
-    }
+    manualPool.remove(sid);
     return buildBridgeState();
   }
 
@@ -1537,50 +1427,29 @@ export function createBridgeRuntime(ctx, config = {}) {
       // No manual default target: omitted dsh_session routes only when exactly one session is active.
       return buildBridgeState();
     }
-    if (!exposedMap.has(sid)) {
-      return exposeSession(sid, { makeDefault: true });
-    }
-    defaultSessionId = sid;
-    bumpEpoch();
+    manualPool.setDefault(sid);
     return buildBridgeState();
   }
 
   function renameSessionAlias(sessionId, rawAlias) {
-    const sid = String(sessionId || '').trim();
     if (bindingStore) {
       throw new Error('工具别名随网页对话绑定自动生成，不支持手动改名。如需重新绑定，请点击「新开网页对话」。');
     }
-    const cleaned = String(rawAlias || '').trim();
-    if (!sid || !exposedMap.has(sid)) throw new Error('该会话未接入共享池');
-    if (!cleaned || !ALIAS_RE.test(cleaned)) {
-      throw new Error('别名支持中英文、数字、下划线和短横线（1-32 字符，不能含空格）');
-    }
-    const lower = cleaned.toLowerCase();
-    for (const [otherId, entry] of exposedMap.entries()) {
-      if (otherId !== sid && entry.alias.toLowerCase() === lower) {
-        throw new Error(`别名 "${cleaned}" 已被其他已共享会话占用`);
-      }
-    }
-    exposedMap.get(sid).alias = cleaned;
-    bumpEpoch();
+    manualPool.renameAlias(sessionId, rawAlias);
     return buildBridgeState();
   }
 
   function clearExposed() {
     if (bindingStore) {
       // Binding-driven mode: provisional entries only; bindings themselves are removed via unbind/lifecycle.
-      if (exposedMap.size > 0) {
-        exposedMap.clear();
+      if (provisionalMap.size > 0) {
+        provisionalMap.clear();
         bumpEpoch();
-        refreshBoundPool();
+        refreshBindingPool();
       }
       return buildBridgeState();
     }
-    if (exposedMap.size > 0 || defaultSessionId) {
-      exposedMap.clear();
-      defaultSessionId = null;
-      bumpEpoch();
-    }
+    manualPool.clear();
     return buildBridgeState();
   }
 
@@ -1597,25 +1466,28 @@ export function createBridgeRuntime(ctx, config = {}) {
     return { token, tokenPreview: maskToken(token), url: mcpServer.url || `http://127.0.0.1:${port}/mcp` };
   }
 
-  function handleAgentDisposed(agent) {
-    if (!agent) return;
-    const id = String(agent.id);
+  function forgetSession(id) {
+    if (!id) return;
     activityAtMap.delete(id);
-    let changed = false;
-    if (exposedMap.delete(id)) {
-      if (!bindingStore && defaultSessionId === id) {
-        defaultSessionId = exposedMap.keys().next().value || null;
-      }
-      changed = true;
+    if (bindingStore) {
+      deleteProvisional(id);
+      refreshBindingPool();
+      return;
     }
-    if (changed) bumpEpoch();
-    if (bindingStore) refreshBoundPool();
+    manualPool.remove(id);
   }
 
   function setBindingStore(store) {
-    bindingStore = (store && typeof store.list === 'function') ? store : null;
-    lastPoolSignature = '';
-    if (bindingStore) refreshBoundPool();
+    const next = normalizeBindingStore(store);
+    if (bindingStore !== next) {
+      manualPool.clear();
+      provisionalMap.clear();
+      activityAtMap.clear();
+      lastPoolSignature = '';
+      bindingStore = next;
+      bumpEpoch();
+    }
+    if (bindingStore) refreshBindingPool();
   }
 
   function recordSessionActivity(sessionId, updatedAt) {
@@ -1636,7 +1508,7 @@ export function createBridgeRuntime(ctx, config = {}) {
     buildBridgeState,
     ensureSessionExposed,
     releaseProvisionalSession,
-    refreshPool,
+    refreshPool: buildBridgeState,
     getExposureState,
     getExposureStates,
     setBindingStore,
@@ -1647,7 +1519,8 @@ export function createBridgeRuntime(ctx, config = {}) {
     clearExposed,
     rotateToken,
     clearRecentCalls: () => { recentCalls.length = 0; return buildBridgeState(); },
-    handleAgentDisposed,
+    forgetSession,
+    handleAgentDisposed: agent => { if (agent?.id) forgetSession(String(agent.id)); },
     recordSessionActivity,
     setToolStartedListener: (fn) => {
       onToolStartedListener = typeof fn === 'function' ? fn : null;

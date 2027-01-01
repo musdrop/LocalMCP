@@ -696,6 +696,39 @@ test('a cancelled wait leaves no input, binding or delayed submission', async t 
   assert.deepEqual(h.inputs, []);
 });
 
+test('clearing the session while acquiring a page cancels the owner and waiting starts without inserting text', async t => {
+  let reset = true;
+  const h = browser(t, { onCreate(page) {
+    page.ready = true;
+    if (reset) h.adapter.removeBinding('new');
+  } });
+  const results = await Promise.all([h.send(), h.send()]);
+  assert.deepEqual(results.map(r => r.kind), ['aborted', 'aborted']);
+  assert.equal(h.adapter.isBrowserBusy(), false);
+  assert.deepEqual(h.inputs, []);
+  assert.deepEqual(h.sent, []);
+  assert.equal(h.store.get('new'), null);
+  reset = false;
+  assert.equal((await h.send()).kind, 'stop');
+  assert.equal(h.sent.length, 1);
+});
+
+test('a model check that finishes after unbind cannot publish a result for the replacement session', async t => {
+  let disposed;
+  // A shared browser socket can still return an evaluation after detaching a target.
+  const h = browser(t, { ws: true, onWaiting(page) {
+    page.ready = true;
+    h.adapter.removeBinding('new');
+    disposed = h.adapter.disposeActiveTurn('new');
+  } });
+  assert.equal((await h.send()).kind, 'aborted');
+  await disposed;
+  assert.deepEqual(h.checks, [['new', 'checking']]);
+  assert.equal(h.store.get('new'), null);
+  assert.deepEqual(h.inputs, []);
+  assert.deepEqual(h.sent, []);
+});
+
 test('tab selection checks the chat and account before trusting an original or managed target ID', () => {
   const chatUrl = `${blank}/original`;
   const bound = { chatUrl, tabId: 'original' };

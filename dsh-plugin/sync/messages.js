@@ -421,17 +421,21 @@ export function classifyMessageOrigin(msg, {
     });
   }
   if (role === 'developer') {
-    const isPassive = PASSIVE_CONTEXT_FORMS.has(sourceForm) || isPassiveSnapshotInjection(msgText);
+    // A snapshot-shaped relay or checkpoint can contain the only copy of a
+    // decision. Only discard recognized background metadata from history.
+    const isCompactionCheckpoint = sourceKind === 'compact-checkpoint';
+    const isActiveNotice = ACTIVE_CONTEXT_FORMS.has(sourceForm) || ACTIVE_INJECTION_SOURCE_KINDS.has(sourceKind)
+      || ACTIVE_REMINDER_RE.test(msgText);
+    const isPassive = !hasAttachments && !isCompactionCheckpoint && !isActiveNotice
+      && sourceForm !== 'instructions' && sourceKind !== 'agent-instructions'
+      && (!sourceKind || PASSIVE_SOURCE_KINDS.has(sourceKind))
+      && ((sourceKind && PASSIVE_CONTEXT_FORMS.has(sourceForm)) || isPassiveSnapshotInjection(msgText));
     return makeOrigin(role, sourceKind, sourceForm, {
       category: 'developer',
-      injectionKind: isPassive ? 'snapshot' : (ACTIVE_CONTEXT_FORMS.has(sourceForm) ? sourceForm : 'context'),
+      injectionKind: isCompactionCheckpoint ? 'compact-checkpoint' : isPassive ? 'snapshot'
+        : (ACTIVE_CONTEXT_FORMS.has(sourceForm) ? sourceForm : 'context'),
       isRuntimeInjection: true,
-      isPassive,
-      isActiveNotice: !isPassive && (
-        ACTIVE_CONTEXT_FORMS.has(sourceForm)
-        || ACTIVE_INJECTION_SOURCE_KINDS.has(sourceKind)
-        || ACTIVE_REMINDER_RE.test(msgText)
-      ),
+      isPassive, isActiveNotice, isCompactionCheckpoint,
     });
   }
   if (role === 'assistant') {
@@ -746,6 +750,7 @@ export function extractMidTurnInjections(messages, fromIndex = 0, seenHashes = n
       isPassive: cls.isPassive,
       isHumanUser: cls.isHumanUser,
       isActiveNotice: cls.isActiveNotice,
+      ...(cls.isCompactionCheckpoint && { isCompactionCheckpoint: true }),
       ...(images.length > 0 ? { images } : {}),
       ...(files.length > 0 ? { files } : {}),
     };

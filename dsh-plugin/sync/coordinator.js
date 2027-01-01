@@ -1,8 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { acceptWebRevisions, commitPulledWebTurns, reconcileSyncLedger } from './ledger.js';
+import { acceptWebRevisions, commitPulledWebTurns, planToolReplyFill, reconcileSyncLedger } from './ledger.js';
 import { canDeferReviewedEcho, canRecoverReply, findRecoverableReply, planWebPull, reviewDelivery, settleReviewedDelivery } from './delivery.js';
 import { hashText } from './messages.js';
+import { syncPolicy } from './policy.js';
 
 const messages = {
   unbound: '当前会话尚未绑定 Gemini 网页对话。',
@@ -22,10 +23,8 @@ const messages = {
   interrupted: '上次投递已中断，请先核对网页记录。',
   web_ahead: '网页有新消息，请先同步。',
 };
-const inspectOnly = new Set(['preflight', 'peek', 'before_send']);
-const modes = new Set([...inspectOnly, 'pull', 'auto_pull', 'merge', 'pull_only', 'accept_revision', 'retry_delivery', 'recover_reply', 'dsh_wins', 'rebind_fresh']);
 
-export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy, status, locks, recover,
+export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy, status, locks, recover, removeBinding = sid => store.delete(sid),
   writeReply, commitReply, canRecoverInterrupted, recoveryGuard, hostTurnCancelled, stableMs = 2000 }) {
   const observations = new Map();
   // The Host already accepted a local message. If the web tail is still
@@ -41,13 +40,13 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
     binding.syncLedger?.watermark, binding.syncLedger?.entries?.at(-1)?.deliveryId,
     binding.pendingDelivery ? [binding.pendingDelivery.containerId, binding.pendingDelivery.userHash,
       binding.pendingDelivery.userMessageId, binding.pendingDelivery.hostTurn, !!binding.pendingDelivery.interrupted,
-      !!binding.pendingDelivery.cancelled, !!binding.pendingDelivery.stoppedWaiting, !!binding.pendingDelivery.checkpoint] : observations.get(sid),
+       !!binding.pendingDelivery.cancelled, !!binding.pendingDelivery.stoppedWaiting, !!binding.pendingDelivery.checkpoint] : observations.get(sid)?.digest,
   ]));
 
   async function receiveLateReply(sid, binding, { signal, syncToken, guarded, report, committedImport }) {
     const pending = binding.pendingDelivery;
-    const valid = () => syncToken && syncToken === token(sid) && canRecoverReply(store.get(sid), sid, canRecoverInterrupted)
-      && (pending.stoppedWaiting || !hostTurnCancelled?.(sid, binding));
+    const valid = () => syncToken && syncToken === token(sid)
+      && canRecoverReply(store.get(sid), sid, canRecoverInterrupted, hostTurnCancelled);
     if (!valid()) return report('stale_confirmation');
     const isCurrent = recoveryGuard ? recoveryGuard(sid, binding) : () => true;
     if (!isCurrent()) return report('reply_pending');
@@ -99,14 +98,24 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
     });
     return committed ? committedImport(written, 'reply_recovered') : report('stale_confirmation');
   }
-  async function sync(sid, { mode = 'pull', signal, target, syncToken } = {}) {
-    const inspect = inspectOnly.has(mode);
-    const guarded = () => mode !== 'before_send' && busy(sid, inspect);
+  async function sync(sid, { mode = 'pull', signal, target, syncToken, canRebind } = {}) {
+    const policy = syncPolicy(mode);
+    if (!sid || !policy) return { ok: false, status: 'invalid_session', pulledCount: 0 };
+    const inspect = !!policy.inspect;
+    // Clearing an agent invalidates both the current scan and any requests
+    // waiting for it, even if the replacement reuses the same ID and URL.
+    const observation = observations.get(sid) || {};
+    observations.set(sid, observation);
+    const isCurrent = () => observations.get(sid) === observation;
+    const guarded = () => !isCurrent() || (mode !== 'before_send' && busy(sid, inspect));
     let transient = false;
     let resumedTab = false;
     const progress = name => { transient = true; status(sid, name); };
     const report = (name, data = {}) => {
-      const result = { ok: !messages[name] && !['unbound', 'invalid_session'].includes(name),
+      if (!isCurrent() && name !== 'rebound_fresh') {
+        return { ok: false, status: 'stale_confirmation', message: messages.stale_confirmation, pulledCount: 0 };
+      }
+      const result = { ok: !messages[name],
         status: name, pulledCount: 0, ...(messages[name] ? { message: messages[name] } : {}), ...(resumedTab && { resumedTab }), ...data };
       if (name === 'unbound' || name === 'rebound_fresh') observations.delete(sid);
       if (name !== 'busy' && name !== 'stale_confirmation') {
@@ -118,7 +127,6 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
       }
       return result;
     };
-    if (!sid || !modes.has(mode)) return report('invalid_session');
     if (guarded()) return report('busy');
     while (locks.has(sid)) {
       await locks.get(sid);
@@ -139,8 +147,10 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
       if (mode === 'recover_reply') {
         return await receiveLateReply(sid, binding, { signal, syncToken, guarded, report, committedImport });
       }
-      if (mode === 'dsh_wins' || mode === 'rebind_fresh') {
-        store.delete(sid);
+      if (policy.rebind) {
+        // A queue may have been parked while this operation waited for the lock.
+        if (canRebind && !canRebind(sid, binding)) return report('stale_confirmation');
+        removeBinding(sid, binding);
         return report('rebound_fresh', { diverged: false });
       }
       if (mode === 'retry_delivery') {
@@ -152,7 +162,9 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
         return report('delivery_cleared');
       }
       if (binding.pendingDelivery) {
-        if (mode === 'peek' || !await recover?.(sid, binding)) {
+        const recovered = mode !== 'peek' && await recover?.(sid, binding);
+        if (!isCurrent()) return report('stale_confirmation');
+        if (!recovered) {
           const pending = binding.pendingDelivery;
           if (mode === 'pull' && binding.chatUrl) {
             // Read-only diagnostic. No unreviewed send can advance a cursor.
@@ -165,7 +177,7 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
         binding = store.get(sid);
       }
       if (!binding?.chatUrl) return report('unbound');
-      const current = () => store.get(sid)?.chatUrl === binding.chatUrl;
+      const current = () => isCurrent() && store.get(sid)?.chatUrl === binding.chatUrl;
       if (mode !== 'auto_pull') progress('checking');
       let page = await readWeb(sid, binding, { mode, signal, target });
       resumedTab = !!page.resumedTab;
@@ -202,7 +214,10 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
       signal?.throwIfAborted();
       if (!current()) return report('unbound');
       if (guarded()) return report('busy');
-      if (binding.reviewedDelivery) {
+      const reconcile = (ledger = binding.syncLedger) => reconcileSyncLedger({ ledger, webTurns: page.turns, dshTurns });
+      let rec = reconcile();
+      const filled = mode !== 'peek' && planToolReplyFill(binding, rec);
+      if (binding.reviewedDelivery || filled) {
         const live = store.get(sid);
         // Activity timestamps may change during the scan or share a millisecond
         // with another write. Check the records we actually intend to use.
@@ -212,13 +227,18 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
         }
         binding = live;
       }
-      observations.set(sid, hashText(JSON.stringify([
+      observation.digest = hashText(JSON.stringify([
         page.turns.map(t => [t.containerId, t.userText, t.assistantText]),
         dshTurns.map(t => [t.userMessageId, t.assistantMessageIds, t.userHash, t.assistantHash]),
-      ])));
+      ]));
       const stale = syncToken !== undefined && syncToken !== token(sid, binding);
-      const reconcile = () => reconcileSyncLedger({ ledger: binding.syncLedger, webTurns: page.turns, dshTurns });
-      let rec = reconcile();
+      if (filled && !stale) {
+        rec = reconcile(filled);
+        if (!rec.blocked && !rec.incomplete) {
+          binding = store.set(sid, { syncLedger: filled });
+          if (!binding) return report('unavailable');
+        }
+      }
       if (mode === 'before_send' && (rec.gap || rec.incomplete || rec.historyEdited)) holdAfterAdmission(sid, binding.chatUrl);
       if (rec.gap || rec.incomplete) return report('incomplete');
       if (rec.historyEdited && mode === 'accept_revision' && !stale) {
@@ -306,7 +326,7 @@ export function createSyncCoordinator({ store, readWeb, readDsh, writeDsh, busy,
       if (error?.code === 'CHAT_ID_MISMATCH') return report('tab_navigated');
       return report('unavailable', { message: error.message || messages.unavailable });
     } finally {
-      if (transient) status(sid, 'restore');
+      if (transient && isCurrent()) status(sid, 'restore');
       locks.delete(sid);
       release();
       // A fresh input that arrived inside the import needs its own preflight.

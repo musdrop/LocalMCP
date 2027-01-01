@@ -1,5 +1,4 @@
-import { extractGeminiChatId } from '../chat-identity.js';
-import { findDeliveryTurn, findRecoverableReply } from './delivery.js';
+import { canTrackReply, findDeliveryTurn, findRecoverableReply } from './delivery.js';
 import { activityId, createInterruptionLog } from './interruption-log.js';
 import { hashText, normalizeForHash } from './messages.js';
 
@@ -30,10 +29,7 @@ export function createDetachedMonitor({ store, readWeb, active, blocked, token, 
   }
 
   function eligible(sid, binding) {
-    const p = binding?.pendingDelivery;
-    return p?.id && p.acknowledged && p.userHash && !p.cancelled && !p.checkpoint
-      && !binding.reviewedDelivery && extractGeminiChatId(binding.chatUrl) && !active(sid)
-      && (p.stoppedWaiting || !hostTurnCancelled?.(sid, binding));
+    return !binding?.reviewedDelivery && !active(sid) && canTrackReply(binding, sid, hostTurnCancelled);
   }
 
   function current(s) {

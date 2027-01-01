@@ -7,6 +7,7 @@ import {
   createGeminiBindingStore, createGeminiCdpLlmAdapter, GEMINI_CDP_PROVIDER_ID, GEMINI_CDP_MODEL_ID,
 } from '../dsh-plugin/gemini-cdp-llm.js';
 import { createWebTurnWriter } from '../dsh-plugin/host/web-turn-writer.js';
+import { createReplyBlocks } from '../dsh-plugin/llm/reply-text.js';
 import { importHost } from './helpers/import-agent.mjs';
 import { commitCompletedDshTurn, reconcileSyncLedger } from '../dsh-plugin/sync/ledger.js';
 import { buildGeminiOutboundPrompt, stripDshPromptWrappers } from '../dsh-plugin/sync/envelope.js';
@@ -16,6 +17,24 @@ const href = 'https://gemini.google.com/app/replyqa';
 const chatId = 'app:replyqa';
 const user = { id: 'human-1', role: 'user', content: [{ type: 'text', text: 'question' }] };
 const testImage = fileURLToPath(new URL('../docs/panel.png', import.meta.url));
+
+test('reply blocks close once and keep their indices through a follow-up and multiple tool calls', () => {
+  const turn = { emittedThoughts: '', pendingToolCalls: [], emittedToolCallIds: new Set() };
+  const blocks = createReplyBlocks(turn);
+  const events = [...blocks.reason('checking'), ...blocks.answer('before'), ...blocks.close()];
+  blocks.reset();
+  events.push(...blocks.answer('after'));
+  turn.pendingToolCalls.push(...['one', 'two'].map(callId => ({ callId, name: 'read', argumentsJson: '{}' })));
+  events.push(...blocks.tools(), ...blocks.close());
+  const started = events.filter(e => e.type === 'block-start');
+  const ended = events.filter(e => e.type === 'block-end');
+  assert.deepEqual(started.map(e => e.index), [0, 1, 2, 3, 4]);
+  assert.deepEqual(ended.map(e => [e.index, e.block.type]), started.map(e => [e.index, e.blockType]));
+  assert.deepEqual(ended.map(e => e.block.text ?? e.block.id), ['checking', 'before', 'after', 'one', 'two']);
+  assert.equal(turn.continuationId, 'one');
+  assert.deepEqual([...turn.emittedToolCallIds], ['one', 'two']);
+  assert.deepEqual(turn.pendingToolCalls, []);
+});
 
 // Only the simulated browser advances the clock. The adapter, delivery journal,
 // first-frame checks and stream continuation are the production code paths.
@@ -264,13 +283,19 @@ test('a late image from a previous request cannot join the new question in the s
 });
 
 test('read_image without a new response node sends once after two idle seconds and anchors both physical questions', async t => {
-  const h = createBrowser(t, [...emptyTools(), ...answer(3)], { tool: readImage });
+  const h = createBrowser(t, [...emptyTools(), ...answer(3)], {
+    tool: readImage, useDeliveryRoutes: true, ensureSessionExposed: () => ({ alias: 'repo' }),
+  });
   const out = await h.run();
   assert.equal(out.reason.kind, 'stop', JSON.stringify(out));
   assert.deepEqual(out.blocks, ['seen']);
   assert.deepEqual(h.state.uploads, [{ at: 2, files: [testImage], queued: 1 }]);
   assert.equal(h.state.sends, 2);
   assert.match(h.state.prompts[1], /<dsh-images source="read_image"/);
+  const routes = h.state.prompts.map(text => text.match(/dsh_session="repo~lmcp~([a-f0-9]{24})"/)?.[1]);
+  assert.ok(routes.every(Boolean));
+  assert.notEqual(routes[0], routes[1]);
+  assert.deepEqual(h.state.prompts.map(text => stripDshPromptWrappers(text)), ['question', '']);
   const { syncLedger, pendingDelivery } = h.store.get(sid);
   assert.equal(pendingDelivery, undefined);
   assert.deepEqual(syncLedger.entries.map(e => [e.containerId, e.webTurnIdx, e.completion]), [['u2', 1, 'tool_only'], ['u3', 2, undefined]]);
@@ -748,16 +773,22 @@ test('native cards stay native, while unreported calls survive Host disposal wit
   assert.equal(chunks.at(-1).reason.kind, 'tool-calls');
   assert.ok(chunks.some(c => c.block?.id === first.echo));
   const second = startBridgeTool(h, 11, { name: 'glob' });
+  const untagged = startBridgeTool(h, 12, { name: 'unattributed', deliveryId: undefined });
   await adapter.disposeActiveTurn(sid);
   const view = () => adapter.getSyncState(sid);
   assert.equal(view().detached.running, 2);
   assert.equal(view().detached.count, 1);
+  assert.equal(view().detached.unverified, 1);
+  assert.doesNotMatch(JSON.stringify(h.store.get(sid)), /unattributed|PRIVATE_INPUT/);
   assert.equal(adapter.consumeReplayResult(second.echo), null);
   await first.end();
   adapter.clearSyncState(sid, { keepMonitor: true });
   assert.equal(view().detached.tool, 'glob');
   await second.end();
   assert.equal(view().detached.running, 0);
+  assert.equal(view().detached.unverified, 1);
+  await untagged.end();
+  assert.equal(view().detached.unverified, 0);
   const calls = adapter.getCdpActivity(sid, { syncToken: view().syncToken }).calls;
   assert.deepEqual(calls.map(c => c.id), [second.meta.callId]);
   assert.equal(calls[0].status, 'success');

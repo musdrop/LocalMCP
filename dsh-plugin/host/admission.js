@@ -1,5 +1,6 @@
 import { GEMINI_CDP_PROVIDER_ID } from '../sync/envelope.js';
 import { hashText } from '../sync/messages.js';
+import { canResumeInput, canSend } from '../sync/policy.js';
 
 const unavailableChecks = new Set(['tab_unresponsive', 'unavailable', 'tab_not_open', 'tab_navigated', 'model_unverified']);
 const isPrompt = m => m?.role === 'user' && (!m.source?.kind || ['user', 'retry'].includes(m.source.kind));
@@ -137,16 +138,6 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     const seq = ++parkSeq;
     for (const id of ids) map.set(id, seq);
   }
-  function clearParkSeq(sid, ids = null) {
-    if (!ids) {
-      parkSeqById.delete(sid);
-      return;
-    }
-    const map = parkSeqById.get(sid);
-    if (!map) return;
-    for (const id of ids) map.delete(id);
-    if (map.size === 0) parkSeqById.delete(sid);
-  }
   function hasNewerPark(sid, ids, since) {
     const map = parkSeqById.get(sid);
     return !!map && ids.some(id => map.get(id) > since);
@@ -166,15 +157,12 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     }
     if (map.size === 0) suppressedBySid.delete(sid);
   }
-  function clearSuppressed(sid, ids = null) {
-    if (!ids) {
-      suppressedBySid.delete(sid);
-      return;
-    }
-    const map = suppressedBySid.get(sid);
+  function clearIds(index, sid, ids) {
+    if (!ids) return index.delete(sid);
+    const map = index.get(sid);
     if (!map) return;
     for (const id of ids) map.delete(id);
-    if (map.size === 0) suppressedBySid.delete(sid);
+    if (map.size === 0) index.delete(sid);
   }
   function isSuppressedEntry(sid, entry) {
     const id = validId(entry?.id);
@@ -184,10 +172,8 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     return sup.parkedAt === (entry.parkedAt ?? null) && sup.parkSeq === parkSeqOf(sid, id);
   }
 
-  function clearWokenIfIds(sid, ids) {
-    const current = woken.get(sid);
-    if (!current || !ids.length) return;
-    if (ids.includes(current.id)) woken.delete(sid);
+  function clearWake(sid, ids) {
+    if (!ids || ids.has(woken.get(sid)?.id)) woken.delete(sid);
   }
   function isAlreadyWoken(sid, agent, id, provider, chatUrl, parkedAt) {
     const current = woken.get(sid);
@@ -203,17 +189,14 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
   function currentChatUrlOf(sid) {
     return normalizeChatUrl(bindingStore.get(sid)?.chatUrl);
   }
-  function matchesHeldProvider(waiting, { strict = false } = {}) {
-    const currentProvider = readAgentProvider(waiting?.agent);
-    if (currentProvider === null) return !strict;
-    return Boolean(currentProvider) && Boolean(waiting?.provider) && currentProvider === waiting.provider;
-  }
   function isHeldActive(sid, waiting) {
     if (!waiting || !waiting.id) return false;
     if (getAgent(sid) !== waiting.agent) return false;
     if (currentChatUrlOf(sid) !== waiting.chatUrl) return false;
     if (isSuppressedEntry(sid, waiting)) return false;
-    return waiting.agent.inbox?.nextTurn?.[0]?.id === waiting.id;
+    if (waiting.agent.inbox?.nextTurn?.[0]?.id !== waiting.id) return false;
+    const provider = readAgentProvider(waiting.agent);
+    return provider === null || (!!provider && provider === waiting.provider);
   }
 
   function parkedList(sid, binding = undefined) {
@@ -235,17 +218,21 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     if (hasConflict) return null;
     return { entry: latest, auto: matches.every((p) => p.auto === true) };
   }
-  function rehydrate(sid, { expectedAgent = null, requireAuto = false, requireIdle = true } = {}) {
-    if (closed || !sid) return null;
-    const agent = getAgent(sid);
-    if (!agent || (expectedAgent && agent !== expectedAgent)) return null;
-    if (requireIdle && agent.status !== 'idle') return null;
+  // Both manual resume and idle sync must resolve the same live queue head.
+  // A restored entry additionally needs proof of the Host's model selection.
+  function waitingInput(sid, agent, manual = false) {
+    if (!agent || agent !== getAgent(sid) || agent.status !== 'idle') return null;
+    const waiting = held.get(sid);
+    if (waiting) {
+      if (isHeldActive(sid, waiting)) return manual || waiting.auto ? waiting : null;
+      held.delete(sid);
+    }
     const headId = validId(agent.inbox?.nextTurn?.[0]?.id);
     if (!headId) return null;
     const matched = findUniqueParkedEntry(sid, headId);
     if (!matched) return null;
     const { entry, auto } = matched;
-    if (requireAuto && !auto) return null;
+    if (!manual && !auto) return null;
     if (isSuppressedEntry(sid, entry)) return null;
     const binding = bindingStore.get(sid);
     if (!binding?.chatUrl && !binding?.pendingDelivery) return null;
@@ -254,10 +241,8 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     if (expectedChatUrl !== bindingChatUrl) return null;
     const expectedProvider = parkedProviderOf(entry);
     const currentProvider = readAgentProvider(agent);
-    // Rebuilding held from durable state must verify the real DSH model selection.
     if (!expectedProvider || !currentProvider || currentProvider !== expectedProvider) return null;
     const parkedAt = entry.parkedAt ?? null;
-    if (isAlreadyWoken(sid, agent, headId, expectedProvider, expectedChatUrl, parkedAt)) return null;
     return {
       agent,
       id: headId,
@@ -277,47 +262,29 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     // The host can dequeue immediately after splice. Never expose an unguarded
     // input if the durable target cannot be written.
     if (!bindingStore.set(sid, { parkedInputs: list })) throw new Error('无法保存待发消息的目标，未加入队列。');
-    const idList = [...incomingIds];
-    recordParkSeq(sid, idList);
-    clearSuppressed(sid, idList);
-    clearWokenIfIds(sid, idList);
+    recordParkSeq(sid, [...incomingIds]);
+    clearIds(suppressedBySid, sid, incomingIds);
+    clearWake(sid, incomingIds);
   }
   function clearParked(sid, ids = null) {
     const current = parkedList(sid);
-    if (current.length === 0) {
-      if (!ids) {
-        clearParkSeq(sid, null);
-        clearSuppressed(sid, null);
-        woken.delete(sid);
-      } else {
-        const cleanIds = ids.filter(validId);
-        clearParkSeq(sid, cleanIds);
-        clearSuppressed(sid, cleanIds);
-        clearWokenIfIds(sid, cleanIds);
-      }
-      return;
-    }
     const drop = Array.isArray(ids) ? new Set(ids.filter(validId)) : null;
     if (drop && drop.size === 0) return;
-    const droppedEntries = drop ? current.filter((x) => drop.has(x.id)) : current;
     const next = drop ? current.filter((x) => !drop.has(x.id)) : [];
-    if (next.length === current.length) return;
+    if (current.length && next.length === current.length) return;
     try {
-      const saved = bindingStore.set(sid, { parkedInputs: next.length ? next : undefined });
-      if (!saved) throw new Error('无法更新待发消息状态。');
-      const droppedIds = drop ? [...drop] : null;
-      clearParkSeq(sid, droppedIds);
-      clearSuppressed(sid, droppedIds);
-      if (!drop) woken.delete(sid);
-      else clearWokenIfIds(sid, droppedIds);
+      if (current.length && !bindingStore.set(sid, { parkedInputs: next.length ? next : undefined })) {
+        throw new Error('无法更新待发消息状态。');
+      }
+      clearIds(parkSeqById, sid, drop);
+      clearIds(suppressedBySid, sid, drop);
     } catch (e) {
       // Suppress wake/rehydrate for entries that failed cleanup so retries never
       // wake them repeatedly, while leaving durable target guards for admit().
-      suppressEntries(sid, droppedEntries);
-      if (!drop) woken.delete(sid);
-      else clearWokenIfIds(sid, [...drop]);
+      suppressEntries(sid, drop ? current.filter(x => drop.has(x.id)) : current);
       logger?.warn?.(`[gemini] ${sid}: parked input cleanup failed: ${e.message}`);
     }
+    clearWake(sid, drop);
   }
   function findParkedState(sid, messageIds, targetProvider, bindingChatUrl) {
     if (messageIds.length === 0) return { matchedIds: [], conflict: null };
@@ -330,21 +297,10 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
   }
   function clearMatchedHeld(sid, agent, targetProvider, bindingChatUrl, admittedIds) {
     if (admittedIds.length === 0) return;
-    const currentHeld = held.get(sid);
-    if (currentHeld && currentHeld.id
-      && currentHeld.agent === agent
-      && currentHeld.provider === targetProvider
-      && currentHeld.chatUrl === bindingChatUrl
-      && admittedIds.includes(currentHeld.id)) {
-      held.delete(sid);
-    }
-    const currentWoken = woken.get(sid);
-    if (currentWoken && currentWoken.id
-      && currentWoken.agent === agent
-      && currentWoken.provider === targetProvider
-      && currentWoken.chatUrl === bindingChatUrl
-      && admittedIds.includes(currentWoken.id)) {
-      woken.delete(sid);
+    for (const index of [held, woken]) {
+      const current = index.get(sid);
+      if (current?.agent === agent && current.provider === targetProvider
+        && current.chatUrl === bindingChatUrl && admittedIds.includes(current.id)) index.delete(sid);
     }
   }
 
@@ -428,6 +384,18 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     const gemini = targetProvider === GEMINI_CDP_PROVIDER_ID;
     const gen = generationOf(sid);
     const parkSnap = parkSeq;
+    function checkTarget() {
+      signal?.throwIfAborted();
+      if (closed || generationOf(sid) !== gen || getAgent(sid) !== agent || currentChatUrlOf(sid) !== bindingChatUrl) {
+        throw new Error('会话绑定在检查期间发生变化，输入未发送。');
+      }
+    }
+    function accept(ids) {
+      if (!ids.length) return true;
+      clearMatchedHeld(sid, agent, targetProvider, bindingChatUrl, ids);
+      clearParked(sid, ids);
+      return true;
+    }
     signal?.throwIfAborted();
 
     // Check parked target/binding protection before any execution (including steering steps
@@ -444,10 +412,7 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
       if (claimedRetry) throw new Error('这条消息还在等待确认，请在队列中核对后再发送。');
       if (binding?.pendingDelivery?.checkpoint) {
         await adapter.confirmSessionDelivery(sid);
-        signal?.throwIfAborted();
-        if (closed || generationOf(sid) !== gen || getAgent(sid) !== agent || currentChatUrlOf(sid) !== bindingChatUrl) {
-          throw new Error('会话绑定在检查期间发生变化，输入未发送。');
-        }
+        checkTarget();
       }
       const afterStepParked = findParkedState(sid, messageIds, targetProvider, bindingChatUrl);
       if (afterStepParked.conflict) {
@@ -456,19 +421,11 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
       if (hasNewerPark(sid, messageIds, parkSnap)) {
         throw new Error('会话状态在检查期间发生变化，输入未发送。');
       }
-      if (afterStepParked.matchedIds.length > 0) {
-        clearMatchedHeld(sid, agent, targetProvider, bindingChatUrl, afterStepParked.matchedIds);
-        clearParked(sid, afterStepParked.matchedIds);
-      }
-      return true;
+      return accept(afterStepParked.matchedIds);
     }
 
     if (!binding?.chatUrl && !binding?.pendingDelivery) {
-      if (initialParked.matchedIds.length > 0) {
-        clearMatchedHeld(sid, agent, targetProvider, bindingChatUrl, initialParked.matchedIds);
-        clearParked(sid, initialParked.matchedIds);
-      }
-      return true;
+      return accept(initialParked.matchedIds);
     }
     signal?.throwIfAborted();
     const retry = claimedRetry || (messages.some(isPrompt) && retries.some(p =>
@@ -478,11 +435,8 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     // picker. Keep the original messages visible for review in the Host queue.
     let result = retry && multiple() ? { status: 'review_inputs' }
       : await adapter.syncSessionFromWeb(sid, { mode: gemini ? 'preflight' : 'peek', signal });
-    if (gemini && verifySelection && ['in_sync', 'dsh_ahead'].includes(result.status)) {
-      signal?.throwIfAborted();
-      if (closed || generationOf(sid) !== gen || getAgent(sid) !== agent || currentChatUrlOf(sid) !== bindingChatUrl) {
-        throw new Error('会话绑定在检查期间发生变化，输入未发送。');
-      }
+    if (gemini && verifySelection && canSend(result)) {
+      checkTarget();
       if ((retry || result.resumedTab) && multiple()) result = { status: 'review_inputs' };
       else {
         const checked = await verifySelection();
@@ -490,10 +444,7 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
         else if (checked?.resumedTab) result = { ...result, resumedTab: true };
       }
     }
-    signal?.throwIfAborted();
-    if (closed || generationOf(sid) !== gen || getAgent(sid) !== agent || currentChatUrlOf(sid) !== bindingChatUrl) {
-      throw new Error('会话绑定在检查期间发生变化，输入未发送。');
-    }
+    checkTarget();
     const afterParked = findParkedState(sid, messageIds, targetProvider, bindingChatUrl);
     if (afterParked.conflict) {
       throw new Error(formatMismatchError(afterParked.conflict, targetProvider, bindingChatUrl));
@@ -503,13 +454,11 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
 
     // Local work on a different model must remain possible while Chrome is offline.
     // Its next exchange will be classified as DSH-only, not acknowledged as sent.
-    if (result.status === 'in_sync' || result.status === 'dsh_ahead' || (!gemini && result.status !== 'web_ahead')) {
+    if (gemini ? canSend(result) : result.status !== 'web_ahead') {
       if (reParkedConcurrently) {
         throw new Error('会话状态在检查期间发生变化，输入未发送。');
       }
-      clearMatchedHeld(sid, agent, targetProvider, bindingChatUrl, messageIds);
-      clearParked(sid, messageIds);
-      return true;
+      return accept(messageIds);
     }
     if (reParkedConcurrently) {
       return false;
@@ -566,24 +515,13 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     // Both idle imports and panel/background sync can encounter a stalled
     // tab after the original input was parked for an unrelated reason.
     protectWaitingInputs(sid, result);
-    if (closed || !sid || !result?.ok || result.hasDraft || !['pulled', 'in_sync', 'dsh_ahead'].includes(result.status)) return;
+    if (closed || !sid || !canResumeInput(result)) return;
     const review = retryQueue(sid);
     if (retryToken || review.retryQueueCount) {
       if (!manual || !retryToken || retryToken !== review.retryQueueToken) return false;
     }
-    let waiting = held.get(sid);
-    if (waiting) {
-      if (!isHeldActive(sid, waiting) || !matchesHeldProvider(waiting, { strict: false })) {
-        if (held.get(sid) === waiting) held.delete(sid);
-        waiting = null;
-      } else if ((!manual && !waiting.auto) || waiting.agent.status !== 'idle') {
-        return;
-      }
-    }
-    if (!waiting) {
-      waiting = rehydrate(sid, { requireAuto: !manual, requireIdle: true });
-    }
-    if (!waiting || (!manual && !waiting.auto) || waiting.agent.status !== 'idle') return;
+    const waiting = waitingInput(sid, getAgent(sid), manual);
+    if (!waiting) return;
     if (isAlreadyWoken(sid, waiting.agent, waiting.id, waiting.provider, waiting.chatUrl, waiting.parkedAt)) {
       if (held.get(sid) === waiting) held.delete(sid);
       return;
@@ -607,7 +545,7 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
       return true;
     } catch (error) {
       if (woken.get(sid) === wakeToken) woken.delete(sid);
-      if (!closed && generationOf(sid) === gen && !held.has(sid) && isHeldActive(sid, waiting) && matchesHeldProvider(waiting, { strict: false })) {
+      if (!closed && generationOf(sid) === gen && !held.has(sid) && isHeldActive(sid, waiting)) {
         held.set(sid, waiting);
       }
       throw error;
@@ -620,24 +558,9 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
     // A check during generation can mark a next-step input for review. Move
     // it only after the host has finished its active step and returned claims.
     if (agent.status === 'idle' && getAgent(sid) === agent) showReviewedInputs(sid, agent);
-    let waiting = held.get(sid);
-    if (waiting) {
-      if (waiting.agent !== agent) {
-        if (getAgent(sid) === waiting.agent) return;
-        // Superseded agent instance: drop stale held entry so a resumed agent can rehydrate.
-        held.delete(sid);
-        waiting = null;
-      } else if (!isHeldActive(sid, waiting) || !matchesHeldProvider(waiting, { strict: false })) {
-        if (held.get(sid) === waiting) held.delete(sid);
-        waiting = null;
-      }
-    }
-    if (!waiting) {
-      waiting = rehydrate(sid, { expectedAgent: agent, requireAuto: true, requireIdle: true });
-      if (!waiting) return;
-      held.set(sid, waiting);
-    }
-    if (!waiting.auto || waiting.running || waiting.agent !== agent || agent.status !== 'idle') return;
+    const waiting = waitingInput(sid, agent);
+    if (!waiting || waiting.running || isAlreadyWoken(sid, agent, waiting.id, waiting.provider, waiting.chatUrl, waiting.parkedAt)) return;
+    held.set(sid, waiting);
     const gen = generationOf(sid);
     waiting.running = true;
     try {
@@ -658,13 +581,8 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
   function detach(sid, agent) {
     if (!sid) return;
     const currentAgent = getAgent(sid);
-    const waiting = held.get(sid);
-    if (waiting && (!agent || waiting.agent === agent)) {
-      held.delete(sid);
-    }
-    const lastWoken = woken.get(sid);
-    if (lastWoken && (!agent || lastWoken.agent === agent)) {
-      woken.delete(sid);
+    for (const index of [held, woken]) {
+      if (!agent || index.get(sid)?.agent === agent) index.delete(sid);
     }
     // Only invalidate in-flight checks when detaching the current agent (or when
     // none remains). A delayed agent/disposed for a replaced instance must not
@@ -678,6 +596,11 @@ export function createAdmissionGate({ bindingStore, adapter, getAgent, logger })
   }
   return {
     admit, idle, resume, queued, retryQueue, protectWaitingInputs, detach,
+    track(sid) {
+      const generation = generationOf(sid);
+      const agent = getAgent(sid);
+      return () => !closed && generationOf(sid) === generation && getAgent(sid) === agent;
+    },
     clear: (sid) => {
       if (!sid) return;
       bumpGeneration(sid);

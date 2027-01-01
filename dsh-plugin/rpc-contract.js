@@ -34,24 +34,6 @@ function checkOptionalNumber(obj, key, method) {
 }
 
 const REQUEST_VALIDATORS = {
-  exposeSession(v) {
-    checkOptionalString(v, 'sessionId', 'exposeSession');
-    checkOptionalBoolean(v, 'makeDefault', 'exposeSession');
-    checkOptionalString(v, 'alias', 'exposeSession');
-  },
-  removeSession(v) {
-    checkOptionalString(v, 'sessionId', 'removeSession');
-  },
-  setDefaultSession(v) {
-    checkOptionalString(v, 'sessionId', 'setDefaultSession');
-  },
-  renameSessionAlias(v) {
-    checkOptionalString(v, 'sessionId', 'renameSessionAlias');
-    checkOptionalString(v, 'alias', 'renameSessionAlias');
-  },
-  bindSession(v) {
-    checkOptionalString(v, 'sessionId', 'bindSession');
-  },
   refreshCdpModels(v) {
     checkOptionalString(v, 'sessionId', 'refreshCdpModels');
   },
@@ -124,13 +106,6 @@ function makeUnary(method, hasRequest = false) {
 export const BRIDGE_RPC_METHODS = [
   ['getState', false],
   ['getToken', false],
-  ['exposeSession', true],
-  ['removeSession', true],
-  ['setDefaultSession', true],
-  ['renameSessionAlias', true],
-  ['clearExposed', false],
-  ['bindSession', true],
-  ['unbind', false],
   ['rotateToken', false],
   ['clearRecentCalls', false],
   ['launchCdpBrowser', false],

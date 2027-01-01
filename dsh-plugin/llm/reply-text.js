@@ -1,3 +1,5 @@
+import { computeStreamingTextDelta } from './router.js';
+
 // Recognize an already closed introductory paragraph even if its inline
 // formatting appeared on a later render. Do not normalize the answer itself.
 function plainIntro(text) {
@@ -47,4 +49,76 @@ export function createReplyText(closed = '') {
     },
     get text() { return current; },
   };
+}
+
+// One DSH step may span several physical sends. Block indices keep growing
+// across a follow-up, while the text cursor starts over for the new answer.
+export function createReplyBlocks(turn) {
+  let next = 0;
+  let reasoningIndex = null;
+  let thoughts = '';
+  let textIndex = null;
+  let reply = createReplyText(turn.lastText);
+
+  function* closeReasoning() {
+    if (reasoningIndex === null) return;
+    const index = reasoningIndex;
+    reasoningIndex = null;
+    yield { type: 'block-end', index, block: { type: 'reasoning', text: thoughts } };
+    thoughts = '';
+  }
+
+  function* close() {
+    yield* closeReasoning();
+    if (textIndex === null) return;
+    const { delta, text } = reply.finish();
+    const index = textIndex;
+    textIndex = null;
+    if (delta) yield { type: 'text-delta', index, text: delta };
+    yield { type: 'block-end', index, block: { type: 'text', text } };
+  }
+
+  function* reason(snapshot) {
+    const delta = computeStreamingTextDelta(turn.emittedThoughts, snapshot);
+    if (delta) {
+      if (reasoningIndex === null) {
+        reasoningIndex = next++;
+        yield { type: 'block-start', index: reasoningIndex, blockType: 'reasoning' };
+      }
+      turn.emittedThoughts += delta;
+      thoughts += delta;
+      yield { type: 'reasoning-delta', index: reasoningIndex, text: delta };
+    }
+    turn.lastThoughts = snapshot;
+  }
+
+  function* answer(snapshot) {
+    turn.awaitingPostToolText = false;
+    turn.lastText = snapshot;
+    const delta = reply.observe(snapshot);
+    if (!delta) return;
+    yield* closeReasoning();
+    if (textIndex === null) {
+      textIndex = next++;
+      yield { type: 'block-start', index: textIndex, blockType: 'text' };
+    }
+    yield { type: 'text-delta', index: textIndex, text: delta };
+  }
+
+  function* tools() {
+    yield* close();
+    const batch = turn.pendingToolCalls.splice(0);
+    turn.hadToolCalls = turn.awaitingPostToolText = true;
+    for (const { callId: id, name, argumentsJson } of batch) {
+      turn.emittedToolCallIds.add(id);
+      if (turn.bridgeCalls?.get(id)?.finishedAt) turn.bridgeCalls.delete(id);
+      const index = next++;
+      yield { type: 'block-start', index, blockType: 'tool-call' };
+      yield { type: 'tool-call-delta', index, id, name, argumentsDelta: argumentsJson };
+      yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: argumentsJson } };
+    }
+    turn.continuationId = batch[0].callId;
+  }
+  return { reason, answer, tools, close, reset() { reply = createReplyText(); },
+    get textOpen() { return textIndex !== null; }, get text() { return reply.text; } };
 }

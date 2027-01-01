@@ -26,6 +26,16 @@ const msg = (id, role, content, source = undefined, extra = {}) => ({
   ...extra,
 });
 
+test('the full binding explains routing once and later submissions carry just the current tool selector', () => {
+  const options = { messages: [msg('u', 'user', 'continue')], sessionAlias: 'repo', sessionId: 'session' };
+  const first = buildGeminiOutboundPrompt({ ...options, toolRoute: 'a'.repeat(24) }).promptText;
+  assert.match(first, /严禁跨会话。.*dsh_session="repo~lmcp~a{24}".*旧值/);
+  const next = buildGeminiOutboundPrompt({ ...options, toolRoute: 'b'.repeat(24),
+    binding: { chatUrl: 'https://gemini.google.com/app/fixture' } }).promptText;
+  assert.match(next, /^<dsh-bind>本轮工具必传 dsh_session="repo~lmcp~b{24}"<\/dsh-bind>\n\ncontinue$/);
+  for (const text of [first, next]) assert.equal(stripDshPromptWrappers(text), 'continue');
+});
+
 test('classifyMessageOrigin follows DSH 0.4 MessageSourceMap & ContextForm contract', () => {
   // Explicit human user message (even if literal text looks like a <system-reminder>)
   const pastedReminder = classifyMessageOrigin(

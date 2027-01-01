@@ -4506,3 +4506,193 @@ test('conversation.chat.turnTail matches by seq, stays collapsed without extra g
   dockRoot.unmount();
   h.dispose();
 });
+
+test('Client architecture cleanup: 12 active RPC methods only and dead manual-session locale keys removed', async () => {
+  const clientSrc = fs.readFileSync(CLIENT_JS_PATH, 'utf8');
+  const match = clientSrc.match(/const BRIDGE_RPC_METHODS = (\[[\s\S]*?\]);/);
+  assert.ok(match);
+  const clientMethods = JSON.parse(JSON.stringify(vm.runInNewContext(`(${match[1]})`, {})));
+  assert.deepEqual(clientMethods, [
+    ['getState', false],
+    ['getToken', false],
+    ['rotateToken', false],
+    ['clearRecentCalls', false],
+    ['launchCdpBrowser', false],
+    ['refreshCdpModels', true],
+    ['focusCdpTab', true],
+    ['unbindCdpSession', true],
+    ['setAuxRouting', true],
+    ['syncCdpSession', true],
+    ['getCdpActivity', true],
+    ['updateSettings', true],
+  ]);
+  const methodNames = new Set(clientMethods.map(([name]) => name));
+  for (const removed of [
+    'exposeSession',
+    'removeSession',
+    'setDefaultSession',
+    'renameSessionAlias',
+    'clearExposed',
+    'bindSession',
+    'unbind',
+  ]) {
+    assert.equal(methodNames.has(removed), false, `deprecated RPC ${removed} must not remain in client.js`);
+  }
+
+  const h = createHarness({ lang: 'en', initialState: makeBaseState('s-clean') });
+  for (const deadKey of [
+    'clearAll',
+    'confirmClear',
+    'exposeCurrentSession',
+    'exposedCurrentNotice',
+    'setAsDefault',
+    'setDefaultNotice',
+    'remove',
+    'removeNotice',
+    'clearExposedNotice',
+  ]) {
+    assert.equal(Object.hasOwn(h.registeredDicts.zh, deadKey), false, `zh dead key ${deadKey} should be removed`);
+    assert.equal(Object.hasOwn(h.registeredDicts.en, deadKey), false, `en dead key ${deadKey} should be removed`);
+  }
+  assert.deepEqual(Object.keys(h.registeredDicts.zh).sort(), Object.keys(h.registeredDicts.en).sort());
+  h.dispose();
+});
+
+test('Shared Header and Dock summary status priority preserves exact scoping and ordering', async () => {
+  const sid = 'sess-status-parity';
+  const cases = [
+    {
+      name: 'unavailable beats detached and login',
+      binding: {
+        syncStatus: 'unavailable',
+        detached: { phase: 'working', runningTools: 1 },
+        responseWait: { id: 'w1', stage: 'waiting', startedAt: Date.now() - 1000 },
+      },
+      extraState: { browserStatus: 'needs_login', activeTurnSessionIds: [sid] },
+      headerDot: 'lmcp-header-dot err',
+      dockDot: 'lmcp-dot err',
+      headerRe: /Web chat unavailable/,
+      dockRe: /Web chat unavailable/,
+    },
+    {
+      name: 'detached beats attention and wait',
+      binding: {
+        syncStatus: 'diverged',
+        detached: { phase: 'stalled' },
+        responseWait: { id: 'w2', stage: 'generating', startedAt: Date.now() - 1000 },
+      },
+      extraState: { browserStatus: 'needs_login' },
+      headerDot: 'lmcp-header-dot warn',
+      dockDot: 'lmcp-dot warn',
+      headerRe: /Web stalled/,
+      dockRe: /Demo Chat/,
+    },
+    {
+      name: 'browserBusyHere beats needs_login in Dock while Header scopes login to Gemini model',
+      binding: { syncStatus: 'in_sync' },
+      extraState: { browserStatus: 'needs_login', activeTurnSessionIds: [sid] },
+      headerDot: 'lmcp-header-dot warn',
+      dockDot: 'lmcp-dot pulse',
+      headerRe: /Waiting for Gemini sign-in/,
+      dockRe: /Generating on web/,
+    },
+    {
+      name: 'non-Gemini model skips Header login dot while keeping native linked text when connected',
+      binding: { syncStatus: 'in_sync' },
+      extraState: { browserStatus: 'needs_login' },
+      provider: 'other-provider',
+      headerDot: 'lmcp-header-dot',
+      dockDot: 'lmcp-dot warn',
+      headerRe: /Web chat still linked/,
+      dockRe: /Sign in to Google \/ Gemini/,
+    },
+  ];
+
+  for (const tc of cases) {
+    const base = makeBaseState(sid, tc.binding);
+    base.cdp.browserStatus = tc.extraState.browserStatus || base.cdp.browserStatus;
+    if (tc.extraState.activeTurnSessionIds) {
+      base.cdp.browserInfo = { ...(base.cdp.browserInfo || {}), activeTurnSessionIds: tc.extraState.activeTurnSessionIds };
+    }
+    const h = createHarness({ lang: 'en', initialState: base });
+    const provider = tc.provider || 'gemini-web-cdp';
+    const props = makeSlotProps(sid, provider);
+    const { Comp: HeaderComp } = h.registeredSlots.get('conversation.session.header.utilities');
+    const { Comp: DockComp } = h.registeredSlots.get('conversation.input.dock');
+    const headerRoot = h.createRoot(HeaderComp);
+    const dockRoot = h.createRoot(DockComp);
+    headerRoot.render(props);
+    dockRoot.render(props);
+    await h.flushMicrotasks();
+    headerRoot.rerender();
+    dockRoot.rerender();
+
+    if (!h.getDockOpenStorage(sid)) {
+      getHeaderButton(headerRoot).props.onClick();
+      headerRoot.rerender();
+      dockRoot.rerender();
+    }
+
+    const headerBtn = getHeaderButton(headerRoot);
+    const headerDot = collectNodes(headerBtn).find((n) => n.props?.className?.startsWith('lmcp-header-dot'));
+    assert.equal(headerDot?.props.className, tc.headerDot, tc.name);
+    assert.match(headerBtn.props['aria-label'], tc.headerRe, tc.name);
+
+    const dockSummary = collectNodes(dockRoot.getTree()).find((n) => n.props?.className?.includes('lmcp-dock-bar'));
+    const dockDot = collectNodes(dockSummary).find((n) => n.props?.className?.startsWith('lmcp-dot'));
+    assert.equal(dockDot?.props.className, tc.dockDot, tc.name);
+    assert.match(textOf(dockSummary), tc.dockRe, tc.name);
+
+    headerRoot.unmount();
+    dockRoot.unmount();
+    h.dispose();
+  }
+});
+
+test('useDockSyncCommands ignores stale reply_preview responses after switching sessions', async () => {
+  const sidA = 'sess-race-a';
+  const sidB = 'sess-race-b';
+  let resolveSync;
+  const state = makeBaseState(sidA, {
+    syncStatus: 'delivery_unknown',
+    syncToken: 'tok-a',
+    canRecoverReply: true,
+  });
+  state.cdp.bindings[sidB] = {
+    chatUrl: 'https://gemini.google.com/app/chat-b',
+    title: 'Other Chat',
+    alias: 'chat-b',
+    syncStatus: 'in_sync',
+    syncToken: 'tok-b',
+    webTurnCount: 1,
+  };
+  const h = createHarness({
+    lang: 'en',
+    initialState: state,
+    syncHandler: () => new Promise((resolve) => { resolveSync = resolve; }),
+  });
+  const { dockRoot, headerRoot, props } = await mountDock(h, sidA, { expanded: true });
+
+  findButtons(dockRoot.getTree(), 'Recover reply')[0].props.onClick();
+  assert.ok(resolveSync, 'syncCdpSession should be in flight');
+
+  // Switch to session B before session A's reply_preview resolves
+  const propsB = { ...props, sessionId: sidB };
+  dockRoot.render(propsB);
+  await h.flushMicrotasks();
+  dockRoot.rerender();
+
+  resolveSync({
+    ...state,
+    cdpAction: { kind: 'sync', ok: true, mode: 'recover_reply', status: 'reply_preview', replyText: 'STALE_REPLY_FROM_A' },
+  });
+  await h.flushMicrotasks();
+  dockRoot.rerender();
+
+  assert.doesNotMatch(textOf(dockRoot.getTree()), /STALE_REPLY_FROM_A/);
+  assert.equal(collectNodes(dockRoot.getTree()).some((n) => n.props?.className === 'lmcp-reply-preview'), false);
+
+  headerRoot.unmount();
+  dockRoot.unmount();
+  h.dispose();
+});

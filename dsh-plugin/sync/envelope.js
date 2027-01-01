@@ -162,20 +162,21 @@ function itemContentHash(it) {
 // follow-up. Never deduplicate human turns, attachments or distinct notices
 // by prose. Only the latest explicitly identified clock snapshot is useful.
 function compactRuntimeItems(items, later = []) {
-  const seen = new Map();
+  const seen = new Set();
   let clockSeen = false;
   const keep = it => {
     if (!it || isHumanSteeringItem(it) || it.role === 'assistant' || it.role === 'tool'
       || it.files?.length || it.images?.length || it.isCompactionCheckpoint) return true;
-    if (it.isPassive && it.sourceKind === 'time-context' && it.sourceForm === 'snapshot') {
+    if (it.isPassive && it.sourceKind === 'time-context' && (!it.sourceForm || it.sourceForm === 'snapshot')) {
       if (clockSeen) return false;
       clockSeen = true;
     }
-    if (!it.id || it.sourceKind === 'system-prompt') return true;
-    const prev = seen.get(it.id);
-    if (prev && prev.role === it.role && (prev.sourceKind || '') === (it.sourceKind || '')
-      && (prev.plainText ?? prev.text) === (it.plainText ?? it.text)) return false;
-    seen.set(it.id, it);
+    const id = typeof it.id === 'string' ? it.id.trim() : '';
+    if (!id || it.sourceKind === 'system-prompt') return true;
+    const text = String(it.plainText ?? it.text ?? '').trim();
+    const key = JSON.stringify([id, it.role, it.sourceKind || '', text]);
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   };
   for (const item of later) keep(item);
@@ -370,6 +371,12 @@ export function formatImageDeliveryManifest(images = [], {
   ].join('\n');
 }
 
+// Only use this on a prompt already matched to the full submitted hash.
+export function hasUploadedToolImages(text, attachmentCount) {
+  const manifest = /<dsh-images source="read_image" count="([1-9]\d*)" delivery="cdp-native-upload" non_user="true">/.exec(text);
+  return !!manifest && Number.isInteger(attachmentCount) && attachmentCount >= Number(manifest[1]);
+}
+
 function toInjectionItem(t) {
   const isHuman = Boolean(t.isHumanUser);
   const kind = isHuman
@@ -388,6 +395,7 @@ function toInjectionItem(t) {
     hash: t.contentHash || hashText(normalizeForHash(t.plainText || t.text)),
     isHumanUser: isHuman,
     isPassive: Boolean(t.isPassive),
+    ...(t.isCompactionCheckpoint && { isCompactionCheckpoint: true }),
   };
 }
 
@@ -432,7 +440,11 @@ function isPreviousUserAlreadySynced(lastUserTurn, lastAssistantTurn, confirmedS
 // Scope a bridge call to one physical submission. Keep the routing hint in
 // the protocol wrapper so it never becomes part of an imported user question.
 export function toolRouteHint(alias, route) {
-  return `本轮本机工具必传 dsh_session="${escapeAttr(alias)}~lmcp~${route}"，勿沿用之前的值。`;
+  return `本轮工具必传 dsh_session="${escapeAttr(alias)}~lmcp~${route}"`;
+}
+
+export function formatToolBinding(alias, route) {
+  return `<dsh-bind>${toolRouteHint(alias, route)}</dsh-bind>`;
 }
 
 export function buildGeminiOutboundPrompt({
@@ -475,15 +487,12 @@ export function buildGeminiOutboundPrompt({
   );
 
   // Classify post-assistant messages (skip system prompt messages folded into system slot)
-  const postAssistantTurns = lastAssistantIdx >= 0
-    ? turns.slice(lastAssistantIdx + 1).filter(
-        (t) => !(t.role === 'system' && effectiveSystem.consumedRawIndices.has(t.rawIndex)),
-      )
-    : [];
+  const isInjection = t => t.role === 'developer' || (t.role === 'user' && !t.isHumanUser)
+    || (t.role === 'system' && !effectiveSystem.consumedRawIndices.has(t.rawIndex));
+  const isActiveInjection = t => !t.isPassive && isInjection(t);
+  const postAssistantTurns = lastAssistantIdx >= 0 ? turns.slice(lastAssistantIdx + 1) : [];
   const postAssistantHumanUsers = postAssistantTurns.filter((t) => t.role === 'user' && t.isHumanUser);
-  const postAssistantInjections = postAssistantTurns.filter(
-    (t) => (t.role === 'developer' || t.role === 'system' || (t.role === 'user' && !t.isHumanUser)),
-  );
+  const postAssistantInjections = postAssistantTurns.filter(isInjection);
   const normalizedQueued = filterUnconfirmedInjections(
     (Array.isArray(queuedPassiveInjections) ? queuedPassiveInjections : []).filter((it) => it && (it.text || it.plainText)),
   );
@@ -525,12 +534,7 @@ export function buildGeminiOutboundPrompt({
 
     if (unconfirmedUsers.length === 0) {
       const lastConfirmedIdx = turns.indexOf(candidateUsers[candidateUsers.length - 1]);
-      const trailingActive = turns.slice(lastConfirmedIdx + 1).filter((t) => {
-        if (t.role === 'system' && effectiveSystem.consumedRawIndices.has(t.rawIndex)) return false;
-        if (t.role === 'developer' || t.role === 'system') return !t.isPassive;
-        if (t.role === 'user' && !t.isHumanUser) return !t.isPassive;
-        return false;
-      });
+      const trailingActive = turns.slice(lastConfirmedIdx + 1).filter(isActiveInjection);
       const basePrior = turns.slice(0, lastConfirmedIdx + 1);
       const unconfirmedTrailing = filterUnconfirmedInjections(trailingActive.map(toInjectionItem));
       if (unconfirmedTrailing.length > 0 || normalizedQueued.length > 0) {
@@ -547,17 +551,7 @@ export function buildGeminiOutboundPrompt({
       priorTurns = turns.slice(0, firstTargetIdx);
 
       // Preserve unconfirmed active runtime notices / developer messages that arrived between or after target user message(s)
-      const betweenAndAfter = turns
-        .slice(firstTargetIdx + 1)
-        .filter((t) => {
-          if (unconfirmedUsers.includes(t)) return false;
-          if (t.role === 'system' && effectiveSystem.consumedRawIndices.has(t.rawIndex)) return false;
-          if (t.role === 'developer' || t.role === 'system') return !t.isPassive;
-          // Keep active notices (subagent-settled, agent-message, skill-invocation, etc.);
-          // do NOT pollute the user turn with trailing passive time-context snapshots.
-          if (t.role === 'user' && !t.isHumanUser) return !t.isPassive;
-          return false;
-        });
+      const betweenAndAfter = turns.slice(firstTargetIdx + 1).filter(isActiveInjection);
       trailingInjections = filterUnconfirmedInjections(betweenAndAfter.map(toInjectionItem));
     }
   } else if (postAssistantInjections.length > 0 || (lastAssistantIdx >= 0 && normalizedQueued.length > 0)) {
@@ -605,22 +599,21 @@ export function buildGeminiOutboundPrompt({
     if (cleanMention) mentionName = cleanMention;
   }
   // A fork may have removed the original protocol and isolation rules.
-  if (resetSystem && (sessionAlias || sessionId)) {
-    const targetSession = sessionAlias || sessionId;
-    const attrs = [`session="${escapeAttr(targetSession)}"`];
-    if (sessionId && sessionId !== targetSession) attrs.push(`session_id="${escapeAttr(sessionId)}"`);
+  if (resetSystem && targetAlias) {
+    const attrs = [`session="${escapeAttr(targetAlias)}"`];
+    if (sessionId && sessionId !== targetAlias) attrs.push(`session_id="${escapeAttr(sessionId)}"`);
     if (sessionMeta && sessionMeta.cwd) attrs.push(`cwd="${escapeAttr(sessionMeta.cwd)}"`);
     if (sessionMeta && sessionMeta.remoteHost) attrs.push(`remote_host="${escapeAttr(sessionMeta.remoteHost)}"`);
     bindingSection = [
       `<dsh-bind ${attrs.join(' ')}>`,
-      toolRoute ? `严禁跨会话。${toolRouteHint(targetSession, toolRoute)}`
-        : `严禁跨会话。本机工具必传 dsh_session="${escapeAttr(targetSession)}"。`,
+      toolRoute ? `严禁跨会话。${toolRouteHint(targetAlias, toolRoute)}，勿沿用旧值。`
+        : `严禁跨会话。本机工具必传 dsh_session="${escapeAttr(targetAlias)}"。`,
       'dsh-system 的 full 替换全部，patch 仅增改 set 或删除 remove，continue 按 ref 和 part 补齐 gap。',
       'history 是历史，notice 是运行通知，passive 仅供参考，steer 是用户补充。',
       '</dsh-bind>',
     ].join('\n');
   } else if (toolRoute && targetAlias) {
-    bindingSection = `<dsh-bind>${toolRouteHint(targetAlias, toolRoute)}</dsh-bind>`;
+    bindingSection = formatToolBinding(targetAlias, toolRoute);
   }
 
   const systemMode = systemPlan.strategy === 'delta' ? 'patch' : 'full';

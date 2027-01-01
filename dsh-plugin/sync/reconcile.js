@@ -5,14 +5,13 @@
 //   3. Origin-aware wrapper stripping (never blindly strips unconfirmed native web content)
 //   4. Contiguous confirmation (stops at gaps, history edits/forks, and incomplete half-turns)
 
-import { hashText, normalizeForHash, stripDshPromptWrappers } from './envelope.js';
+import { hashText, hasUploadedToolImages, normalizeForHash, stripDshPromptWrappers } from './envelope.js';
 
 export const SYNC_LEDGER_VERSION = 2;
 export const MAX_LEDGER_ENTRIES = 200;
 export const MAX_LEDGER_REVISIONS = 50;
 export const MAX_ENTRY_REVISIONS = 10;
 export const MAX_REVISION_TEXT_CHARS = 2000;
-const EMPTY_TEXT_HASH = hashText(normalizeForHash(''));
 
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -163,6 +162,9 @@ function normalizeWebTurn(t, idx) {
     rawUserText,
     strippedUserText,
     assistantText,
+    terminal: t?.terminal,
+    recycledText: t?.recycledText,
+    userAttachmentCount: t?.userAttachmentCount,
     thoughts,
     rawUserHash,
     strippedUserHash,
@@ -249,7 +251,7 @@ function compareWebToDshTurn(w, d) {
   return { matched: false, usedOrigin: 'web' };
 }
 
-function isVerifiedToolOnlyEntry(e) {
+export function isVerifiedToolOnlyEntry(e) {
   return Boolean(
     e
     && e.origin === 'dsh'
@@ -257,7 +259,7 @@ function isVerifiedToolOnlyEntry(e) {
     && e.containerId
     && e.deliveryId
     && e.userHash
-    && (!e.assistantHash || e.assistantHash === EMPTY_TEXT_HASH),
+    && !e.assistantHash,
   );
 }
 
@@ -266,6 +268,23 @@ function matchesVerifiedToolOnly(w, e) {
   if (w.empty || w.explicitIncomplete || w.assistantText) return false;
   if (!w.containerId || w.containerId !== e.containerId) return false;
   return compareUserToEntry(w, e).matched;
+}
+
+// read_image can finish before Gemini renders prose in the tool's bubble.
+// Only a separately delivered, already committed image answer for this same
+// DSH message can establish that the empty slot was an intermediate step.
+function precedesConfirmedImageReply(entry, web, next, image, dshTurns) {
+  if (!isVerifiedToolOnlyEntry(entry) || !entry.userMessageId || entry.assistantMessageIds?.length
+    || web.terminal || web.recycledText || web.rawUserHash !== entry.userHash) return false;
+  if (next?.origin !== 'dsh' || next.userMessageId !== entry.userMessageId || next.completion
+    || !next.deliveryId || next.deliveryId === entry.deliveryId || !next.assistantHash
+    || !Array.isArray(next.assistantMessageIds) || !next.assistantMessageIds.length) return false;
+  if (!image || image.incomplete || image.terminal || image.recycledText || !image.containerId
+    || image.containerId !== next.containerId || image.containerId === web.containerId
+    || image.rawUserHash !== next.userHash || image.assistantHash !== next.assistantHash) return false;
+  if (!hasUploadedToolImages(image.rawUserText, image.userAttachmentCount)) return false;
+  return dshTurns.some(d => d.userMessageId === entry.userMessageId && d.assistantHash === next.assistantHash
+    && next.assistantMessageIds.every(id => d.assistantMessageIds?.includes(id)));
 }
 
 function classifyMatch(w, e) {
@@ -711,11 +730,15 @@ export function reconcileSyncLedger({ ledger = null, webTurns = [], dshTurns = [
     const forkTruncatedTo = (allowForkTruncation && remainingWeb < remainingLedger)
       ? (targetIdx + 1)
       : null;
-    revisions.push(buildRevisionRecord(targetIdx, prevE, w, {
+    const revision = buildRevisionRecord(targetIdx, prevE, w, {
       forked: isFork,
       forkTruncatedTo,
       normalizedDsh,
-    }));
+    });
+    if (kind === 'container_assistant_edited' && precedesConfirmedImageReply(
+      prevE, w, entryByIdx.get(targetIdx + 1), normalizedWeb[wp + 1], normalizedDsh,
+    )) revision.toolReply = true;
+    revisions.push(revision);
     return 'revision';
   }
 

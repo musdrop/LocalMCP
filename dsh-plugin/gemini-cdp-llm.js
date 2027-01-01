@@ -9,18 +9,20 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { createHistoryPort, readReadyProbe, resumeBoundTab } from './cdp/history.js';
+import { createHistoryPort, readReadyProbe } from './cdp/history.js';
 import { recoverBoundPage } from './cdp/tab-recovery.js';
 import { createTabManager, FIRST_TAB_TTL_MS, tabSettings } from './cdp/managed-tabs.js';
 import { GEMINI_THINKING_LEVELS } from './cdp/dom-selectors.js';
 import { openModelProbe, syncModelPicker } from './cdp/model-picker.js';
 import { createSyncCoordinator } from './sync/coordinator.js';
-import { canRecoverReply, createDeliveryJournal } from './sync/delivery.js';
+import { createSessionState } from './sync/session-state.js';
+import { createDeliveryJournal } from './sync/delivery.js';
 import { createDetachedMonitor } from './sync/detached.js';
-import { submitBoundPrompt } from './llm/submit.js';
+import { createTurnSender, createWebTurn } from './llm/send-turn.js';
+import { createReplyReceiver } from './llm/receive-reply.js';
 import { createReplyText } from './llm/reply-text.js';
-import { createFollowupQueue, imageDrainReady, sameFollowupTarget } from './llm/followups.js';
-import { createResponseReader, computeNextPollIntervalMs, DEFAULT_POLL_INTERVAL_MS } from './llm/response-poll.js';
+import { createFollowupQueue } from './llm/followups.js';
+import { DEFAULT_POLL_INTERVAL_MS } from './llm/response-poll.js';
 import { beginPoll, discardFrame, observeReply, startReplyWait, waitSettings } from './llm/reply-wait.js';
 import {
   GEMINI_CDP_MODEL_ID,
@@ -87,9 +89,7 @@ import {
 import {
   DEFAULT_MCP_MENTION_NAME,
   GEMINI_CDP_PROVIDER_ID,
-  buildFollowupEnvelope,
   buildGeminiOutboundPrompt,
-  collectSyncableMessages,
   escapeXmlTagContent,
   extractMidTurnInjections,
   formatImageDeliveryManifest,
@@ -98,7 +98,6 @@ import {
   isSyntheticSystemUserMessage,
   isToolContinuationMessages,
   stripDshPromptWrappers,
-  toolRouteHint,
 } from './sync/envelope.js';
 
 import {
@@ -115,6 +114,7 @@ import {
   computeStreamingTextDelta,
   isDeepFrozenLoopRequest,
   synthesizeLocalSessionTitle,
+  streamAuxiliary,
 } from './llm/router.js';
 
 export {
@@ -190,9 +190,7 @@ const DEFAULT_STABLE_MS = 2000;
 const HISTORY_WAIT_MS = 180000;
 const DEFAULT_MENTION_TIMEOUT_MS = 1200;
 const DEFAULT_MODEL_MENU_TIMEOUT_MS = 2200;
-const MAX_INJECTION_DRAIN_COUNT = 6;
 const MAX_PASSIVE_SESSION_INJECTIONS = 4;
-const MAX_TURN_RECONNECTS = 3;
 
 export function createGeminiCdpLlmAdapter({
   cdpUrl,
@@ -216,6 +214,7 @@ export function createGeminiCdpLlmAdapter({
   onModelsUpdated = null,
   onSelectionResult = null,
   onBindingCommitted = null,
+  onBindingRemoved = null,
   onTabError = null,
   getRuntimeSettings = null,
   auxiliaryTabFallback = process.env.LOCALMCP_CDP_AUX_TAB === '1',
@@ -263,6 +262,8 @@ export function createGeminiCdpLlmAdapter({
   const pendingSessionInjections = new Map();
   const sessionStartLocks = new Map();
   const sessionSyncLocks = new Map();
+  const turnBusy = sid => activeTurns.has(sid) || sessionStartLocks.has(sid);
+  const sessionBusy = sid => turnBusy(sid) || sessionSyncLocks.has(sid);
   let ephemeralQueueTail = Promise.resolve();
   const replayCache = new Map();
 
@@ -331,58 +332,36 @@ export function createGeminiCdpLlmAdapter({
     if (clearReplay) {
       clearReplayEntriesForSession(sid, turn && turn.emittedToolCallIds);
     }
-    if (turn) {
-      turn.disposed = true;
+    if (!turn) return;
+    turn.disposed = true;
+    try {
       if (external) journal.interrupt(turn);
-      const watched = detached.ensure(sid);
-      if (watched) {
+      if (detached.ensure(sid)) {
         // A bridge invocation may have arrived after the last native batch.
         // Already emitted cards contribute liveness but never a second row.
         for (const [echoId, meta] of turn.bridgeCalls || []) {
-          if (meta.deliveryId === turn.deliveryId) detached.tool(sid, meta, turn.emittedToolCallIds.has(echoId));
+          if (!meta.deliveryId || meta.deliveryId === turn.deliveryId) detached.tool(sid, meta, turn.emittedToolCallIds.has(echoId));
         }
       }
       managedTabs.finish(sid, turn.tab?.id);
-      const resolvers = turn.wakeResolvers.splice(0, turn.wakeResolvers.length);
-      for (const fn of resolvers) {
+    } finally {
+      for (const fn of turn.wakeResolvers.splice(0)) {
         try { fn(); } catch (_) { /* ignore */ }
       }
-      const handle = turn.targetHandle;
-      turn.targetHandle = null;
-      await turn.reader?.dispose(turn.client, turn.cdpSessionId);
-      if (handle) {
-        try { await handle.release(); } catch (_) { /* ignore */ }
-      }
+      await releaseTarget(turn);
     }
   }
 
-  function waitTurnTick(turn, ms, signal) {
-    return new Promise((resolve) => {
-      if ((signal && signal.aborted) || (turn && (turn.disposed || turn.stoppedWaiting || turn.pendingToolCalls.length > 0))) {
-        resolve();
-        return;
-      }
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        if (signal) signal.removeEventListener('abort', finish);
-        if (turn) {
-          const idx = turn.wakeResolvers.indexOf(finish);
-          if (idx >= 0) turn.wakeResolvers.splice(idx, 1);
-        }
-        resolve();
-      };
-      const timer = setTimeout(finish, ms);
-    if (signal) signal.addEventListener('abort', finish, { once: true });
-    if (turn) turn.wakeResolvers.push(finish);
-    });
-  }
-
-  function isCdpDisconnectError(err) {
-    const msg = String((err && err.message) || err || '');
-    return /CDP connection (?:is )?closed|CDP WebSocket (?:closed|error)|Session with given id not found|Target closed|Inspected target navigated or closed/i.test(msg);
+  async function releaseTarget(turn) {
+    // Claim the handle before any await. The stream's finally block may run
+    // concurrently with an external dispose while the page reader is closing.
+    const handle = turn.targetHandle;
+    turn.targetHandle = null;
+    try {
+      await turn.reader?.dispose(turn.client, turn.cdpSessionId);
+    } finally {
+      try { await handle?.release(); } catch { /* tab may already be closed */ }
+    }
   }
 
   function isTabBusyInActiveTurns(tab, excludeSessionId = '') {
@@ -1133,19 +1112,24 @@ export function createGeminiCdpLlmAdapter({
       });
       return undefined;
     }
+    // A response already in flight on the shared browser socket can arrive
+    // after the target was detached and its session ID reused.
+    const report = result => {
+      if (target.sessionId && !target.disposed && !signal?.aborted) onSelectionResult?.(target.sessionId, selection, result);
+    };
     try {
       const { verified } = await checkPicker(target.client, target.cdpSessionId, {
         modelLabel, reasoningEffort: selection?.reasoningEffort, expectedChatId, signal,
         page, startupPage: startingUp ? page : undefined, startupTimeoutMs: startingUp ? readyTimeoutMs : 0,
         allowMenuRecovery: Boolean(target.sessionId && target.tab?.id && target.tab.id === target.binding?.tabId),
-        onWaiting: () => onSelectionResult?.(target.sessionId, selection, { status: 'checking' }),
+        onWaiting: () => report({ status: 'checking' }),
         temporary: !target.sessionId, pageUrl: target.latestHref || target.tab?.url,
         sessionId: target.sessionId || '', tabId: target.tab?.id || '', isOwn: target.sessionId ? true : undefined,
       });
-      if (target.sessionId) onSelectionResult?.(target.sessionId, selection, { status: 'ok' });
+      report({ status: 'ok' });
       return verified;
     } catch (error) {
-      if (target.sessionId && error?.status) onSelectionResult?.(target.sessionId, selection, { status: error.status, efforts: error.efforts });
+      if (error?.status) report({ status: error.status, efforts: error.efforts });
       throw error;
     }
   }
@@ -1153,7 +1137,7 @@ export function createGeminiCdpLlmAdapter({
   async function probeSelection(sid, selection, signal, beforeSend) {
     const modelLabel = parseWebModelLabel(selection.model);
     if (!modelLabel) return { status: 'ok' };
-    const busy = () => activeTurns.has(sid) || sessionStartLocks.has(sid) || sessionSyncLocks.has(sid) || (!beforeSend && isSessionBusy?.(sid));
+    const busy = () => sessionBusy(sid) || (!beforeSend && isSessionBusy?.(sid));
     if (busy()) return { status: 'busy', retryWhenIdle: !beforeSend };
     const binding = bindingStore.get(sid);
     if (binding?.pendingDelivery) return { status: 'busy' };
@@ -1199,27 +1183,6 @@ export function createGeminiCdpLlmAdapter({
       if (releaseLease) releaseLease();
       if (handle) await handle.release().catch(() => {});
     }
-  }
-
-  function resetTurnStreamingState(turn, nextBaseline) {
-    turn.baselineCount = Number(nextBaseline.responseCount) || 0;
-    turn.baselineResponseIds = Array.isArray(nextBaseline.responseIds) ? nextBaseline.responseIds.filter(Boolean) : [];
-    turn.baselineTextHeads = Array.isArray(nextBaseline.responseTextHeads) ? nextBaseline.responseTextHeads.filter(Boolean) : [];
-    turn.baselineThoughtHeads = Array.isArray(nextBaseline.thoughtTextHeads) ? nextBaseline.thoughtTextHeads.filter(Boolean) : [];
-    turn.baselineUserCount = Number(nextBaseline.userQueryCount) || 0;
-    turn.reader ??= createResponseReader({ pollIntervalMs });
-    turn.readerBaseline = { baselineCount: turn.baselineCount, baselineIds: turn.baselineResponseIds,
-      baselineTextHeads: turn.baselineTextHeads, baselineThoughtHeads: turn.baselineThoughtHeads,
-      baselineUserCount: turn.baselineUserCount, baselineLastUserId: nextBaseline.lastUserId };
-    turn.reader.reset(turn.readerBaseline);
-    turn.lastText = '';
-    turn.emittedThoughts = '';
-    turn.lastThoughts = '';
-    turn.lastContainerId = '';
-    turn.wait = null;
-    turn.imageCalls.clear();
-    turn.hadToolCalls = false;
-    turn.awaitingPostToolText = false;
   }
 
   async function* runEphemeralTabAuxiliary(options, msgs, signal) {
@@ -1444,62 +1407,22 @@ export function createGeminiCdpLlmAdapter({
     }
   }
 
-  const syncStates = new Map();
-  function setSyncState(sid, name, message = '', revisionCount) {
-    if (name === 'unbound' || name === 'rebound_fresh') return syncStates.delete(sid);
-    const prior = syncStates.get(sid);
-    if (name === 'restore') {
-      if (prior?.previous) syncStates.set(sid, prior.previous);
-      else syncStates.delete(sid);
-      return;
-    }
-    if (name === 'delivery_cleared' && bindingStore.get(sid)?.reviewedDelivery) name = 'delivery_unmatched';
-    const ui = { tab_not_open: 'unavailable', tab_navigated: 'unavailable', delivery_cleared: 'unknown' };
-    const transient = ['checking', 'importing', 'committing'].includes(name);
-    const view = { syncStatus: ui[name] || name, syncMessage: message,
-      ...(Number.isInteger(revisionCount) ? { revisionCount } : {}) };
-    syncStates.set(sid, { view, previous: transient ? (prior?.previous || prior) : null });
-  }
+  const sessionState = createSessionState({ store: bindingStore, canRecoverInterrupted, hostTurnCancelled });
+  const setSyncState = sessionState.set;
   const journal = createDeliveryJournal({ store: bindingStore, readDsh: getDshConversationTurns,
     flushSession, status: setSyncState, onCommitted: onBindingCommitted });
 
-  // There is no assistant text for DSH to flush for this physical query. Save
-  // its verified web position BEFORE starting a separate image delivery. A
-  // failed upload or an uncertain second click must not orphan the empty turn.
-  function anchorEmptyToolTurn(turn) {
-    const sid = turn.sessionId;
-    const b = bindingStore.get(sid);
-    const pending = b?.pendingDelivery;
-    if (!pending?.acknowledged || pending.checkpoint || pending.id !== turn.deliveryId
-      || !turn.ackUserId || turn.ackUserId !== pending.containerId || turn.webUserHash !== pending.userHash
-      || extractGeminiChatId(b.chatUrl) !== turn.expectedChatId) throw new Error('无法确认工具调用对应的网页提问。');
-    if (!journal.commit(sid, {
-      chatUrl: b.chatUrl, title: b.title, tabId: turn.tab.id, deliveryId: pending.id,
-      completion: 'tool_only', containerId: pending.containerId, userHash: pending.userHash,
-      userMessageId: pending.userMessageId, webTurnIdx: turn.baselineUserCount,
-      dshPairCount: b.syncLedger?.watermark?.dshTurnCount || 0, syncedCount: b.lastSyncedCount || 0,
-      contextReceipt: b.contextReceipt, extraEntries: turn.drainedSubTurns,
-    })) throw new Error('工具调用的网页提问已变化。');
-    turn.binding = bindingStore.get(sid);
-    turn.drainedSubTurns = [];
-    turn.deliveryId = '';
-  }
-
   const managedTabs = createTabManager({
     store: bindingStore, runtime: readRuntimeSettings, inspect: listGeminiInspectionCandidates, onError: onTabError,
-    onParked(sid) {
-      if (['draft', 'web_busy', 'unavailable'].includes(syncStates.get(sid)?.view?.syncStatus)) syncStates.delete(sid);
-    },
+    onParked: sessionState.onParked,
     busy(sid, tab, binding) {
-      const status = syncStates.get(sid)?.view?.syncStatus;
       const retry = firstTabs.get(sid);
       if (retry && retry.expires <= Date.now()) firstTabs.delete(sid);
-      return activeTurns.has(sid) || sessionStartLocks.has(sid) || sessionSyncLocks.has(sid) || isTabSessionBusy?.(sid)
+      return sessionBusy(sid) || isTabSessionBusy?.(sid)
         || modelProbes.has(sid) || activeDiscoveryPromise || isTabBusyInActiveTurns(tab) || isTabBeingProbed(tab)
         || (retry && retry.tabId === tab?.id && retry.expires > Date.now())
         || pendingSessionInjections.get(sid)?.length || followups.view(sid, binding).failedFollowup
-        // Draft, busy and login indicators are rechecked on the live document.
-        || (status && !['in_sync', 'dsh_ahead', 'unknown', 'draft', 'web_busy', 'unavailable'].includes(status));
+        || sessionState.blocksParking(sid);
     },
   });
   const readWeb = createHistoryPort({ acquire: acquireTargetSession, occupied: isTabBusyInActiveTurns,
@@ -1510,7 +1433,7 @@ export function createGeminiCdpLlmAdapter({
     blocked: sid => sessionStartLocks.has(sid) || sessionSyncLocks.has(sid) || modelProbes.has(sid),
   });
   const coordinator = createSyncCoordinator({
-    store: bindingStore, status: setSyncState, locks: sessionSyncLocks, recover: journal.recover,
+    store: bindingStore, status: setSyncState, locks: sessionSyncLocks, recover: journal.recover, removeBinding,
     readWeb, recoveryGuard: detached.recoveryGuard, hostTurnCancelled,
     writeReply: onReplyRecovered, stableMs, canRecoverInterrupted,
     commitReply(sid, receipt) {
@@ -1518,8 +1441,138 @@ export function createGeminiCdpLlmAdapter({
       return journal.commit(sid, { ...receipt, toolActivity });
     },
     readDsh: getDshConversationTurns || (() => []), writeDsh: onWebTurnsPulled,
-    busy: (sid, inspect) => activeTurns.has(sid) || sessionStartLocks.has(sid) || (!inspect && isSessionBusy?.(sid)),
+    busy: (sid, inspect) => turnBusy(sid) || (!inspect && isSessionBusy?.(sid)),
   });
+
+  function clearSyncState(sid, { keepMonitor = false } = {}) {
+    const start = sessionStartLocks.get(sid);
+    if (start) start.cancelled = true;
+    if (keepMonitor) detached.pause(sid);
+    else detached.clear(sid);
+    firstTabs.delete(sid);
+    sessionState.clear(sid);
+    coordinator.clear(sid);
+    pendingSessionInjections.delete(sid);
+    followups.clear(sid);
+  }
+
+  // Commit removal before clearing any guards. A failed disk write leaves
+  // the old binding fully usable. Do not await CDP cleanup in this section.
+  function removeBinding(sid, prior = bindingStore.get(sid)) {
+    const removed = bindingStore.delete(sid);
+    managedTabs.retire(sid, prior);
+    clearSyncState(sid);
+    onBindingRemoved?.(sid);
+    return removed;
+  }
+
+  async function selectTurnModel(turn, page, initial) {
+    const { client, cdpSessionId, selection, signal } = turn;
+    try {
+      turn.verifiedSelection = await applySelection(turn, selection, turn.expectedChatId, signal, page, initial?.startingUp);
+    } catch (error) {
+      if (initial?.firstSend && initial.tracked && !turn.disposed && error?.submitted === false
+        && ['loading_timeout', 'unverified'].includes(error.status)) rememberFirstTab(turn, page, initial.rt);
+      throw error;
+    }
+    if (initial && !turn.disposed && !signal?.aborted && !parseWebModelLabel(selection.model) && !discoveredWebModels.length) {
+      await probeModelMenuOnPage(client, cdpSessionId, signal, { page });
+    }
+  }
+
+  const { sendInitial, sendFollowup } = createTurnSender({
+    bindingStore, journal, coordinator: onWebTurnsPulled ? coordinator : null, followups, pendingSessionInjections,
+    page: { managedTabs, readyTimeoutMs, pollIntervalMs, setNeedsLogin(value) { lastObservedNeedsLogin = value; } },
+    selectModel: selectTurnModel, resolveAttachmentPath, captureHostTurn, useDeliveryRoutes, mentionTimeoutMs,
+  });
+  const { receive, reconnect } = createReplyReceiver({
+    bindingStore, journal, getDshConversationTurns, pollIntervalMs, reattach: reattachExistingTurnTarget, sendFollowup,
+  });
+
+  // Serialize acquisition through the actual composer submission. Registration
+  // in activeTurns transfers ownership of the handle to the stream's finally.
+  async function startTurn(turn, options, msgs) {
+    const { sessionId: sid, signal } = turn;
+    while (sessionStartLocks.has(sid)) {
+      const previous = sessionStartLocks.get(sid);
+      await previous.finished;
+      if (previous.cancelled || signal?.aborted) {
+        turn.disposed = true;
+        throw new Error('Aborted while waiting for session start lock.');
+      }
+    }
+    if (activeTurns.has(sid)) throw new Error('当前会话仍有未完成的回复。');
+    let release;
+    const start = { finished: new Promise(resolve => { release = resolve; }), cancelled: false };
+    sessionStartLocks.set(sid, start);
+    const checkCurrent = () => {
+      if (start.cancelled || signal?.aborted) {
+        turn.disposed = true;
+        throw new Error('Aborted before sending prompt.');
+      }
+    };
+    try {
+      // A manual pull may still be flushing. Do not snapshot an old ledger.
+      if (sessionSyncLocks.has(sid)) await sessionSyncLocks.get(sid);
+      checkCurrent();
+      const rt = readRuntimeSettings();
+      // Exposure can allocate an alias or expire an inactive binding. Snapshot afterwards.
+      let sessionMeta;
+      try { sessionMeta = ensureSessionExposed?.(sid); } catch { /* optional for standalone adapters */ }
+      const binding = bindingStore.get(sid);
+      if (binding?.pendingDelivery) throw new Error('上次投递结果未确认，请先核对网页。');
+      if (binding?.chatUrl && !isGeminiChatUrl(binding.chatUrl)) throw new Error('原绑定没有有效的网页对话标识，请检查后重新绑定。');
+      if (activeDiscoveryPromise) await activeDiscoveryPromise;
+      if (modelProbes.has(sid)) await modelProbes.get(sid).catch(() => {});
+      checkCurrent();
+      const retryTab = takeFirstTab(sid, binding, rt);
+      const handle = await acquireTargetSession(binding, signal, { retryTab, sid });
+      turn.targetHandle = handle;
+      checkCurrent();
+      Object.assign(turn, {
+        binding, sessionAlias: typeof sessionMeta?.alias === 'string' ? sessionMeta.alias : '',
+        tab: handle.tab, client: handle.client, cdpSessionId: handle.cdpSessionId,
+        expectedChatId: binding?.chatUrl ? extractGeminiChatId(binding.chatUrl) : null,
+        waitPolicy: rt.waitPolicy, onConnectorStatus: status => recordConnector(rt, turn.latestHref || handle.tab.url, status),
+      });
+      activeTurns.set(sid, turn);
+      await sendInitial(turn, { options, msgs, sessionMeta, rt });
+    } finally {
+      sessionStartLocks.delete(sid);
+      release();
+    }
+  }
+
+  async function continueTurn(turn, signal, msgs) {
+    if (turn.disposed) throw new Error('Turn disposed.');
+    turn.continuationId = undefined;
+    turn.signal = signal;
+    // Approval time is outside the new response window.
+    turn.wait = startReplyWait(turn.waitPolicy, true);
+    if (turn.phase === 'tools') journal.advance(turn, 'generating');
+    const { active, passive } = extractMidTurnInjections(msgs, turn.lastObservedMsgCount,
+      turn.seenInjectionHashes, turn.seenInjectionIds, resolveAttachmentPath);
+    turn.lastObservedMsgCount = msgs.length;
+    turn.pendingInjections.push(...active);
+    if (passive.length) {
+      const previous = pendingSessionInjections.get(turn.sessionId) || [];
+      pendingSessionInjections.set(turn.sessionId, [...previous, ...passive].slice(-MAX_PASSIVE_SESSION_INJECTIONS));
+    }
+    if (turn.client?.isOpen?.() === false) await reconnect(turn);
+  }
+
+  async function finishTurn(turn) {
+    const { sessionId: sid } = turn;
+    try {
+      if (!turn.disposed && !turn.signal?.aborted && !turn.stoppedWaiting && (turn.pendingImages.length || turn.pendingInjections.length)) {
+        followups.retain(turn, bindingStore.get(sid));
+      }
+      if (turn.deliveryId) journal.interrupt(turn);
+    } finally {
+      if (activeTurns.get(sid) === turn) await disposeActiveTurn(sid, { external: false });
+      else if (turn.targetHandle) await releaseTarget(turn);
+    }
+  }
 
   const adapter = {
     bindingStore,
@@ -1530,25 +1583,21 @@ export function createGeminiCdpLlmAdapter({
     startTabCleanup: managedTabs.start,
     collectIdleTabs: managedTabs.collect,
     async syncSessionFromWeb(sid, options = {}) {
-      const prior = ['dsh_wins', 'rebind_fresh'].includes(options.mode) && bindingStore.get(sid);
       const result = await coordinator.sync(sid, options);
-      if (['reply_recovered', 'delivery_cleared', 'rebound_fresh', 'unbound'].includes(result.status)) detached.clear(sid);
-      if (prior && result.status === 'rebound_fresh') managedTabs.retire(sid, prior);
+      if (['reply_recovered', 'delivery_cleared', 'unbound'].includes(result.status) && !bindingStore.get(sid)?.pendingDelivery) {
+        detached.clear(sid);
+      }
       return result;
     },
     retireSessionTabs(sid) { managedTabs.retire(sid, bindingStore.get(sid)); },
-    clearSyncState(sid, { keepMonitor = false } = {}) {
-      if (keepMonitor) detached.pause(sid);
-      else detached.clear(sid);
-      firstTabs.delete(sid);
-      syncStates.delete(sid); coordinator.clear(sid); pendingSessionInjections.delete(sid); followups.clear(sid);
-    },
+    clearSyncState,
+    removeBinding,
     connectorStatus(pageUrl) {
       return connectorChecks.get(connectorKey(readRuntimeSettings(), pageUrl || modelCatalog.activeAccount)) || 'unknown';
     },
     updateFollowup(sid, id, mode) {
       return followups.update(sid, bindingStore.get(sid), id, mode,
-        activeTurns.has(sid) || sessionStartLocks.has(sid) || sessionSyncLocks.has(sid) || isSessionBusy?.(sid));
+        sessionBusy(sid) || isSessionBusy?.(sid));
     },
     async confirmSessionDelivery(sid) {
       if (!bindingStore.get(sid)?.pendingDelivery?.checkpoint) return false;
@@ -1556,21 +1605,8 @@ export function createGeminiCdpLlmAdapter({
       finally { if (bindingStore.get(sid)?.pendingDelivery) setSyncState(sid, 'delivery_unknown'); }
     },
     getSyncState(sid, binding = bindingStore.get(sid)) {
-      const followup = followups.view(sid, binding);
-      const state = binding && syncStates.get(sid)?.view;
-      const pending = binding?.pendingDelivery;
-      const fallback = pending ? (pending.interrupted ? 'interrupted' : 'delivery_unknown')
-        : binding?.reviewedDelivery ? 'delivery_unmatched'
-        : binding?.syncLedger?.diverged ? 'diverged' : 'in_sync';
-      const syncToken = coordinator.token(sid, binding);
-      const turn = activeTurns.get(sid);
-      const activity = detached.view(sid, binding);
-      if (pending && (!turn || turn.stoppedWaiting)) return { ...followup, ...activity, syncToken, syncStatus: fallback,
-        syncMessage: state?.syncMessage || '', canRecoverReply: canRecoverReply(binding, sid, canRecoverInterrupted)
-          && (pending.stoppedWaiting || !hostTurnCancelled?.(sid, binding)) };
-      const wait = turn?.wait;
-      return { ...followup, ...activity, syncToken, revisionCount: binding?.syncLedger?.revisions?.length || 0, syncStatus: fallback, ...state,
-        ...(wait && !turn.stoppedWaiting ? { responseWait: { id: wait.id, startedAt: wait.startedAt, stage: wait.stage } } : {}) };
+      return { ...followups.view(sid, binding), ...detached.view(sid, binding),
+        syncToken: coordinator.token(sid, binding), ...sessionState.view(sid, binding, activeTurns.get(sid)) };
     },
     stopWaiting(sid, waitId) {
       const turn = activeTurns.get(sid);
@@ -1618,7 +1654,7 @@ export function createGeminiCdpLlmAdapter({
       }
       if (turn.stoppedWaiting || turn.disposed || (deliveryId && deliveryId !== turn.deliveryId)) return null;
       const callId = `lmcp_echo_${crypto.randomBytes(6).toString('hex')}`;
-      if (bridgeId && deliveryId) {
+      if (bridgeId) {
         // Hold only safe metadata plus a boolean result while the native loop
         // owns the turn. No tool arguments or output enter detached storage.
         const status = Promise.resolve(resultPromise || execResult).then(r => ({ isError: !r || !!r.isError }), () => ({ isError: true }));
@@ -1627,7 +1663,7 @@ export function createGeminiCdpLlmAdapter({
         calls.set(callId, meta);
         status.then(() => {
           meta.finishedAt = Date.now();
-          if (turn.emittedToolCallIds.has(callId)) calls.delete(callId);
+          if (!deliveryId || turn.emittedToolCallIds.has(callId)) calls.delete(callId);
         });
       }
       let argumentsJson = '{}';
@@ -1702,6 +1738,7 @@ export function createGeminiCdpLlmAdapter({
       await disposeActiveTurn(sessionId, { clearReplay: true });
     },
     async disposeAllActiveTurns() {
+      for (const start of sessionStartLocks.values()) start.cancelled = true;
       const ids = Array.from(activeTurns.keys());
       for (const sid of ids) {
         await disposeActiveTurn(sid, { clearReplay: true });
@@ -2050,819 +2087,39 @@ export function createGeminiCdpLlmAdapter({
       const classification = classifyLlmRequest(options, { isMainRequest, isContinuation });
 
       if (classification.kind === 'auxiliary') {
-        const storedRouting = typeof getAuxiliaryRouting === 'function'
-          ? getAuxiliaryRouting()
-          : (bindingStore && typeof bindingStore.getMeta === 'function' ? bindingStore.getMeta('auxRouting') : null);
-        const auxMode = (storedRouting && typeof storedRouting.mode === 'string') ? storedRouting.mode : 'auto';
-        const allowApiRoute = auxMode === 'auto' || auxMode === 'model';
-        const allowTabFallback = auxMode === 'tab' || (auxMode === 'auto' && Boolean(auxiliaryTabFallback));
-
-        if (allowApiRoute && typeof routeAuxiliary === 'function') {
-          try {
-            const routedStream = await routeAuxiliary(options, classification, storedRouting || { mode: 'auto' });
-            if (routedStream && typeof routedStream[Symbol.asyncIterator] === 'function') {
-              yield* routedStream;
-              return;
-            }
-          } catch (_) { /* fall through */ }
-        }
-
-        if (classification.purpose && /title/i.test(classification.purpose)) {
-          const title = synthesizeLocalSessionTitle(msgs);
-          yield { type: 'block-start', index: 0, blockType: 'text' };
-          yield { type: 'text-delta', index: 0, text: title };
-          yield { type: 'block-end', index: 0, block: { type: 'text', text: title } };
-          yield { type: 'finish', reason: { kind: 'stop' } };
-          return;
-        }
-
-        if (allowTabFallback) {
-          yield* runEphemeralTabAuxiliary(options, msgs, signal);
-          return;
-        }
-
-        yield {
-          type: 'finish',
-          reason: {
-            kind: 'error',
-            failure: {
-              code: 'provider_error',
-              message: '未检测到可用的其他 API 模型。为避免干扰当前 Gemini 网页对话，已跳过后台辅助请求。',
-            },
-          },
-        };
+        const routing = getAuxiliaryRouting ? getAuxiliaryRouting() : bindingStore.getMeta?.('auxRouting');
+        yield* streamAuxiliary(options, classification, { routing, routeAuxiliary, auxiliaryTabFallback, runTab: runEphemeralTabAuxiliary });
+        return;
+      }
+      if (!isContinuation && !hasTools && existingActiveTurn && !existingActiveTurn.signal?.aborted) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'provider_error',
+          message: 'Gemini Web 正在回复，已拦截并发的无工具后台请求，以免中断当前对话。' } } };
         return;
       }
 
-      if (!isContinuation && !hasTools && activeTurns.has(sessionId)) {
-        const existingTurn = activeTurns.get(sessionId);
-        if (existingTurn && !(existingTurn.signal && existingTurn.signal.aborted)) {
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'error',
-              failure: {
-                code: 'provider_error',
-                message: 'Gemini Web 正在回复，已拦截并发的无工具后台请求，以免中断当前对话。',
-              },
-            },
-          };
-          return;
-        }
-      }
-
-      let turn = null;
-      let ownsTurnForCleanup = true;
-      let releaseStartLock = null;
-      let nextBlockIndex = 0;
-      let reasoningBlockOpen = false;
-      let reasoningBlockIndex = -1;
-      let stepThoughtsBuffer = '';
-      let textBlockOpen = false;
-      let textBlockIndex = -1;
-      let reply = createReplyText(isContinuation ? existingActiveTurn.lastText : '');
-
-      function* closeTextBlock() {
-        if (!textBlockOpen) return;
-        const { delta, text } = reply.finish();
-        if (delta) yield { type: 'text-delta', index: textBlockIndex, text: delta };
-        textBlockOpen = false;
-        yield { type: 'block-end', index: textBlockIndex, block: { type: 'text', text } };
-      }
-
+      const turn = isContinuation ? existingActiveTurn : createWebTurn(sessionId, signal, msgs);
+      let handedOff = false;
       try {
-        if (isContinuation) {
-          turn = existingActiveTurn;
-          if (turn.disposed) {
-            yield {
-              type: 'finish',
-              reason: { kind: 'aborted', failure: { message: 'Turn disposed.', code: 'ABORTED' } },
-            };
-            return;
-          }
-          turn.continuationId = undefined;
-          turn.signal = signal;
-          // Tool approval/execution may legitimately take longer than one
-          // response window; a continuation starts a fresh inactivity budget.
-          turn.wait = startReplyWait(turn.waitPolicy, true);
-          if (turn.phase === 'tools') journal.advance(turn, 'generating');
-          const { active: newActiveInj, passive: newPassiveInj } = extractMidTurnInjections(
-            msgs,
-            turn.lastObservedMsgCount,
-            turn.seenInjectionHashes,
-            turn.seenInjectionIds,
-            resolveAttachmentPath,
-          );
-          turn.lastObservedMsgCount = msgs.length;
-          if (newActiveInj.length > 0) {
-            turn.pendingInjections.push(...newActiveInj);
-          }
-          if (newPassiveInj.length > 0 && sessionId) {
-            const prevPassive = pendingSessionInjections.get(sessionId) || [];
-            pendingSessionInjections.set(sessionId, [...prevPassive, ...newPassiveInj].slice(-MAX_PASSIVE_SESSION_INJECTIONS));
-          }
-          const isOpen = turn.client && typeof turn.client.isOpen === 'function' ? turn.client.isOpen() : true;
-          if (!isOpen && !turn.disposed && (Number(turn.reconnectCount) || 0) < MAX_TURN_RECONNECTS) {
-            turn.reconnectCount = (Number(turn.reconnectCount) || 0) + 1;
-            await reattachExistingTurnTarget(turn, signal).catch(() => false);
-          }
-        } else {
-          while (sessionStartLocks.has(sessionId)) {
-            try { await sessionStartLocks.get(sessionId); } catch (_) { /* ignore */ }
-            if (signal && signal.aborted) {
-              yield {
-                type: 'finish',
-                reason: {
-                  kind: 'aborted',
-                  failure: {
-                    message: 'Aborted while waiting for session start lock.',
-                    code: 'ABORTED',
-                  },
-                },
-              };
-              return;
-            }
-          }
-          let resolveLock;
-          const lockPromise = new Promise((r) => { resolveLock = r; });
-          sessionStartLocks.set(sessionId, lockPromise);
-          releaseStartLock = () => {
-            if (sessionStartLocks.get(sessionId) === lockPromise) {
-              sessionStartLocks.delete(sessionId);
-            }
-            resolveLock();
-          };
-
-          if (sessionId && activeTurns.has(sessionId)) throw new Error('当前会话仍有未完成的回复。');
-
-          let sessionAlias = '';
-          let sessionMeta = null;
-          if (sessionId && typeof ensureSessionExposed === 'function') {
-            try {
-              const res = ensureSessionExposed(sessionId);
-              if (res && typeof res.alias === 'string') sessionAlias = res.alias;
-              if (res && typeof res === 'object') sessionMeta = res;
-            } catch (_) { /* non-fatal */ }
-          }
-
-          // A manual pull may already have appended its batch and still be flushing it.
-          // Do not take a stale binding snapshot while its ledger commit is pending.
-          if (sessionSyncLocks.has(sessionId)) await sessionSyncLocks.get(sessionId);
-          const rt = readRuntimeSettings();
-          let binding = sessionId ? bindingStore.get(sessionId) : null;
-          const queuedPassive = sessionId && pendingSessionInjections.has(sessionId)
-            ? pendingSessionInjections.get(sessionId)
-            : [];
-          if (binding?.pendingDelivery) throw new Error('上次投递结果未确认，请先核对网页。');
-          if (binding?.chatUrl && !isGeminiChatUrl(binding.chatUrl)) throw new Error('原绑定没有有效的网页对话标识，请检查后重新绑定。');
-
-          if (activeDiscoveryPromise) await activeDiscoveryPromise;
-          if (modelProbes.has(sessionId)) await modelProbes.get(sessionId).catch(() => {});
-          const retryTab = takeFirstTab(sessionId, binding, rt);
-          const targetHandle = await acquireTargetSession(binding, signal, { retryTab, sid: sessionId });
-          const { tab, client, cdpSessionId } = targetHandle;
-          turn = {
-            sessionId,
-            sessionAlias,
-            signal,
-            hasTools,
-            binding,
-            targetHandle,
-            tab,
-            client,
-            cdpSessionId,
-            baselineCount: 0,
-            baselineResponseIds: [],
-            baselineTextHeads: [],
-            baselineThoughtHeads: [],
-            baselineUserCount: 0,
-            lastText: '',
-            emittedThoughts: '',
-            lastThoughts: '',
-            lastContainerId: '',
-            latestHref: tab.url,
-            latestTitle: tab.title,
-            expectedChatId: (binding && binding.chatUrl) ? extractGeminiChatId(binding.chatUrl) : null,
-            wait: null,
-            waitPolicy: rt.waitPolicy,
-            onConnectorStatus: status => recordConnector(rt, turn.latestHref || tab.url, status),
-            systemHash: binding?.lastSystemHash || '',
-            runningTools: 0,
-            pendingToolCalls: [],
-            emittedToolCallIds: new Set(),
-            lastObservedMsgCount: msgs.length,
-            seenInjectionHashes: new Set(),
-            seenInjectionIds: new Set(msgs.map(m => m.id).filter(Boolean)),
-            pendingInjections: [],
-            pendingImages: [],
-            imageCalls: new Set(),
-            injectionDrainCount: 0,
-            drainedSubTurns: [],
-            wakeResolvers: [],
-            hadToolCalls: false,
-            awaitingPostToolText: false,
-            stoppedWaiting: false,
-            disposed: false,
-            reconnectCount: 0,
-          };
-          if (sessionId) activeTurns.set(sessionId, turn);
-
-          const readyDeadline = Date.now() + Math.max(readyTimeoutMs, 60000);
-          let readyState = null;
-          let createdDoc, tracked;
-          let settledHistoryChecks = 0;
-          let prevHistCount = -1;
-          while (Date.now() < readyDeadline) {
-            if (turn.disposed || (signal && signal.aborted)) break;
-            readyState = await readReadyProbe(targetHandle, { binding, signal, wake: !turn.triedResume });
-            if (readyState?.resumedTab) turn.triedResume = true;
-            // The sidebar can become interactive before the composer. Arm the
-            // observer on the first expected document, never on a later return.
-            if (targetHandle.created && createdDoc === undefined && Number.isFinite(readyState?.documentId)
-                && (binding?.chatUrl ? readyState.href === binding.chatUrl : isGeminiBlankAppUrl(readyState.href))) {
-              createdDoc = readyState.documentId;
-              tracked = await managedTabs.observe(sessionId, targetHandle, readyState, binding, { signal });
-            }
-            if (readyState && readyState.ready && !readyState.busy) {
-              lastObservedNeedsLogin = false;
-              if (!targetHandle.openedExistingChat) break;
-              const docDone = !readyState.readyState || readyState.readyState === 'complete';
-              const curCount = Number(readyState.responseCount) || 0;
-              if (docDone && curCount === prevHistCount && (curCount > 0 || settledHistoryChecks >= 2)) {
-                break;
-              }
-              settledHistoryChecks = curCount === prevHistCount ? (settledHistoryChecks + 1) : 0;
-              prevHistCount = curCount;
-            } else if (readyState && readyState.needsLogin) {
-              lastObservedNeedsLogin = true;
-            }
-            await sleep(pollIntervalMs, signal);
-          }
-
-          if (!targetHandle.created && readyState && !turn.disposed) {
-            tracked = await managedTabs.observe(sessionId, targetHandle, readyState, binding, { signal });
-          }
-          if (turn.disposed || (signal && signal.aborted)) {
-            yield {
-              type: 'finish',
-              reason: { kind: 'aborted', failure: { message: turn.disposed ? 'Turn disposed.' : 'Aborted before sending prompt.', code: 'ABORTED' } },
-            };
-            return;
-          }
-          if (!readyState || !readyState.ready) {
-            if (readyState && readyState.needsLogin) {
-              lastObservedNeedsLogin = true;
-              throw new Error('Chrome 中的 Gemini 页面尚未登录 Google 账号，请先在 Chrome 登录 https://gemini.google.com 后重试。');
-            }
-            throw new Error('Gemini 网页输入框未就绪（请确认已在 Chrome 中登录 https://gemini.google.com）。');
-          }
-          if (readyState.busy) {
-            throw new Error('对应的 Gemini 网页标签页正在生成回复，请等待完成后重试。');
-          }
-          if (createdDoc !== undefined && (readyState.tabTaken || (!binding?.chatUrl && readyState.documentId !== createdDoc))) {
-            throw new Error('新打开的 Gemini 标签页在加载时已变化，消息未发送。请重试。');
-          }
-
-          turn.latestHref = readyState.href || tab.url;
-          turn.latestTitle = readyState.title || tab.title;
-
-          // Pre-send URL lock & cross-session uniqueness guard:
-          // Never send a message into a tab that navigated to another chat or belongs to another DSH session.
-          const readyChatId = extractGeminiChatId(turn.latestHref);
-          if (turn.expectedChatId && (readyChatId !== turn.expectedChatId || !matchesGeminiAccount(turn.latestHref, binding.chatUrl))) {
-            throw new Error(
-              `检测到目标 Gemini 标签页当前位于其他对话（${turn.latestHref || '未知页面'}），而非本会话绑定的对话（${binding && binding.chatUrl ? binding.chatUrl : turn.expectedChatId}）。已拒绝发送以防止跨对话串线，请切回原对话或点击「新开网页对话」后重试。`,
-            );
-          }
-          if (!turn.expectedChatId && readyChatId) {
-            const existingOwner = findBindingOwnerByChatId(bindingStore, readyChatId, sessionId);
-            if (existingOwner) {
-              throw new Error(
-                `检测到当前 Gemini 网页对话（${turn.latestHref}）已被另一个 DSH 会话（${existingOwner.alias || existingOwner.sessionId}）绑定，已拒绝发送以防止跨对话串线。`,
-              );
-            }
-            throw new Error('新标签页已离开空白对话，未发送消息。');
-          }
-
-          if (readyState.hasDraft || readyState.editing) {
-            throw new Error('网页存在未发送草稿或正在编辑，已暂停发送。' + (binding?.chatUrl ? '可点「打开对话」查看选中的标签页。' : ''));
-          }
-          const retry = targetHandle.reusedFirstTab;
-          if (retry && (retry.href !== readyState.href || retry.documentId !== readyState.documentId
-              || readyState.tabTaken !== false || readyState.userQueryCount !== 0 || readyState.responseCount !== 0 || readyState.needsLogin)) {
-            throw new Error('上次预留的 Gemini 空白页已变化，未发送消息。再次重试会新开标签页。');
-          }
-          turn.selection = { model: options?.model, reasoningEffort: options?.reasoningEffort };
-          const firstSend = !binding?.chatUrl && !binding?.tabId;
-          // Preflight can reopen a reclaimed conversation and release its CDP
-          // handle before stream() starts. The document can still be loading.
-          const documentAge = Date.now() - readyState.documentId;
-          const startingUp = firstSend || targetHandle.openedExistingChat || (documentAge >= 0 && documentAge < readyTimeoutMs);
-          try {
-            turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal, readyState, startingUp);
-          } catch (error) {
-            if (firstSend && tracked && error?.submitted === false && ['loading_timeout', 'unverified'].includes(error.status)) {
-              rememberFirstTab(turn, readyState, rt);
-            }
-            throw error;
-          }
-          if (!parseWebModelLabel(options?.model) && discoveredWebModels.length === 0) {
-            await probeModelMenuOnPage(client, cdpSessionId, signal, { page: readyState });
-          }
-          // Check the full history *after* model selection: a rerender can
-          // change old replies without changing the last container or count.
-          if (binding?.chatUrl && onWebTurnsPulled) {
-            const check = await coordinator.sync(sessionId, { mode: 'before_send', target: targetHandle, signal });
-            if (check.status === 'tab_unresponsive') {
-              throw Object.assign(new Error(check.message), { code: 'CDP_EVALUATE_TIMEOUT', submitted: false });
-            }
-            if (!['in_sync', 'dsh_ahead'].includes(check.status)) throw new Error(check.message || '同步尚未完成，已暂停发送。');
-            // Preflight may just have proved delivery of a previously uncertain prompt.
-            const settled = bindingStore.get(sessionId);
-            if (settled?.chatUrl !== binding.chatUrl || settled.pendingDelivery) throw new Error('投递状态或绑定已变化，请核对后重试。');
-            turn.binding = binding = settled;
-          }
-          turn.hostTurn = captureHostTurn?.(sessionId);
-          if (useDeliveryRoutes && sessionId) turn.toolRoute = crypto.randomBytes(12).toString('hex');
-          const outbound = buildGeminiOutboundPrompt({
-            messages: msgs, system: options?.system, binding, sessionId, sessionAlias, sessionMeta,
-            toolRoute: turn.toolRoute,
-            mcpMentionName: rt.mcpMentionName, queuedPassiveInjections: queuedPassive, resolveAttachmentPath,
-          });
-          const { promptText, mentionName, outboundImages, systemHash, contextReceipt, retryId, retryImages, supplement } = followups.attach(sessionId, binding, outbound);
-          turn.contextReceipt = contextReceipt;
-          turn.systemHash = systemHash;
-          turn.mentionName = mentionName;
-
-          // Model switches can re-render the page. Do not silently accept a new tail.
-          const preSendBaseline = await evalJson(client, buildReadyAndBaselineScript(), cdpSessionId);
-          if (!preSendBaseline?.ready || preSendBaseline.busy || preSendBaseline.hasDraft || preSendBaseline.editing || turn.disposed
-            || (preSendBaseline.tabTaken && !readyState.tabTaken)
-            || (startingUp && (preSendBaseline.href !== readyState.href || preSendBaseline.documentId !== readyState.documentId))
-            || extractGeminiChatId(preSendBaseline.href) !== turn.expectedChatId
-            || (binding?.chatUrl && !matchesGeminiAccount(preSendBaseline.href, binding.chatUrl))
-            || preSendBaseline.lastUserId !== readyState.lastUserId || preSendBaseline.responseCount !== readyState.responseCount
-            || preSendBaseline.userQueryCount !== readyState.userQueryCount || preSendBaseline.lastUserText !== readyState.lastUserText) {
-            if (!turn.disposed && binding?.chatUrl && onWebTurnsPulled) coordinator.holdAfterAdmission(sessionId, binding.chatUrl);
-            throw new Error('发送前网页内容或标签页状态已变化，请核对后重试。');
-          }
-          resetTurnStreamingState(turn, preSendBaseline);
-
-          try {
-            await submitBoundPrompt(turn, preSendBaseline, journal, {
-              promptText, images: outboundImages, retryImages, supplement, pollIntervalMs, mentionTimeoutMs,
-            });
-            followups.attempted(sessionId, retryId, true);
-          } catch (error) {
-            followups.attempted(sessionId, retryId, false, turn.deliveryId);
-            throw error;
-          }
-          if (sessionId) pendingSessionInjections.delete(sessionId);
-          turn.wait = startReplyWait(turn.waitPolicy);
-          // Hold sessionStartLocks until after insertAndSendToComposer finishes so concurrent starts cannot interleave typing.
-          if (releaseStartLock) {
-            releaseStartLock();
-            releaseStartLock = null;
-          }
-        }
-
-        let consecutiveEvalErrors = 0;
-        let completedNormally = false;
-        while (true) {
-          if (turn.disposed || turn.stoppedWaiting) {
-            if (reasoningBlockOpen) {
-              yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-              reasoningBlockOpen = false;
-            }
-            yield* closeTextBlock();
-            yield {
-              type: 'finish',
-              reason: { kind: 'aborted', failure: { message: turn.stoppedWaiting ? '已停止等待，Gemini 网页仍可继续生成。' : 'Turn disposed.', code: 'ABORTED' } },
-            };
-            return;
-          }
-          if (signal && signal.aborted) {
-            if (turn.expectedChatId && turn.phase !== 'sending') {
-              await evalJson(turn.client, buildClickStopScript(turn.expectedChatId), turn.cdpSessionId).catch(() => {});
-            }
-            if (reasoningBlockOpen) {
-              yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-              reasoningBlockOpen = false;
-            }
-            yield* closeTextBlock();
-            yield {
-              type: 'finish',
-              reason: { kind: 'aborted', failure: { message: 'Aborted by user.', code: 'ABORTED' } },
-            };
-            return;
-          }
-
-          if (turn.pendingToolCalls.length > 0) {
-            turn.wait = null;
-            if (turn.phase === 'generating') journal.advance(turn, 'tools');
-            if (reasoningBlockOpen) {
-              yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-              reasoningBlockOpen = false;
-              stepThoughtsBuffer = '';
-            }
-            yield* closeTextBlock();
-            const batch = turn.pendingToolCalls.splice(0, turn.pendingToolCalls.length);
-            turn.hadToolCalls = true;
-            turn.awaitingPostToolText = true;
-            for (const tc of batch) {
-              if (turn.emittedToolCallIds) turn.emittedToolCallIds.add(tc.callId);
-              if (turn.bridgeCalls?.get(tc.callId)?.finishedAt) turn.bridgeCalls.delete(tc.callId);
-              const idx = nextBlockIndex++;
-              yield { type: 'block-start', index: idx, blockType: 'tool-call' };
-              yield {
-                type: 'tool-call-delta',
-                index: idx,
-                id: tc.callId,
-                name: tc.name,
-                argumentsDelta: tc.argumentsJson,
-              };
-              yield {
-                type: 'block-end',
-                index: idx,
-                block: { type: 'tool-call', id: tc.callId, name: tc.name, arguments: tc.argumentsJson },
-              };
-            }
-            turn.continuationId = batch[0].callId;
-            ownsTurnForCleanup = false;
-            yield { type: 'finish', reason: { kind: 'tool-calls' } };
-            return;
-          }
-
-          const wait = turn.wait;
-          const interval = computeNextPollIntervalMs({ stage: wait.stage, hasCandidate: !!wait.firstFrame,
-            stableSince: turn.pendingImages.length ? wait.imageIdleSince : wait.stableSince,
-            stableMs: wait.policy.stableMs, hasPendingImages: turn.pendingImages.length > 0,
-            lastProgressAt: wait.lastProgressAt, deadline: wait.deadline, now: Date.now() }, { pollIntervalMs });
-          await waitTurnTick(turn, interval, signal);
-          if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) continue;
-
-          const checking = beginPoll(turn.wait);
-          let snap;
-          try {
-            snap = await turn.reader.read(turn.client, turn.cdpSessionId, { finalRead: checking || turn.wait.fullRead });
-            consecutiveEvalErrors = 0;
-          } catch (evalErr) {
-            discardFrame(turn.wait);
-            if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) {
-              continue;
-            }
-            consecutiveEvalErrors += 1;
-            if (evalErr?.code === 'CDP_EVALUATE_TIMEOUT') {
-              // The question may already be delivered. Only resume reading
-              // this turn, never restart the send on another target.
-              if (turn.triedResume || !await resumeBoundTab(turn, turn.binding, signal)) throw evalErr;
-              turn.triedResume = true;
-              continue;
-            }
-            const clientOpen = turn.client && typeof turn.client.isOpen === 'function' ? turn.client.isOpen() : true;
-            if (!clientOpen || isCdpDisconnectError(evalErr)) {
-              const reconnectCount = Number(turn.reconnectCount) || 0;
-              if (reconnectCount < MAX_TURN_RECONNECTS) {
-                turn.reconnectCount = reconnectCount + 1;
-                await sleep(Math.min(300, pollIntervalMs), signal);
-                const reattached = await reattachExistingTurnTarget(turn, signal).catch(() => false);
-                if (reattached) {
-                  consecutiveEvalErrors = 0;
-                  continue;
-                }
-              }
-              throw evalErr;
-            }
-            if (consecutiveEvalErrors >= 3) {
-              throw evalErr;
-            }
-            continue;
-          }
-          if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) continue;
-          if (!snap) {
-            discardFrame(turn.wait);
-            if (checking) break;
-            continue;
-          }
-          // Mid-turn tab navigation circuit breaker:
-          // If the user switched the monitored Chrome tab to another Gemini chat (or a chat owned by
-          // another DSH session) while this turn was waiting, immediately abort without reading that
-          // chat's DOM, without clicking Stop on the page, and without overwriting this session's binding.
-          if (snap.href) {
-            const snapChatId = extractGeminiChatId(snap.href);
-            let navigatedAway = false;
-            let conflictOwner = null;
-            if (turn.expectedChatId) {
-              if (snapChatId !== turn.expectedChatId || !matchesGeminiAccount(snap.href, turn.binding?.chatUrl || turn.latestHref)) {
-                navigatedAway = true;
-              }
-            } else if (snapChatId) {
-              conflictOwner = findBindingOwnerByChatId(bindingStore, snapChatId, sessionId);
-              if (conflictOwner) {
-                navigatedAway = true;
-              }
-            }
-            if (navigatedAway) {
-              if (reasoningBlockOpen) {
-                yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-                reasoningBlockOpen = false;
-              }
-              yield* closeTextBlock();
-              const ownerHint = conflictOwner ? `（属于会话 ${conflictOwner.alias || conflictOwner.sessionId}）` : '';
-              yield {
-                type: 'finish',
-                reason: {
-                  kind: 'error',
-                  failure: {
-                    code: 'CDP_TAB_NAVIGATED',
-                    message: `检测到监听中的 Gemini 网页标签页已切换至其他对话（${snap.href}${ownerHint}），已立即中止读取并保留原会话绑定，避免串入其他对话内容。请切回原对话后重试。`,
-                    retryable: false,
-                  },
-                },
-              };
-              return;
-            }
-          }
-          if (snap.href) turn.latestHref = snap.href;
-          if (snap.title) turn.latestTitle = snap.title;
-          if (snap.pageError && !snap.terminal && !turn.lastText && !turn.hadToolCalls && !snap.busy) {
-            throw new Error(`Gemini 网页端返回错误提示：${snap.pageError}`);
-          }
-          if (snap.editing) throw new Error('网页正在修改历史提问，已暂停接收。');
-          if (!journal.observe(turn, snap)) {
-            discardFrame(turn.wait);
-            if (checking) break;
-            continue;
-          }
-          if (snap.terminal === 'stopped' || snap.terminal === 'failed') {
-            turn.webStopped = snap.terminal === 'stopped';
-            throw new Error(turn.webStopped ? '网页已停止生成，请核对该轮记录。' : 'Gemini 网页生成失败，请核对该轮记录。');
-          }
-          if (snap.hasNew && snap.containerId) turn.lastContainerId = String(snap.containerId).trim();
-
-          const nextThoughts = typeof snap.thoughts === 'string' ? snap.thoughts : '';
-          const thinking = Boolean(nextThoughts && nextThoughts !== turn.lastThoughts && !textBlockOpen);
-          const frame = observeReply(turn.wait, snap, { lastText: turn.lastText, afterTool: turn.awaitingPostToolText, thinking, checking });
-          if (thinking) {
-            const thoughtDelta = computeStreamingTextDelta(turn.emittedThoughts, nextThoughts);
-            if (thoughtDelta) {
-              if (!reasoningBlockOpen) {
-                reasoningBlockOpen = true;
-                reasoningBlockIndex = nextBlockIndex++;
-                stepThoughtsBuffer = '';
-                yield { type: 'block-start', index: reasoningBlockIndex, blockType: 'reasoning' };
-              }
-              turn.emittedThoughts += thoughtDelta;
-              stepThoughtsBuffer += thoughtDelta;
-              yield { type: 'reasoning-delta', index: reasoningBlockIndex, text: thoughtDelta };
-            }
-            turn.lastThoughts = nextThoughts;
-          }
-
-          const nextText = frame.text;
-          const wantsImages = turn.pendingImages.length > 0;
-          if (wantsImages && !snap.busy && snap.hasDraft) {
-            throw Object.assign(new Error('网页存在未发送草稿，已暂停补发图片。'), { code: 'DRAFT_EXISTS', submitted: false });
-          }
-          const imageReady = wantsImages && imageDrainReady(turn, snap, frame, thinking);
-          if (checking && Date.now() >= wait.deadline && (wantsImages && !imageReady || turn.runningTools)
-            && !turn.wait.firstFrame && !frame.changed && !snap.busy && !thinking) break;
-          if (frame.changed) {
-            turn.awaitingPostToolText = false;
-            turn.lastText = nextText;
-            const delta = reply.observe(nextText);
-            if (delta) {
-              if (reasoningBlockOpen) {
-                yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-                reasoningBlockOpen = false;
-                stepThoughtsBuffer = '';
-              }
-              if (!textBlockOpen) {
-                textBlockOpen = true;
-                textBlockIndex = nextBlockIndex++;
-                yield { type: 'block-start', index: textBlockIndex, blockType: 'text' };
-              }
-              yield { type: 'text-delta', index: textBlockIndex, text: delta };
-            }
-          } else if (frame.settled || frame.expired || imageReady) {
-            if ((wantsImages && !imageReady) || turn.runningTools) {
-              if (frame.expired) break;
-              if (turn.runningTools) wait.stableSince = null;
-              continue;
-            }
-            if (imageReady || (!wantsImages && (frame.settled || (turn.awaitingPostToolText && snap.hasNew && !snap.recycledText)))) {
-              const hasQueuedInjections = Boolean(turn.pendingInjections && turn.pendingInjections.length > 0);
-              const hasQueuedImages = Boolean(turn.pendingImages && turn.pendingImages.length > 0);
-              if (hasQueuedInjections || hasQueuedImages) {
-                if (turn.injectionDrainCount >= MAX_INJECTION_DRAIN_COUNT) throw new Error('本轮补发次数已达上限，仍有未处理内容。');
-                // Keep this batch until the web page acknowledges the new query.
-                let nextBaseline = null;
-                try {
-                  nextBaseline = await evalJson(turn.client, buildReadyAndBaselineScript(), turn.cdpSessionId);
-                } catch (drainErr) {
-                  if (
-                    !turn.disposed &&
-                    !(signal && signal.aborted) &&
-                    isCdpDisconnectError(drainErr) &&
-                    (Number(turn.reconnectCount) || 0) < MAX_TURN_RECONNECTS
-                  ) {
-                    turn.reconnectCount = (Number(turn.reconnectCount) || 0) + 1;
-                    const reattached = await reattachExistingTurnTarget(turn, signal).catch(() => false);
-                    if (reattached) {
-                      nextBaseline = await evalJson(turn.client, buildReadyAndBaselineScript(), turn.cdpSessionId).catch(() => null);
-                    } else {
-                      throw drainErr;
-                    }
-                  } else {
-                    throw drainErr;
-                  }
-                }
-                if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length) continue;
-                if (!sameFollowupTarget(turn, nextBaseline) || nextBaseline.hasDraft || nextBaseline.editing) {
-                  throw new Error('补发前会话状态已改变，已暂停。');
-                }
-                if (nextBaseline.busy) {
-                  discardFrame(turn.wait);
-                  continue;
-                }
-                if (!nextBaseline.ready) throw new Error('网页输入框尚未就绪，已暂停补发。');
-                if (!turn.runningTools) {
-                  turn.verifiedSelection = await applySelection(turn, turn.selection, turn.expectedChatId, signal, nextBaseline);
-                  if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length || turn.runningTools) continue;
-                  const queuedBatch = turn.pendingInjections.slice();
-                  const queuedImages = turn.pendingImages.slice();
-                  const passiveBatch = sessionId && pendingSessionInjections.has(sessionId)
-                    ? pendingSessionInjections.get(sessionId)
-                    : [];
-                  const { promptText: injectionText, contextReceipt } = buildFollowupEnvelope(turn.contextReceipt, [...passiveBatch, ...queuedBatch]);
-                  const userImages = queuedBatch.filter(item => item.isHumanUser).flatMap(item => item.images || []);
-                  if (injectionText || queuedImages.length > 0 || userImages.length > 0) {
-                    if (reasoningBlockOpen) {
-                      yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-                      reasoningBlockOpen = false;
-                      stepThoughtsBuffer = '';
-                    }
-                    yield* closeTextBlock();
-                    if (turn.disposed || turn.stoppedWaiting || signal?.aborted || turn.pendingToolCalls.length || turn.runningTools) continue;
-                    reply = createReplyText();
-                    if (!turn.lastText && imageReady) anchorEmptyToolTurn(turn);
-                    else turn.drainedSubTurns.push({
-                      origin: 'dsh',
-                      userHash: turn.webUserHash,
-                      userMessageId: turn.contextReceipt.targetMessageIds.at(-1),
-                      assistantText: turn.lastText,
-                      webTurnIdx: turn.baselineUserCount,
-                      containerId: turn.lastContainerId || turn.ackUserId,
-                      deliveryId: turn.deliveryId,
-                    });
-                    turn.previousDelivery = bindingStore.get(sessionId)?.pendingDelivery;
-                    resetTurnStreamingState(turn, nextBaseline);
-                    turn.injectionDrainCount += 1;
-                    turn.contextReceipt = contextReceipt;
-                    let promptText = injectionText;
-                    if (turn.toolRoute) {
-                      turn.toolRoute = crypto.randomBytes(12).toString('hex');
-                      const hint = toolRouteHint(turn.sessionAlias || sessionId, turn.toolRoute);
-                      promptText = [`<dsh-bind>${hint}</dsh-bind>`, injectionText].filter(Boolean).join('\n\n');
-                    }
-                    await submitBoundPrompt(turn, nextBaseline, journal, {
-                      promptText, images: userImages, toolImages: queuedImages, followup: true, pollIntervalMs, mentionTimeoutMs,
-                    });
-                    turn.previousDelivery = null;
-                    turn.pendingInjections.splice(0, queuedBatch.length);
-                    turn.pendingImages.splice(0, queuedImages.length);
-                    if (sessionId) pendingSessionInjections.delete(sessionId);
-                    turn.wait = startReplyWait(turn.waitPolicy);
-                    continue;
-                  }
-                }
-              }
-            }
-            completedNormally = frame.settled;
-            break;
-          }
-        }
-
-        turn.wait = null;
-        if (!completedNormally) {
-          turn.timedOut = true;
-          if (reasoningBlockOpen) {
-            yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-            reasoningBlockOpen = false;
-          }
-          yield* closeTextBlock();
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'error',
-              failure: {
-                message: canRecoverReply(bindingStore.get(sessionId)) ? '等待 Gemini 回复超时，网页已保留。稍后可在会话面板找回回复。' : '等待 Gemini 回复超时，网页已保留。请先核对原提问，勿重复发送。',
-                code: 'CDP_TIMEOUT',
-                retryable: false,
-              },
-            },
-          };
-          return;
-        }
-
-        const finalText = turn.lastText;
-        if (!finalText) {
-          throw new Error('等待 Gemini 网页端回复超时，未捕获到新回复内容。');
-        }
-
-        if (reasoningBlockOpen) {
-          yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-          reasoningBlockOpen = false;
-        }
-        yield* closeTextBlock();
-
-        if (sessionId) {
-          const nextChatUrl = bindingStore.get(sessionId)?.chatUrl;
-          if (!turn.expectedChatId || extractGeminiChatId(nextChatUrl) !== turn.expectedChatId) throw new Error('会话绑定已变化。');
-          const syncableList = collectSyncableMessages(msgs);
-          const syncedCount = syncableList.length + (finalText ? 1 : 0);
-          const dshPairCount = typeof getDshConversationTurns === 'function'
-            ? ((await Promise.resolve(getDshConversationTurns(sessionId)).catch(() => [])) || []).length + (finalText ? 1 : 0)
-            : Math.ceil(syncedCount / 2);
-          journal.finish(turn, {
-            previousAssistantId: msgs.findLast(m => m.role === 'assistant')?.id,
-            // A tool continuation may only occupy the last block. Never
-            // accept a discarded preview as evidence for the final message.
-            streamedTexts: reply.text ? [reply.text] : [],
-            binding: turn.binding,
-            chatUrl: nextChatUrl,
-            tabId: turn.tab.id,
-            title: turn.latestTitle,
-            alias: turn.sessionAlias || (turn.binding && turn.binding.alias) || '',
-            systemHash: turn.systemHash,
-            finalText: finalText || '',
-            webTurnIdx: turn.baselineUserCount,
-            containerId: turn.lastContainerId || turn.ackUserId || '',
-            extraEntries: turn.drainedSubTurns || [],
-            dshPairCount,
-            syncedCount,
-          });
-        }
-
-        yield { type: 'finish', reason: { kind: 'stop' } };
+        if (isContinuation) await continueTurn(turn, signal, msgs);
+        else await startTurn(turn, options, msgs);
+        yield* receive(turn, msgs, () => { handedOff = true; });
       } catch (err) {
-        if (err?.code === 'CDP_EVALUATE_TIMEOUT' && sessionId && !bindingStore.get(sessionId)?.pendingDelivery) {
+        if (!turn.disposed && err?.code === 'CDP_EVALUATE_TIMEOUT' && sessionId && !bindingStore.get(sessionId)?.pendingDelivery) {
           setSyncState(sessionId, 'tab_unresponsive', err.message);
         }
-        if (err?.code === 'WEB_TURN_CHANGED' && turn?.binding?.chatUrl && onWebTurnsPulled) {
+        if (!turn.disposed && err?.code === 'WEB_TURN_CHANGED' && turn.binding?.chatUrl && onWebTurnsPulled) {
           coordinator.holdAfterAdmission(sessionId, turn.binding.chatUrl);
         }
         if (sharedBrowserClient && !sharedBrowserClient.isOpen()) {
           sharedBrowserClient = null;
         }
-        if (reasoningBlockOpen) {
-          yield { type: 'block-end', index: reasoningBlockIndex, block: { type: 'reasoning', text: stepThoughtsBuffer } };
-        }
-        yield* closeTextBlock();
-        if ((turn && turn.disposed) || (signal && signal.aborted)) {
-          yield {
-            type: 'finish',
-            reason: {
-              kind: 'aborted',
-              failure: {
-                message: (turn && turn.disposed) ? 'Turn disposed.' : 'Aborted.',
-                code: 'ABORTED',
-              },
-            },
-          };
-          return;
-        }
-        yield {
-          type: 'finish',
-          reason: {
-            kind: 'error',
-            failure: {
-              message: (err && err.message) || String(err),
-              code: err?.code || 'CDP_ERROR',
-              ...(err?.submitted === false || ['SUBMIT_UNCONFIRMED', 'CDP_EVALUATE_TIMEOUT'].includes(err?.code) ? { retryable: false } : {}),
-            },
-          },
-        };
+        const aborted = turn.disposed || signal?.aborted;
+        const noRetry = err?.submitted === false || err?.retryable === false || ['SUBMIT_UNCONFIRMED', 'CDP_EVALUATE_TIMEOUT'].includes(err?.code);
+        const failure = aborted ? { code: 'ABORTED', message: turn.disposed ? 'Turn disposed.' : 'Aborted.' }
+          : { code: err?.code || 'CDP_ERROR', message: err?.message || String(err), ...(noRetry && { retryable: false }) };
+        yield { type: 'finish', reason: { kind: aborted ? 'aborted' : 'error', failure } };
       } finally {
-        if (releaseStartLock) {
-          releaseStartLock();
-          releaseStartLock = null;
-        }
-        if (ownsTurnForCleanup && turn) {
-          try {
-            if (!turn.disposed && !signal?.aborted && !turn.stoppedWaiting && (turn.pendingImages.length || turn.pendingInjections.length)) {
-              followups.retain(turn, bindingStore.get(sessionId));
-            }
-            journal.interrupt(turn);
-          } finally {
-            if (sessionId && activeTurns.get(sessionId) === turn) {
-              await disposeActiveTurn(sessionId, { clearReplay: true, external: false });
-            } else if (turn.targetHandle) {
-              await turn.reader?.dispose(turn.client, turn.cdpSessionId);
-              try { await turn.targetHandle.release(); } catch (_) { /* ignore */ }
-            }
-          }
-        }
+        if (!handedOff) await finishTurn(turn);
       }
     },
   };

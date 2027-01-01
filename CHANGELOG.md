@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Gemini Web Native For DSH / DSH 原生 Gemini Web 会话 (`dsh-plugin` v0.3.0)
 
+- Unified send, wait and recovery checks. Background sync leaves manually held input in the queue. Unbinding invalidates pending starts and stale sync callbacks, including when a session reopens with the same chat URL.
+- Separated submission from reply streaming and isolated panel actions from rendering. Cross-model history skips passive developer snapshots and repeated copies of the same runtime notice while preserving user input, active notices and summaries.
+- Removed seven legacy manual-sharing RPCs from the DSH service. External callers should use `unbindCdpSession` to remove a binding. The standalone bridge retains its manual API. Switching the binding store clears temporary access grants.
+- Fixed a false history warning when Gemini filled an empty tool response after a verified image follow-up. The plugin records the missing fingerprint once and keeps the saved final answer unchanged.
+- Shortened the repeated tool routing hint. Calls from one submission share an identifier, and follow-ups get a fresh one. Untagged calls already running at interruption now delay recovery until they finish without entering the reply log.
 - Made the entire Gemini Web summary clickable. Its arrow shows the open state and each action works independently. A hidden dock now shows elapsed time in the session header when space permits. Opening the dock brings the stage, timer and **Stop waiting locally** together on the summary. Recovery and sync alerts remain visible.
 - Added read-only progress checks after an interrupted or timed-out reply. **Resume receiving** opens a live preview. **Recover reply** verifies the original question, web response, tool activity and local history before saving a reply on request.
 - Scoped bridge calls to individual submissions. Verified calls that missed native cards appear in a collapsed log under the recovered reply. Arguments, output and error text stay out of the log and the log stays out of model context.

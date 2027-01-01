@@ -5,7 +5,9 @@ import { createBridgeRuntime } from './bridge/session-pool.js';
 import { createWebTurnWriter } from './host/web-turn-writer.js';
 import { createChromeProfileManager } from './host/chrome-profile.js';
 import { clearInterruptedImports } from './host/import-turn.js';
-import { createAdmissionGate, startActiveSync } from './host/admission.js';
+import { createSessionSync } from './host/session-sync.js';
+import { bindingSummary } from './sync/session-state.js';
+import { canSend } from './sync/policy.js';
 import { watchModelSelections } from './host/model-selection.js';
 import { effortName } from './cdp/model-picker.js';
 import { tabSettings, validTabIdle, validTabLimit } from './cdp/managed-tabs.js';
@@ -97,38 +99,24 @@ export function apply(ctx, config = {}) {
   // strictly for main conversation steps; hand-built plugin calls (auto-title, Timeline, compaction,
   // translation, future hooks) are neither frozen nor originated from `agent/pre-step`.
   const activeAgentSteps = new Map();
-  const stepAbortCleanups = new Map();
   let seenFrozenLoopRequest = false;
-  const clearStepActive = (sid) => {
-    if (!sid) return;
+  function clearStepActive(sid) {
+    const step = activeAgentSteps.get(sid);
+    if (!step) return;
     activeAgentSteps.delete(sid);
-    const cleanups = stepAbortCleanups.get(sid);
-    if (cleanups) {
-      stepAbortCleanups.delete(sid);
-      for (const fn of cleanups) {
-        try { fn(); } catch (_) { /* ignore */ }
-      }
-    }
-  };
-  const markStepActive = (sid, signal) => {
-    if (!sid) return;
-    activeAgentSteps.set(sid, (activeAgentSteps.get(sid) || 0) + 1);
-    if (signal && typeof signal.addEventListener === 'function') {
-      const onAbort = () => clearStepActive(sid);
-      const cleanup = () => {
-        if (typeof signal.removeEventListener === 'function') {
-          signal.removeEventListener('abort', onAbort);
-        }
-      };
-      let cleanups = stepAbortCleanups.get(sid);
-      if (!cleanups) {
-        cleanups = new Set();
-        stepAbortCleanups.set(sid, cleanups);
-      }
-      cleanups.add(cleanup);
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-  };
+    for (const cleanup of step) cleanup();
+  }
+  function markStepActive(sid, signal) {
+    const step = activeAgentSteps.get(sid) || new Set();
+    activeAgentSteps.set(sid, step);
+    if (!signal?.addEventListener) return;
+    const onAbort = () => clearStepActive(sid);
+    step.add(() => signal.removeEventListener?.('abort', onAbort));
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  ctx.effect(() => () => {
+    for (const sid of activeAgentSteps.keys()) clearStepActive(sid);
+  }, 'gemini: step listeners');
   ctx.on('agent/pre-step', async (payload, next) => {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
     const isTargetCdp = payload && payload.modelSelection && payload.modelSelection.provider === GEMINI_CDP_PROVIDER_ID;
@@ -146,7 +134,7 @@ export function apply(ctx, config = {}) {
   });
   ctx.on('agent/request-finish', async (payload, next) => {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
-    if (sid) clearStepActive(sid);
+    if (sid && ctx.agents.get(sid) === payload.agent) clearStepActive(sid);
     return next();
   });
 
@@ -241,6 +229,7 @@ export function apply(ctx, config = {}) {
     },
     onSelectionResult: (sid, selection, result) => modelChecks.record(sid, selection, result),
     onBindingCommitted: () => { runtime.refreshPool(); },
+    onBindingRemoved: sid => sessions.bindingRemoved(sid),
     onTabError: message => ctx.logger?.warn?.(`[gemini] ${message}`),
     flushSession: async sid => {
       const service = ctx.get?.('sessions') || ctx.sessions;
@@ -283,7 +272,7 @@ export function apply(ctx, config = {}) {
       }
       if (seenFrozenLoopRequest) return false;
       const sid = options && options.sessionId ? String(options.sessionId) : '';
-      return Boolean(sid && (activeAgentSteps.get(sid) || 0) > 0);
+      return activeAgentSteps.has(sid);
     },
     routeAuxiliary: routeAuxiliaryToApiModel,
   });
@@ -291,85 +280,10 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => geminiAdapter.startTabCleanup(), 'gemini: idle tab cleanup');
   ctx.effect(() => geminiAdapter.startReplyMonitor(), 'gemini: interrupted replies');
 
-  const gate = createAdmissionGate({ bindingStore: geminiBindingStore, adapter: geminiAdapter,
-    getAgent: sid => ctx.agents.get(sid), logger: ctx.logger });
-  const retryQueueWarning = '队列中还有等待确认的消息。请先在输入框上方发送或移除这些消息，再更换网页对话。';
-  function hasWaitingRetries(sid) {
-    const binding = geminiBindingStore.get(sid);
-    if (!binding?.parkedInputs?.some(p => p?.reviewRetry)) return false;
-    const agent = ctx.agents.get(sid);
-    return !agent || agent.status !== 'idle' || !!gate.retryQueue(sid, binding).retryQueueCount;
-  }
-  function clearSessionSync(sid) {
-    geminiAdapter.retireSessionTabs(sid);
-    modelChecks.clear(sid);
-    writer.clearSession(sid);
-    gate.clear(sid);
-    geminiAdapter.clearSyncState(sid);
-  }
-  const synchronize = async (sid, options) => {
-    if (['rebind_fresh', 'dsh_wins'].includes(options.mode) && hasWaitingRetries(sid)) {
-      return { ok: false, status: 'stale_confirmation', message: retryQueueWarning };
-    }
-    if (options.mode === 'pull' && !options.retryToken && gate.queued(sid)) {
-      gate.protectWaitingInputs(sid, { status: geminiAdapter.getSyncState(sid).syncStatus });
-    }
-    const result = await geminiAdapter.syncSessionFromWeb(sid, options);
-    if (result.status === 'rebound_fresh') gate.clear(sid);
-    else if (result.status !== 'delivery_cleared' && options.mode !== 'recover_reply') {
-      const resumed = gate.resume(sid, result, { manual: options.mode !== 'auto_pull', retryToken: options.retryToken });
-      if (options.retryToken && result.ok && !resumed) {
-        if (result.hasDraft) return { ...result, ok: false, status: 'draft' };
-        return { ok: false, status: 'stale_confirmation', message: '队列或会话状态已变化，未发送。请重新核对。' };
-      }
-    }
-    return result;
-  };
-  ctx.effect(() => {
-    const poller = startActiveSync({
-      listActive: () => runtime.buildBridgeState().exposedSessions.map(s => s.sessionId),
-      isLive: sid => !!ctx.agents.get(sid) && !isSessionTurnOpen(sid) && !!geminiBindingStore.get(sid)?.chatUrl,
-      sync: (sid, signal) => synchronize(sid, { mode: 'auto_pull', signal }),
-    });
-    return () => { poller.dispose(); gate.dispose(); };
-  }, 'gemini: active binding reconciliation');
-
-  // Also check immediately on entering a live session, without waiting a full poll interval.
-  const autoPullTimers = new Map();
-  const autoPullAttemptAt = new Map();
-  function scheduleAutoPull(sessionId, delayMs = 1500) {
-    const sid = String(sessionId || '').trim();
-    if (!sid) return;
-    let binding = null;
-    try { binding = geminiBindingStore.get(sid); } catch (_) { binding = null; }
-    if (!binding || !binding.chatUrl) return;
-    if (geminiAdapter.hasActiveTurn(sid)) return;
-    if (autoPullTimers.has(sid)) return;
-    const now = Date.now();
-    if ((now - (autoPullAttemptAt.get(sid) || 0)) < 5000) return;
-    autoPullAttemptAt.set(sid, now);
-    const timer = setTimeout(() => {
-      autoPullTimers.delete(sid);
-      let current = null;
-      try { current = geminiBindingStore.get(sid); } catch (_) { current = null; }
-      if (!current?.chatUrl || !ctx.agents.get(sid) || isSessionTurnOpen(sid)) return;
-      Promise.resolve(synchronize(sid, { mode: 'auto_pull' }))
-        .then((res) => {
-          if (res && res.pulledCount > 0) {
-            runtime.refreshPool();
-            ctx.logger?.info?.(`[gemini] Auto-pulled ${res.pulledCount} web turn(s) for session ${sid}.`);
-          }
-        })
-        .catch(() => { /* quiet background sync */ });
-    }, delayMs);
-    timer.unref?.();
-    autoPullTimers.set(sid, timer);
-  }
-  ctx.effect(() => () => {
-    for (const timer of autoPullTimers.values()) clearTimeout(timer);
-    autoPullTimers.clear();
-    autoPullAttemptAt.clear();
-  }, 'gemini: auto-pull-on-return timers');
+  const sessions = createSessionSync({ adapter: geminiAdapter, runtime, writer, modelChecks,
+    getAgent: sid => ctx.agents.get(sid), clearStepActive, logger: ctx.logger });
+  const { gate, scheduleAutoPull, synchronize } = sessions;
+  ctx.effect(sessions.start, 'gemini: active binding reconciliation');
 
   // Real-time native echo/replay of MCP tool calls back into the active DSH Gemini Web CDP turn:
   // 1. The instant a proxied DSH tool starts via LocalMCP, notify geminiAdapter with its live
@@ -384,17 +298,18 @@ export function apply(ctx, config = {}) {
     if (!imageMeta?.replayId) return { queued: false, position: 0 };
     return geminiAdapter.queueTurnImageDelivery(imageMeta.sessionId, imageMeta);
   });
-  ctx.on('agent/turn-stopping', async (payload) => {
-    const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
-    if (sid) {
-      clearStepActive(sid);
-      await geminiAdapter.confirmSessionDelivery(sid).catch(err => ctx.logger?.warn?.(`[gemini] ${sid}: ${err.message}`));
-      await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-      runtime.releaseProvisionalSession(sid);
-    }
+  ctx.on('agent/turn-stopping', async ({ agent }) => {
+    const sid = agent?.id;
+    if (!sid || ctx.agents.get(sid) !== agent) return;
+    const current = gate.track(sid);
+    clearStepActive(sid);
+    await geminiAdapter.confirmSessionDelivery(sid).catch(err => ctx.logger?.warn?.(`[gemini] ${sid}: ${err.message}`));
+    if (!current()) return;
+    runtime.releaseProvisionalSession(sid);
+    await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
   });
   ctx.on('agent/status', ({ agent, status }) => {
-    if (agent?.id && status === 'idle') {
+    if (agent?.id && status === 'idle' && ctx.agents.get(agent.id) === agent) {
       // The coordinator still owns the lock. Only its successful commit may
       // release parked input. Recovery must never wake a queued question.
       if (writer.isImporting(agent)) return;
@@ -408,42 +323,22 @@ export function apply(ctx, config = {}) {
   });
   ctx.on('agent/error', (payload) => {
     const sid = payload && payload.agent && payload.agent.id ? String(payload.agent.id) : '';
-    if (sid) {
+    if (sid && ctx.agents.get(sid) === payload.agent) {
       clearStepActive(sid);
       // After step/start the submitted prompt belongs to the transcript and
       // delivery journal. Only review *other* attempts still in the inbox.
-      if (payload.error?.code === 'CDP_EVALUATE_TIMEOUT' && ctx.agents.get(sid) === payload.agent) {
+      if (payload.error?.code === 'CDP_EVALUATE_TIMEOUT') {
         try { gate.protectWaitingInputs(sid, { status: 'tab_unresponsive' }, { failedTurn: true }); }
         catch (error) { ctx.logger?.warn?.(`[gemini] ${sid}: ${error.message}`); }
       }
       runtime.releaseProvisionalSession(sid);
     }
   });
-  ctx.on('agent/disposed', ({ agent }) => {
-    if (agent && agent.id) {
-      const sid = String(agent.id);
-      gate.detach(sid, agent);
-      const live = ctx.agents.get(sid);
-      if (live && live !== agent) return;
-      runtime.handleAgentDisposed(agent);
-      clearStepActive(sid);
-      modelChecks.clear(sid);
-      writer.clearSession(sid);
-      geminiAdapter.clearSyncState(sid, { keepMonitor: true });
-      geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-      runtime.releaseProvisionalSession(sid);
-    }
-  });
+  ctx.on('agent/disposed', ({ agent }) => sessions.detach(agent));
   ctx.on('workspace/session-deleted', (req) => {
-    const ids = Array.isArray(req && req.sessionIds) ? req.sessionIds : [];
-    for (const rawId of ids) {
-      const sid = String(rawId || '').trim();
-      if (!sid) continue;
-      clearStepActive(sid);
-      clearSessionSync(sid);
-      geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-      geminiBindingStore.delete(sid);
-      try { runtime.removeSession(sid); } catch (_) { /* ignore */ }
+    for (const id of Array.isArray(req?.sessionIds) ? req.sessionIds : []) {
+      const sid = String(id || '').trim();
+      sessions.unbind(sid, { deleted: true }).catch(err => ctx.logger?.warn?.(err.message));
     }
   });
   ctx.on('tools/pre-execute', async (exec, next) => {
@@ -491,22 +386,14 @@ export function apply(ctx, config = {}) {
             text: '工具暴露已自动跟随「DSH 会话 ↔ Gemini 网页对话」绑定，无需手动接入、移出或设置默认目标。请在当前会话选择 Gemini Web 模型并发送消息；绑定成功后网页端即可调用本会话工具，后续切换其他模型也不受影响。使用 /gemini status 可查看活跃与休眠会话。',
           };
         }
-        if (sub === 'unbind' || sub === 'remove' || sub === 'stop' || sub === 'pause') {
-          const sid = agent && agent.id ? String(agent.id) : '';
-          if (!sid) {
-            return { kind: 'error', text: '无法确定当前 DSH 会话。' };
-          }
-          if (hasWaitingRetries(sid)) return { kind: 'error', text: retryQueueWarning };
-          clearSessionSync(sid);
-          await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-          const removed = geminiBindingStore.delete(sid);
-          runtime.refreshPool();
-          return {
-            kind: 'success',
-            text: removed
+        if (['unbind', 'remove', 'stop', 'pause'].includes(sub) || (sub === 'cdp' && extra.toLowerCase() === 'unbind')) {
+          if (!agent?.id) return { kind: 'error', text: '无法确定当前 DSH 会话。' };
+          try {
+            const removed = await sessions.unbind(String(agent.id));
+            return { kind: 'success', text: removed
               ? '已解除当前 DSH 会话与 Gemini 网页对话的绑定，对应工具已随绑定自动移出；下次使用 Gemini Web 发消息时会自动新建网页对话并重新接入。'
-              : '当前 DSH 会话尚未绑定 Gemini 网页对话，没有需要移出的工具。',
-          };
+              : '当前 DSH 会话尚未绑定 Gemini 网页对话，没有需要移出的工具。' };
+          } catch (error) { return { kind: 'error', text: error.message }; }
         }
         if (sub === 'clear') {
           return {
@@ -549,22 +436,6 @@ export function apply(ctx, config = {}) {
               };
             }
           }
-          if (extra.toLowerCase() === 'unbind') {
-            const sid = agent && agent.id ? String(agent.id) : '';
-            if (sid) {
-              if (hasWaitingRetries(sid)) return { kind: 'error', text: retryQueueWarning };
-              clearSessionSync(sid);
-              await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-            }
-            const removed = geminiBindingStore.delete(agent && agent.id);
-            runtime.refreshPool();
-            return {
-              kind: 'success',
-              text: removed
-                ? '已解除当前 DSH 会话与 Gemini 网页对话的绑定，下次使用 Gemini Web 发消息时将自动新建网页对话。'
-                : '当前 DSH 会话尚未绑定网页端 Gemini 对话。',
-            };
-          }
           if (extra.toLowerCase() === 'sync') {
             try {
               const res = await synchronize(agent && agent.id, { mode: 'pull' });
@@ -587,18 +458,13 @@ export function apply(ctx, config = {}) {
                   text: res.message || '当前会话或网页端正在生成回复，请完成后再同步。',
                 };
               }
-              if (res.status === 'in_sync' || res.status === 'dsh_ahead') {
+              if (canSend(res)) {
                 return {
                   kind: 'success',
                   text: res.status === 'dsh_ahead'
                     ? `当前已与网页端对齐（DSH 端领先 ${res.dshAheadCount || 0} 轮，下次发消息时将自动推送）。`
                     : '当前 DSH 会话与 Gemini 网页端已完全同步。',
                 };
-              }
-              if (res.status === 'rebound_fresh') {
-                if (agent && agent.id) writer.clearSession(String(agent.id));
-                runtime.refreshPool();
-                return { kind: 'success', text: '已重置当前会话的网页绑定。' };
               }
               return {
                 kind: res.ok ? 'success' : 'error',
@@ -789,30 +655,13 @@ export function apply(ctx, config = {}) {
     const bindings = {};
     for (const b of geminiBindingStore.list()) {
       if (b && b.sessionId) {
-        const ledger = b.syncLedger || null;
-        const div = (ledger && ledger.divergence) || null;
-        const realDiverged = Boolean(
-          ledger &&
-          ledger.diverged &&
-          div &&
-          div.webAheadCount > 0 &&
-          div.dshAheadCount > 0
-        );
         bindings[b.sessionId] = {
+          ...bindingSummary(b),
           ...geminiAdapter.getSyncState(b.sessionId, b),
           connectorStatus: geminiAdapter.connectorStatus(b.chatUrl),
           webModel: mapUiWebModels(geminiAdapter.currentModels({ sessionId: b.sessionId, binding: b })).find(m => m.selected) || null,
           queuedInput: gate.queued(b.sessionId, b),
           ...gate.retryQueue(b.sessionId, b),
-          chatUrl: b.chatUrl || '',
-          title: b.title || '',
-          alias: b.alias || '',
-          updatedAt: b.updatedAt || '',
-          diverged: realDiverged,
-          divergence: realDiverged ? div : null,
-          webTurnCount: (ledger && ledger.watermark && ledger.watermark.webTurnCount) || 0,
-          dshTurnCount: (ledger && ledger.watermark && ledger.watermark.dshTurnCount) || 0,
-          lastSyncedAt: (ledger && ledger.lastSyncedAt) || '',
           exposure: exposureBySession.get(b.sessionId) || { state: 'none', alias: '', lastActiveAt: null },
         };
       }
@@ -856,37 +705,6 @@ export function apply(ctx, config = {}) {
   class LocalMcpBridgeRemoteService {
     async getState() { return buildUiStateAsync(); }
     getToken() { return { token: runtime.token, url: mcpServer.url || `http://127.0.0.1:${runtime.port}/mcp` }; }
-    async exposeSession(request) {
-      runtime.exposeSession(request && request.sessionId, {
-        makeDefault: Boolean(request && request.makeDefault),
-        alias: (request && request.alias) || '',
-      });
-      return buildUiStateAsync();
-    }
-    async removeSession(request) {
-      runtime.removeSession(request && request.sessionId);
-      return buildUiStateAsync();
-    }
-    async setDefaultSession(request) {
-      runtime.setDefaultSession(request && request.sessionId);
-      return buildUiStateAsync();
-    }
-    async renameSessionAlias(request) {
-      runtime.renameSessionAlias(request && request.sessionId, request && request.alias);
-      return buildUiStateAsync();
-    }
-    async clearExposed() {
-      runtime.clearExposed();
-      return buildUiStateAsync();
-    }
-    async bindSession(request) {
-      runtime.exposeSession(request && request.sessionId, { makeDefault: true });
-      return buildUiStateAsync();
-    }
-    async unbind() {
-      runtime.clearExposed();
-      return buildUiStateAsync();
-    }
     rotateToken() { return runtime.rotateToken(); }
     async clearRecentCalls() {
       runtime.clearRecentCalls();
@@ -938,12 +756,7 @@ export function apply(ctx, config = {}) {
     }
     async unbindCdpSession(request) {
       const sid = request && request.sessionId ? String(request.sessionId) : '';
-      if (hasWaitingRetries(sid)) throw new Error(retryQueueWarning);
-      clearSessionSync(sid);
-      if (sid) await geminiAdapter.disposeActiveTurn(sid).catch(() => {});
-      const removed = geminiBindingStore.delete(sid);
-      if (sid) runtime.removeSession(sid);
-      else runtime.refreshPool();
+      const removed = await sessions.unbind(sid);
       return {
         ...(await buildUiStateAsync({ forceProbe: false })),
         cdpAction: {
@@ -970,23 +783,8 @@ export function apply(ctx, config = {}) {
     async syncCdpSession(request) {
       const sid = request && request.sessionId ? String(request.sessionId) : '';
       const mode = (request && typeof request.mode === 'string') ? request.mode : 'pull';
-      const guarded = ['merge', 'accept_revision', 'retry_delivery', 'rebind_fresh', 'dsh_wins', 'recover_reply'].includes(mode);
       const receive = mode === 'resume_reply' || mode === 'pause_reply';
-      const followup = ['arm_followup', 'disarm_followup', 'discard_followup'].includes(mode);
-      if (!guarded && !receive && !followup && !['pull', 'pull_only', 'stop_waiting', 'resume_input'].includes(mode)) throw new Error('无效的同步操作。');
-      let syncRes;
-      if (receive) {
-        syncRes = ctx.agents.get(sid) ? geminiAdapter.receiveReply(sid, mode, request.syncToken)
-          : { ok: false, status: 'stale_confirmation' };
-      } else if (mode === 'resume_input') {
-        syncRes = request.waitId && gate.retryQueue(sid).retryQueueToken === request.waitId
-          ? await synchronize(sid, { mode: 'pull', retryToken: request.waitId })
-          : { ok: false, status: 'stale_confirmation', message: '队列已变化，未发送。请重新核对。' };
-      } else if (followup) syncRes = geminiAdapter.updateFollowup(sid, request.waitId, mode);
-      else if (mode === 'stop_waiting') syncRes = geminiAdapter.stopWaiting(sid, request.waitId);
-      else syncRes = await synchronize(sid, { mode, syncToken: guarded ? (request.syncToken || '') : undefined });
-      if (syncRes.status === 'rebound_fresh') writer.clearSession(sid);
-      if (!receive) runtime.refreshPool();
+      const syncRes = await sessions.panelAction(sid, mode, request);
       return {
         ...(await buildUiStateAsync({ forceProbe: !receive, allowDiscovery: !receive && mode !== 'recover_reply' })),
         cdpAction: {

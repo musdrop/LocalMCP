@@ -5,7 +5,7 @@ import { createWebTurnWriter } from '../dsh-plugin/host/web-turn-writer.js';
 import { createSyncCoordinator } from '../dsh-plugin/sync/coordinator.js';
 import { createDeliveryJournal, settleReviewedDelivery } from '../dsh-plugin/sync/delivery.js';
 import { commitCompletedDshTurn, createGeminiBindingStore, reconcileSyncLedger } from '../dsh-plugin/sync/ledger.js';
-import { buildFollowupEnvelope, buildGeminiOutboundPrompt, extractMidTurnInjections, GEMINI_CDP_PROVIDER_ID, hashText, normalizeForHash } from '../dsh-plugin/sync/envelope.js';
+import { buildFollowupEnvelope, buildGeminiOutboundPrompt, extractMidTurnInjections, formatImageDeliveryManifest, GEMINI_CDP_PROVIDER_ID, hashText, normalizeForHash } from '../dsh-plugin/sync/envelope.js';
 import { createHistoryPort } from '../dsh-plugin/cdp/history.js';
 import { importHost } from './helpers/import-agent.mjs';
 
@@ -129,6 +129,132 @@ test('conflict, explicit merge, and revision preserve local context and original
   assert.equal((await h.sync('accept_revision')).status, 'dsh_ahead');
   assert.deepEqual(h.texts(), ['local', 'other reply', 'A', 'B']);
   assert.equal(h.store.get(sid).syncLedger.revisions.length, 1);
+});
+
+// One DSH question, two physical sends. The first response had no prose when
+// read_image finished. The second carries the image and the saved final reply.
+function completedImageFollowup() {
+  const h = harness();
+  const question = '@LocalMCP <dsh-bind>first</dsh-bind> inspect';
+  const image = '@LocalMCP <dsh-bind>second</dsh-bind> ' + formatImageDeliveryManifest([{ name: 'fixture.png' }]);
+  const commit = (idx, text, details) => commitCompletedDshTurn(h.store, sid, {
+    chatUrl, webTurnIdx: idx, userHash: hashText(normalizeForHash(text)), userMessageId: 'user',
+    containerId: `c${idx}`, deliveryId: `send${idx}`, ...details,
+  });
+  commit(0, question, { completion: 'tool_only', finalText: '' });
+  commit(1, image, { finalText: 'final answer', assistantMessageIds: ['reply'], dshPairCount: 1 });
+  h.messages.push(user('inspect'), reply('final answer'));
+  h.page.turns = [web('c0', question, 'late tool commentary'),
+    { ...web('c1', image, 'final answer'), userAttachmentCount: 1 }];
+  return h;
+}
+
+test('a late tool reply before a verified image follow-up fills one hash and preserves the queue and final answer', async () => {
+  const h = completedImageFollowup();
+  const queued = user('next question', 'next');
+  h.agent.inbox.nextTurn.push(queued);
+  const before = h.store.set(sid, { admissionCheckPending: true,
+    parkedInputs: [{ id: queued.id, provider: GEMINI_CDP_PROVIDER_ID, chatUrl, auto: false, parkedAt: 123 }],
+    contextReceipt: { targetMessageIds: ['user'] } });
+  await h.sync('peek');
+  assert.deepEqual(h.store.get(sid), before, 'peek is read only');
+  const result = await h.sync('auto_pull');
+  assert.equal(result.status, 'in_sync');
+  h.gate.resume(sid, result);
+  assert.equal(h.state.wakes, 0, 'an old manual hold cannot silently send');
+  const after = h.store.get(sid);
+  const expected = structuredClone(before.syncLedger);
+  expected.entries[0].assistantHash = hashText('late tool commentary');
+  delete expected.entries[0].completion;
+  assert.deepEqual(after.syncLedger, expected, 'only fill the missing fingerprint, never store the web body');
+  assert.deepEqual(after.parkedInputs, before.parkedInputs);
+  assert.deepEqual(after.contextReceipt, before.contextReceipt);
+  assert.equal(after.admissionCheckPending, undefined);
+  assert.deepEqual(h.agent.inbox.nextTurn, [queued]);
+  assert.deepEqual(h.texts(), ['inspect', 'final answer']);
+  assert.equal((await h.sync('before_send')).status, 'in_sync');
+  assert.deepEqual(h.store.get(sid), after);
+  assert.equal(await h.admit(h.agent.inbox.nextTurn.shift()), true);
+  h.page.turns[0].assistantText = 'regenerated later';
+  assert.equal((await h.sync('preflight')).status, 'history_edited', 'only the first fill is automatic');
+  assert.deepEqual(h.events, []);
+});
+
+test('a late tool reply does not waive review for a different question, changed history or uncertain image delivery', async () => {
+  const cases = {
+    'different input': ([, last]) => { last.userMessageId = 'another'; },
+    'same delivery': ([first, last]) => { last.deliveryId = first.deliveryId; },
+    'already has a local answer': ([first]) => { first.assistantMessageIds = ['early']; },
+    'no local confirmation': ([, last]) => { delete last.assistantMessageIds; },
+    'different local answer': (entries, turns, h) => { h.messages[1] = reply('different'); },
+    'different local answer id': (entries, turns, h) => { h.messages[1] = reply('final answer', 'other'); },
+    'lost tool marker': ([first]) => { delete first.completion; },
+    'changed wrapper': (_, [first]) => { first.userText = first.userText.replace('first', 'changed'); },
+    'replaced container': (_, [first]) => { first.containerId = 'other'; },
+    'changed final reply': (_, [, last]) => { last.assistantText = 'new final'; },
+    'terminal marker': (_, [first]) => { first.terminal = 'failed'; },
+    'recycled response': (_, [first]) => { first.recycledText = true; },
+    'no attachment': (_, [, last]) => { last.userAttachmentCount = 0; },
+    'no tool manifest': ([, e], [, last]) => { last.userText = 'ordinary upload'; e.userHash = hashText(last.userText); },
+    'metadata only': ([, e], [, last]) => {
+      last.userText = last.userText.replace('cdp-native-upload', 'metadata-only');
+      e.userHash = hashText(normalizeForHash(last.userText));
+    },
+    'missing continuation': (_, turns) => { turns.pop(); },
+    'not settled': (_, [, last]) => { last.streaming = true; },
+    'unsettled tail': (_, turns) => { turns.push(web('tail', 'next', '')); },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const h = completedImageFollowup();
+    const { syncLedger } = h.store.get(sid);
+    change(syncLedger.entries, h.page.turns, h);
+    const before = h.store.set(sid, { syncLedger });
+    const result = await h.sync('preflight');
+    assert.ok(['history_edited', 'incomplete'].includes(result.status), `${name}: ${result.status}`);
+    assert.deepEqual(h.store.get(sid), before, name);
+    assert.deepEqual(h.events, [], name);
+  }
+});
+
+test('late tool replies respect admission, native web additions and unrelated edits in the same scan', async () => {
+  const h = completedImageFollowup();
+  assert.equal((await h.sync('before_send')).status, 'in_sync');
+  assert.equal(h.store.get(sid).admissionCheckPending, undefined);
+  assert.equal(h.store.get(sid).syncLedger.entries[0].assistantHash, hashText('late tool commentary'));
+
+  const other = completedImageFollowup();
+  other.page.turns.push(web('tail', 'web question', 'web reply'));
+  assert.equal((await other.sync('pull')).pulledCount, 1);
+  assert.deepEqual(other.texts(), ['inspect', 'final answer', 'web question', 'web reply']);
+  assert.equal((await other.sync('auto_pull')).status, 'in_sync');
+
+  const mixed = completedImageFollowup();
+  const before = commitCompletedDshTurn(mixed.store, sid, {
+    chatUrl, webTurnIdx: 2, containerId: 'c2', deliveryId: 'send2', latestUserText: 'later', finalText: 'original',
+  });
+  mixed.page.turns.push(web('c2', 'later', 'edited'));
+  assert.equal((await mixed.sync('pull')).status, 'history_edited');
+  assert.deepEqual(mixed.store.get(sid), before);
+});
+
+test('late tool reply writes fail closed on stale snapshots and storage failures', async () => {
+  const h = completedImageFollowup();
+  const before = h.store.get(sid);
+  assert.equal((await h.sync('pull', 'stale')).status, 'stale_confirmation');
+  const scan = h.sync('preflight');
+  const pending = h.store.set(sid, { pendingDelivery: { id: 'new-send' } });
+  assert.equal((await scan).status, 'stale_confirmation');
+  assert.deepEqual(h.store.get(sid), pending);
+  h.store.set(sid, { pendingDelivery: undefined });
+  const set = h.store.set;
+  for (const fail of [() => null, () => { throw new Error('write failed'); }]) {
+    h.store.set = fail;
+    assert.equal((await h.sync('preflight')).status, 'unavailable');
+    assert.deepEqual(h.store.get(sid).syncLedger, before.syncLedger);
+  }
+  h.store.set = set;
+  assert.equal((await h.sync('preflight')).status, 'in_sync');
+  assert.deepEqual(h.events, []);
 });
 
 test('confirmation is scoped to the observed text and pending delivery, not just status and counts', async () => {

@@ -1,7 +1,5 @@
-// Persistent 1:1 session binding store and shared bidirectional SyncLedger IR (V2).
-// All sync ledger commits flow through commitPulledWebTurns / acceptWebRevisions /
-// commitCompletedDshTurn so watermarks, entries, revisions, context receipts,
-// pending delivery state, and legacy synced counts stay strictly consistent.
+// Persistent 1:1 bindings and bidirectional SyncLedger V2. Prepare ledger
+// changes here so entries, watermarks, receipts and delivery state agree.
 
 import { hashText, normalizeForHash, stripDshPromptWrappers } from './envelope.js';
 import { extractGeminiChatId } from '../chat-identity.js';
@@ -18,6 +16,7 @@ import {
   MAX_LEDGER_REVISIONS,
   MAX_REVISION_TEXT_CHARS,
   SYNC_LEDGER_VERSION,
+  isVerifiedToolOnlyEntry,
   normalizeLedger,
   normalizeMessageIds,
   reconcileSyncLedger,
@@ -42,15 +41,6 @@ export {
   sanitizeRevisionSnapshot,
   sanitizeRevisionText,
 };
-
-const EMPTY_TEXT_HASH = hashText(normalizeForHash(''));
-
-function isVerifiedToolOnlyPayload({ completion, origin, containerId, deliveryId, userHash, assistantHash }) {
-  return completion === 'tool_only'
-    && origin === 'dsh'
-    && Boolean(containerId && deliveryId && userHash)
-    && assistantHash === EMPTY_TEXT_HASH;
-}
 
 function entriesMatchIdempotently(existing, candidate) {
   if (!existing || !candidate) return false;
@@ -241,6 +231,28 @@ export function commitPulledWebTurns(bindingStore, sessionId, binding, rec, {
   return { binding: updated, ledger: nextLedger, resolvedDiverged };
 }
 
+// Like buildCanonicalEntries, the last row wins for duplicate legacy slots.
+function revisionPosition(entries, webTurnIdx) {
+  return entries.findLastIndex((e, i) => (Number.isInteger(e?.webTurnIdx) && e.webTurnIdx >= 0 ? e.webTurnIdx : i) === webTurnIdx);
+}
+
+// Plan a one-time fill without accepting edits or saving the intermediate
+// text. The coordinator verifies the remaining web history before committing.
+export function planToolReplyFill(binding, rec) {
+  const ledger = binding.syncLedger;
+  if (!rec.historyEdited || rec.gap || rec.incomplete || ledger?.diverged
+    || binding.pendingDelivery || binding.reviewedDelivery || binding.lateDeliveries?.length) return null;
+  const entries = ledger.entries.slice();
+  for (const rev of rec.revisions) {
+    if (!rev.toolReply || rev.forked || rev.forkTruncatedTo != null) return null;
+    const i = revisionPosition(entries, rev.webTurnIdx);
+    if (!isVerifiedToolOnlyEntry(entries[i]) || entries[i].containerId !== rev.current.containerId) return null;
+    entries[i] = { ...entries[i], assistantHash: rev.current.assistantHash };
+    delete entries[i].completion;
+  }
+  return { ...ledger, entries };
+}
+
 /**
  * Accept only the revisions reported in rec.revisions while preserving prior version
  * traceability (bounded & redacted) and NEVER advancing past subsequent new web messages.
@@ -277,17 +289,7 @@ export function acceptWebRevisions(bindingStore, sessionId, binding, rec) {
     if (!Number.isInteger(rev.webTurnIdx) || rev.webTurnIdx < 0) continue;
     if (!rev.current || typeof rev.current !== 'object') continue;
 
-    // Reconciliation resolves duplicate legacy slot numbers to the LAST entry
-    // (see buildCanonicalEntries). Update that same entry so accepting a
-    // revision converges instead of repeatedly flagging the shadowed row.
-    let existingPos = -1;
-    for (let idx = nextEntries.length - 1; idx >= 0; idx -= 1) {
-      const e = nextEntries[idx];
-      if ((Number.isInteger(e.webTurnIdx) ? e.webTurnIdx : idx) === rev.webTurnIdx) {
-        existingPos = idx;
-        break;
-      }
-    }
+    const existingPos = revisionPosition(nextEntries, rev.webTurnIdx);
     const existing = existingPos >= 0 ? nextEntries[existingPos] : null;
     const prevObj = rev.previous && typeof rev.previous === 'object' ? rev.previous : {};
     const curSnapshot = sanitizeRevisionSnapshot(rev.current);
@@ -454,6 +456,29 @@ export function acceptWebRevisions(bindingStore, sessionId, binding, rec) {
   };
 }
 
+// The initial question, intermediate tool steps and final answer all use the
+// same rules for retaining IDs and validating an empty tool response.
+function buildDeliveryEntry(turn, webTurnIdx, now) {
+  const containerId = String(turn.containerId || '').trim();
+  const deliveryId = String(turn.deliveryId || '').trim();
+  const userMessageId = String(turn.userMessageId || '').trim();
+  const assistantMessageIds = normalizeMessageIds(turn.assistantMessageIds);
+  const entry = {
+    origin: turn.origin || 'dsh',
+    userHash: turn.userHash || hashText(normalizeForHash(stripDshPromptWrappers(turn.userText))),
+    assistantHash: turn.assistantHash || hashText(normalizeForHash(turn.assistantText)),
+    webTurnIdx,
+    ...(containerId && { containerId }),
+    ...(deliveryId && { deliveryId }),
+    ...(userMessageId && { userMessageId }),
+    ...(assistantMessageIds.length > 0 && { assistantMessageIds }),
+    completion: turn.completion,
+    syncedAt: Number.isFinite(turn.syncedAt) ? turn.syncedAt : now,
+  };
+  if (!isVerifiedToolOnlyEntry(entry)) delete entry.completion;
+  return entry;
+}
+
 /**
  * Single commit point after a DSH-initiated Gemini Web turn finishes cleanly.
  * Supports deliveryId idempotency, DSH message ID linkage, contextReceipt persistence,
@@ -494,16 +519,9 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
     : now;
 
   const cleanDeliveryId = String(deliveryId || '').trim();
-  const cleanUserMessageId = String(userMessageId || '').trim();
-  const cleanAssistantMessageIds = normalizeMessageIds(assistantMessageIds);
-  const duplicateDelivery = Boolean(
-    cleanDeliveryId && prevEntries.some((e) => e && e.deliveryId === cleanDeliveryId),
-  );
   // A late/duplicate recovery must not roll back newer binding fields (receipt,
   // watermark, title, pending state) with stale arguments from the old attempt.
-  if (duplicateDelivery && curBinding && typeof curBinding === 'object' && Object.keys(curBinding).length > 0) {
-    return curBinding;
-  }
+  if (cleanDeliveryId && prevEntries.some(e => e.deliveryId === cleanDeliveryId)) return curBinding;
 
   // Binding tamper-proofing:
   // 1. Once a DSH session is bound to a canonical chatId, never overwrite chatUrl with a different chatId.
@@ -520,87 +538,26 @@ export function commitCompletedDshTurn(bindingStore, sessionId, {
     }
   }
 
-  let nextEntries = prevEntries;
-  let nextWebTurnCount = prevWatermarkWeb;
-  let nextDshTurnCount = Number.isInteger(dshPairCount) && dshPairCount >= 0 ? dshPairCount : prevWatermarkDsh;
-
-  if (!duplicateDelivery) {
-    const rawExtras = (Array.isArray(extraEntries) ? extraEntries : [])
-      .filter((e) => e && typeof e === 'object');
-    const rawWebIdx = Number.isInteger(webTurnIdx) ? webTurnIdx : 0;
-    const virtualScrolled = rawWebIdx < prevWatermarkWeb;
-    const normalizedExtras = rawExtras
-      .map((e, i) => {
-        const idx = virtualScrolled
-          ? (prevWatermarkWeb + i)
-          : (Number.isInteger(e.webTurnIdx)
-            ? Math.max(prevWatermarkWeb, e.webTurnIdx)
-            : Math.max(prevWatermarkWeb, rawWebIdx - (rawExtras.length - i)));
-        const uHash = e.userHash || hashText(normalizeForHash(stripDshPromptWrappers(e.userText || '')));
-        const aHash = e.assistantHash || hashText(normalizeForHash(e.assistantText || ''));
-        const cid = String(e.containerId || '').trim();
-        const extraDeliveryId = String(e.deliveryId || '').trim();
-        const extraUserMsgId = String(e.userMessageId || '').trim();
-        const extraAssistantMsgIds = normalizeMessageIds(e.assistantMessageIds);
-        const extraOrigin = e.origin || 'dsh';
-        const verifiedToolOnly = isVerifiedToolOnlyPayload({
-          completion: e.completion,
-          origin: extraOrigin,
-          containerId: cid,
-          deliveryId: extraDeliveryId,
-          userHash: uHash,
-          assistantHash: aHash,
-        });
-        return {
-          origin: extraOrigin,
-          userHash: uHash,
-          assistantHash: aHash,
-          webTurnIdx: idx,
-          ...(cid ? { containerId: cid } : {}),
-          ...(extraDeliveryId ? { deliveryId: extraDeliveryId } : {}),
-          ...(extraUserMsgId ? { userMessageId: extraUserMsgId } : {}),
-          ...(extraAssistantMsgIds.length > 0 ? { assistantMessageIds: extraAssistantMsgIds } : {}),
-          ...(verifiedToolOnly ? { completion: 'tool_only' } : {}),
-          syncedAt: Number.isFinite(e.syncedAt) ? e.syncedAt : now,
-        };
-      });
-    const cleanCid = String(containerId || '').trim();
-    const effectiveFinalWebIdx = virtualScrolled
-      ? (prevWatermarkWeb + normalizedExtras.length)
-      : Math.max(prevWatermarkWeb + normalizedExtras.length, rawWebIdx);
-    const cleanUserHash = String(userHash || '').trim()
-      || hashText(normalizeForHash(stripDshPromptWrappers(latestUserText)));
-    const cleanAssistantHash = String(assistantHash || '').trim()
-      || hashText(normalizeForHash(finalText));
-    const verifiedToolOnly = isVerifiedToolOnlyPayload({
-      completion,
-      origin: 'dsh',
-      containerId: cleanCid,
-      deliveryId: cleanDeliveryId,
-      userHash: cleanUserHash,
-      assistantHash: cleanAssistantHash,
-    });
-    const newEntry = {
-      origin: 'dsh',
-      userHash: cleanUserHash,
-      assistantHash: cleanAssistantHash,
-      webTurnIdx: effectiveFinalWebIdx,
-      ...(cleanCid ? { containerId: cleanCid } : {}),
-      ...(cleanDeliveryId ? { deliveryId: cleanDeliveryId } : {}),
-      ...(cleanUserMessageId ? { userMessageId: cleanUserMessageId } : {}),
-      ...(cleanAssistantMessageIds.length > 0 ? { assistantMessageIds: cleanAssistantMessageIds } : {}),
-      ...(verifiedToolOnly ? { completion: 'tool_only' } : {}),
-      syncedAt: now,
-    };
-    let maxWebIdx = effectiveFinalWebIdx;
-    for (const e of normalizedExtras) {
-      if (Number.isInteger(e.webTurnIdx) && e.webTurnIdx > maxWebIdx) maxWebIdx = e.webTurnIdx;
-    }
-    nextWebTurnCount = Math.max(prevWatermarkWeb, maxWebIdx + 1);
-    nextEntries = [...prevEntries, ...normalizedExtras, newEntry].slice(-MAX_LEDGER_ENTRIES);
-  } else {
-    nextDshTurnCount = prevWatermarkDsh;
-  }
+  const nextDshTurnCount = Number.isInteger(dshPairCount) && dshPairCount >= 0 ? dshPairCount : prevWatermarkDsh;
+  const extras = (Array.isArray(extraEntries) ? extraEntries : []).filter(e => e && typeof e === 'object');
+  const rawWebIdx = Number.isInteger(webTurnIdx) ? webTurnIdx : 0;
+  // A virtualized browser can number visible turns from zero again. In that
+  // case append the entire batch at the recorded watermark in delivery order.
+  const virtualScrolled = rawWebIdx < prevWatermarkWeb;
+  const finalIdx = Math.max(prevWatermarkWeb + extras.length, rawWebIdx);
+  let nextWebTurnCount = finalIdx + 1;
+  const intermediate = extras.map((e, i) => {
+    const observed = Number.isInteger(e.webTurnIdx) ? e.webTurnIdx : rawWebIdx - extras.length + i;
+    const idx = virtualScrolled ? prevWatermarkWeb + i : Math.max(prevWatermarkWeb, observed);
+    nextWebTurnCount = Math.max(nextWebTurnCount, idx + 1);
+    return buildDeliveryEntry(e, idx, now);
+  });
+  const finalEntry = buildDeliveryEntry({
+    containerId, deliveryId: cleanDeliveryId, userMessageId, assistantMessageIds, completion,
+    userHash: String(userHash || '').trim(), assistantHash: String(assistantHash || '').trim(),
+    userText: latestUserText, assistantText: finalText,
+  }, finalIdx, now);
+  const nextEntries = [...prevEntries, ...intermediate, finalEntry].slice(-MAX_LEDGER_ENTRIES);
 
   const patch = {
     chatUrl: safeChatUrl,

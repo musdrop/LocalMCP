@@ -3889,19 +3889,20 @@ test('Gemini Web Native For DSH: unified model selector badges (Auto / Current /
   assert.equal(Object.prototype.hasOwnProperty.call(resolvedOther, 'badge'), false);
 });
 
-test('DSH Plugin Host/Client RPC contract parity (19 methods), Client compliance & /gemini + /localmcp slash commands', async (t) => {
+test('DSH Plugin Host/Client RPC contract parity, Client compliance & /gemini + /localmcp slash commands', async (t) => {
   const dir = makeTempDir('localmcp-contract-parity-');
 
-  // 1. Verify Host rpc-contract.js exports and 19-method descriptors + codec field validation
+  // 1. Only binding-driven operations may be registered on DSH.
   assert.equal(PACKAGE_NAME, 'localmcp-dsh-session-bridge');
   assert.equal(REMOTE_SERVICE_NAME, 'localmcpBridge');
-  assert.equal(BRIDGE_RPC_METHODS.length, 19);
-  assert.equal(BRIDGE_REMOTE_INVOCATIONS.length, 19);
+  const methods = ['getState', 'getToken', 'rotateToken', 'clearRecentCalls', 'launchCdpBrowser',
+    'refreshCdpModels', 'focusCdpTab', 'unbindCdpSession', 'setAuxRouting', 'syncCdpSession', 'getCdpActivity', 'updateSettings'];
+  assert.deepEqual(BRIDGE_RPC_METHODS.map(([name]) => name), methods);
   assert.deepEqual(
     BRIDGE_REMOTE_INVOCATIONS.map((d) => [d.method, d.parameters.length === 1]),
     BRIDGE_RPC_METHODS,
   );
-  assert.equal(buildBridgeRemoteInvocations(BRIDGE_RPC_METHODS).length, 19);
+  assert.deepEqual(buildBridgeRemoteInvocations().map(d => d.method), methods);
   const syncCdpIdx = BRIDGE_RPC_METHODS.findIndex(([m]) => m === 'syncCdpSession');
   assert.ok(syncCdpIdx >= 0, 'syncCdpSession must be declared');
   assert.deepEqual(BRIDGE_RPC_METHODS[syncCdpIdx + 1], ['getCdpActivity', true]);
@@ -3917,7 +3918,7 @@ test('DSH Plugin Host/Client RPC contract parity (19 methods), Client compliance
   assert.throws(() => updateCodec.parse({ port: 'not-a-number' }), /finite number/);
   assert.throws(() => updateCodec.parse({ cdpUrl: 123 }), /string/);
 
-  // 2. Verify Client client.js declares the exact same 19 [method, hasRequest] tuples
+  // 2. Verify Client client.js declares the exact same [method, hasRequest] tuples
   const clientSrc = fs.readFileSync(new URL('../dsh-plugin/client.js', import.meta.url), 'utf8');
   const match = clientSrc.match(/const BRIDGE_RPC_METHODS = (\[[\s\S]*?\]);/);
   assert.ok(match, 'client.js must declare BRIDGE_RPC_METHODS');
@@ -4073,7 +4074,8 @@ test('DSH Plugin Host/Client RPC contract parity (19 methods), Client compliance
     assert.equal(typeof remoteService[method], 'function', `Missing remote service method: ${method}`);
   }
   assert.ok(typertSpec && typertSpec.package === PACKAGE_NAME);
-  assert.equal(typertSpec.invocations.length, 19);
+  assert.deepEqual(typertSpec.invocations.map(d => d.method), methods);
+  assert.deepEqual(new Set(Object.getOwnPropertyNames(Object.getPrototypeOf(remoteService))), new Set(['constructor', ...methods]));
 
   // Native LLM adapter uses unified Gemini Web branding
   assert.ok(registeredLlm && registeredLlm.providers.includes(GEMINI_CDP_PROVIDER_ID));
@@ -4433,11 +4435,12 @@ test('DSH Plugin security hardening, fail-closed tool guard, withInitiator, XML 
   assert.equal((await svc.unbindCdpSession({ sessionId })).cdpAction.removed, true);
 
   // workspace/session-deleted cleans exposed session & binding
-  await svc.exposeSession({ sessionId: hostAgent.id, makeDefault: true });
+  hostAdapter.bindingStore.set(sid, { chatUrl, alias: 'cleanup', lastActiveAt: Date.now() });
   assert.equal((await svc.getState()).exposedCount, 1);
   for (const fn of listeners.get('workspace/session-deleted') || []) {
     fn({ sessionIds: [hostAgent.id] });
   }
+  assert.equal(hostAdapter.bindingStore.get(sid), null);
   assert.equal((await svc.getState()).exposedCount, 0);
 });
 

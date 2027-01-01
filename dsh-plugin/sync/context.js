@@ -1005,7 +1005,7 @@ export function groupMessagesIntoLogicalTurns(priorTurns, {
     // Skip our own LocalMCP tool echoes
     if (t.role === 'tool' && t.isToolEcho) continue;
     // Skip passive snapshots / catalogs in cross-model history
-    if (t.role === 'user' && t.isPassive && !t.isCompactionCheckpoint) continue;
+    if ((t.role === 'user' || t.role === 'developer') && t.isPassive && !t.isCompactionCheckpoint) continue;
     // Skip tool-only echo messages that have no preceding non-Gemini assistant
     if (t.role === 'tool' && (!current || !current.messages.some((m) => m.role === 'assistant' && m.provider !== GEMINI_CDP_PROVIDER_ID))) {
       continue;

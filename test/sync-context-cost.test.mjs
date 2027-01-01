@@ -245,3 +245,132 @@ test('only current wrappers are recognized and forks reestablish the protocol', 
   assert.match(fork.promptText, /<section name="A&quot;&lt;&amp;">safe &lt;\/section&gt;<\/section>/);
   assert.equal(stripDshPromptWrappers(fork.promptText), 'q');
 });
+
+test('passive developer snapshots stay out of history and do not reopen confirmed turns', () => {
+  const init = build({ messages: [user('u0', 'Init')] });
+  const devTime = (id, t) => ({
+    id, role: 'developer',
+    content: `time-context\nTime sampled while preparing turn ${t}: 2027-01-01T02:0${t}:00+08:00`,
+    source: { kind: 'time-context', form: 'snapshot' },
+  });
+  const devRuntime = {
+    id: 'rt-1', role: 'developer',
+    content: '<system-reminder>\nCurrent working directory: "/repo".\n</system-reminder>',
+    source: { kind: 'runtime-context', form: 'snapshot' },
+  };
+  const devSkills = {
+    id: 'sc-1', role: 'developer',
+    content: '<system-reminder>\n<available_skills>\n- git: Git ops\n</available_skills>\n</system-reminder>',
+    source: { kind: 'skill-catalog', form: 'catalog' },
+  };
+  const devUntypedTime = {
+    id: 'tm-untyped', role: 'developer',
+    content: 'time-context\nTime sampled while preparing turn 3: 2027-01-01T02:03:00+08:00',
+  };
+  const activeNotice = {
+    id: 'n-active', role: 'developer', content: 'Subagent review done: LGTM',
+    source: { kind: 'agent-message', form: 'notice' },
+  };
+  const checkpoint = {
+    id: 'cp-1', role: 'user', content: 'Summary of earlier work.',
+    source: { kind: 'compact-checkpoint', form: 'snapshot' },
+  };
+
+  const switched = build({
+    binding: { chatUrl, contextReceipt: init.contextReceipt },
+    messages: [
+      user('u0', 'Init'),
+      devTime('tm-0', 0),
+      { id: 'a0', role: 'assistant', content: 'Ready.', source: { provider: 'gemini-web-cdp' } },
+      devRuntime, devSkills, devTime('tm-1', 1),
+      user('u1', 'Explain foo.js'),
+      { id: 'a1', role: 'assistant', content: 'foo.js exports bar().', source: { provider: 'other-model' } },
+      activeNotice, checkpoint, devUntypedTime,
+      user('u2', 'Now write tests'),
+    ],
+  });
+  assert.doesNotMatch(switched.promptText, /Current working directory|available_skills|Time sampled/);
+  assert.match(switched.promptText, /Subagent review done: LGTM/);
+  assert.match(switched.promptText, /Summary of earlier work\./);
+  assert.match(switched.promptText, /Explain foo\.js/);
+
+  const confirmed = build({
+    binding: { chatUrl, contextReceipt: init.contextReceipt },
+    messages: [
+      user('u0', 'Init'),
+      devTime('tm-mid', 0),
+      { id: 'a0', role: 'assistant', content: 'Ready.', source: { provider: 'gemini-web-cdp' } },
+      user('u1', 'Follow up'),
+    ],
+  });
+  assert.equal(confirmed.promptText, 'Follow up');
+});
+
+test('history retains developer checkpoints, instructions and relays even when they look like snapshots', () => {
+  const dev = (kind, form, content) => ({ id: kind, role: 'developer', content, source: { kind, form } });
+  const result = build({ messages: [
+    dev('compact-checkpoint', 'snapshot', 'Checkpoint decisions'),
+    dev('agent-message', 'snapshot', 'Worker found a blocker'),
+    dev('runtime-context', 'instructions', 'Keep this rule'),
+    dev('agent-instructions', 'snapshot', 'Follow this rule'),
+    dev('unrecognized-producer', 'snapshot', 'Future message'),
+    dev('tool-jobs', 'notice', 'time-context\nTime sampled while preparing turn 2: check this'),
+    user('q', 'Time sampled while preparing turn 3'),
+    dev('another-relay', 'relay', 'Follow-up update'),
+  ] });
+  for (const phrase of ['Checkpoint decisions', 'Worker found a blocker', 'Keep this rule', 'Follow this rule',
+    'Future message', 'check this', 'Time sampled while preparing turn 3', 'Follow-up update']) {
+    assert.ok(result.promptText.includes(phrase), phrase);
+  }
+});
+
+test('runtime deduplication handles outer whitespace, multi-variant IDs, and untyped time-context snapshots', () => {
+  const init = build({ messages: [user('u0', 'Init')] });
+  const trimmed = build({
+    binding: { chatUrl, contextReceipt: init.contextReceipt },
+    messages: [
+      user('u0', 'Init'),
+      { id: 'a0', role: 'assistant', content: 'Ready.', source: { provider: 'gemini-web-cdp' } },
+      { id: 'n-dup', role: 'developer', content: 'Worker done.', source: { kind: 'agent-message' } },
+      user('u1', 'Next?'),
+    ],
+    queuedPassiveInjections: [
+      { id: ' n-dup ', role: 'developer', sourceKind: 'agent-message', text: 'Worker done.\n' },
+    ],
+  });
+  assert.equal(trimmed.promptText.split('Worker done.').length - 1, 1);
+
+  const multi = build({
+    binding: { chatUrl, contextReceipt: init.contextReceipt },
+    messages: [
+      user('u0', 'Init'),
+      { id: 'a0', role: 'assistant', content: 'Ready.', source: { provider: 'gemini-web-cdp' } },
+      { id: 'n-v', role: 'developer', content: 'Status v1', source: { kind: 'agent-message' } },
+      user('u1', 'Check'),
+    ],
+    queuedPassiveInjections: [
+      { id: 'n-v', role: 'developer', sourceKind: 'agent-message', text: 'Status v1' },
+      { id: 'n-v', role: 'developer', sourceKind: 'agent-message', text: 'Status v2' },
+    ],
+  });
+  assert.equal(multi.promptText.split('Status v1').length - 1, 1);
+  assert.equal(multi.promptText.split('Status v2').length - 1, 1);
+  assert.doesNotMatch(multi.promptText, /<dsh-history>/);
+
+  const diffSource = formatQueuedInjectionsResult([
+    { id: 'same-id', role: 'developer', sourceKind: 'agent-message', text: 'hello' },
+    { id: 'same-id', role: 'developer', sourceKind: 'tool-jobs', text: 'hello' },
+    { id: 'same-id', role: 'user', sourceKind: 'agent-message', text: 'hello' },
+  ]);
+  assert.equal(diffSource.text.split('hello').length - 1, 3);
+
+  const clock = formatQueuedInjectionsResult([
+    { id: 'c1', role: 'developer', sourceKind: 'time-context', isPassive: true, text: 'Time 10:00' },
+    { id: 'c2', role: 'developer', sourceKind: 'time-context', isPassive: true, text: 'Time 10:05' },
+    { id: 'n1', role: 'developer', sourceKind: 'agent-message', text: 'Build green' },
+  ]);
+  assert.doesNotMatch(clock.text, /Time 10:00/);
+  assert.match(clock.text, /Time 10:05/);
+  assert.match(clock.text, /Build green/);
+  assert.deepEqual(clock.fullIds, ['c2', 'n1']);
+});

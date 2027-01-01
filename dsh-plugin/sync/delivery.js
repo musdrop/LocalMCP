@@ -154,10 +154,15 @@ export function canDeferReviewedEcho(binding, rec, page) {
   ));
 }
 
-export function canRecoverReply(binding, sid, canRecoverInterrupted) {
+export function canTrackReply(binding, sid, hostTurnCancelled) {
   const pending = binding?.pendingDelivery;
-  if (!extractGeminiChatId(binding?.chatUrl) || !pending?.id || !pending.acknowledged
-    || !pending.userHash || pending.checkpoint || pending.cancelled) return false;
+  return Boolean(pending?.id && pending.acknowledged && pending.userHash && !pending.checkpoint && !pending.cancelled
+    && extractGeminiChatId(binding.chatUrl) && (pending.stoppedWaiting || !hostTurnCancelled?.(sid, binding)));
+}
+
+export function canRecoverReply(binding, sid, canRecoverInterrupted, hostTurnCancelled) {
+  if (!canTrackReply(binding, sid, hostTurnCancelled)) return false;
+  const pending = binding.pendingDelivery;
   if (!pending.interrupted) return true;
   return Boolean(pending.userMessageId && !pending.earlier?.length && !isProvisionalUserId(pending.containerId)
     && canRecoverInterrupted?.(sid, binding));

@@ -52,6 +52,33 @@ export function classifyLlmRequest(options, { isMainRequest = null, isContinuati
   return { kind: 'main', reason: 'default', purpose };
 }
 
+// An auxiliary request must never take over a bound conversation.
+export async function* streamAuxiliary(options, classification, { routing, routeAuxiliary, auxiliaryTabFallback, runTab }) {
+  const mode = typeof routing?.mode === 'string' ? routing.mode : 'auto';
+  if ((mode === 'auto' || mode === 'model') && routeAuxiliary) {
+    try {
+      const stream = await routeAuxiliary(options, classification, routing || { mode });
+      if (typeof stream?.[Symbol.asyncIterator] === 'function') {
+        yield* stream;
+        return;
+      }
+    } catch { /* continue with the selected fallback */ }
+  }
+  const messages = Array.isArray(options?.messages) ? options.messages : [];
+  if (/title/i.test(classification.purpose)) {
+    const text = synthesizeLocalSessionTitle(messages);
+    yield { type: 'block-start', index: 0, blockType: 'text' };
+    yield { type: 'text-delta', index: 0, text };
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  } else if (mode === 'tab' || (mode === 'auto' && auxiliaryTabFallback)) {
+    yield* runTab(options, messages, options?.signal);
+  } else {
+    yield { type: 'finish', reason: { kind: 'error', failure: { code: 'provider_error',
+      message: '未检测到可用的其他 API 模型。为避免干扰当前 Gemini 网页对话，已跳过后台辅助请求。' } } };
+  }
+}
+
 export function synthesizeLocalSessionTitle(messages) {
   const list = Array.isArray(messages) ? messages : [];
   let raw = '';

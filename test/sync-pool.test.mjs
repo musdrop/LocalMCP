@@ -474,3 +474,209 @@ test('read_image delivery notice: queued:false truthfully reports no auto-upload
   assert.doesNotMatch(noListenerText, /<dsh-image-delivery-notice/);
   assert.equal(noListenerText, 'image-metadata-ok');
 });
+
+test('mode switch isolation: manual exposure/default never leaks into binding mode and provisional never leaks into manual mode', async (t) => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const manAgent = makeAgent('sess-man', { cwd: '/repo/shared-name' });
+  const boundAgent = makeAgent('sess-bound', { cwd: '/repo/shared-name' });
+  const provAgent = makeAgent('sess-prov', { cwd: '/repo/prov' });
+  const callLog = [];
+
+  const ctx = makePoolCtx([manAgent, boundAgent, provAgent], {
+    tools: [{ name: 'read', description: 'Read', parameters: { type: 'object', properties: { p: { type: 'string' } } } }],
+    onExecute: async ({ agent }) => {
+      callLog.push(agent.id);
+      return { results: [{ result: { isError: false, content: [{ type: 'text', text: agent.id }] } }] };
+    },
+  });
+  const runtime = createBridgeRuntime(ctx, { port: 0, ephemeralToken: true, now: () => now });
+  const info = await runtime.mcpServer.start();
+  t.after(() => runtime.mcpServer.close());
+
+  // Manual mode exposes sess-man with alias "shared-name" as default.
+  const manualState = runtime.exposeSession(manAgent.id, { alias: 'shared-name', makeDefault: true });
+  assert.equal(manualState.runtimeMode, 'manual');
+  assert.equal(manualState.defaultSessionId, manAgent.id);
+
+  // Switch to binding mode with a store containing sess-bound (no alias yet).
+  const storeA = createGeminiBindingStore({ stateFile: null });
+  storeA.set(boundAgent.id, {
+    chatUrl: 'https://gemini.google.com/app/bound-1',
+    lastActiveAt: now,
+  });
+  runtime.setBindingStore(storeA);
+
+  const bindingState = runtime.buildBridgeState();
+  assert.equal(bindingState.runtimeMode, 'binding');
+  assert.equal(bindingState.boundCount, 1);
+  assert.deepEqual(bindingState.exposedSessions.map((s) => s.sessionId), [boundAgent.id]);
+  assert.equal(bindingState.defaultSessionId, boundAgent.id);
+  assert.deepEqual(runtime.getExposureState(manAgent.id), { state: 'none', alias: '', lastActiveAt: null });
+  // Manual alias must not collide with binding-mode alias allocation.
+  assert.equal(storeA.get(boundAgent.id).alias, 'shared-name');
+
+  // Tool call with alias "shared-name" routes to boundAgent, never manAgent; explicit manAgent fails closed.
+  const aliasRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read', arguments: { p: '1', dsh_session: 'shared-name' } },
+  });
+  assert.equal(aliasRes.json.result.content[0].text, boundAgent.id);
+  const manRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read', arguments: { p: '2', dsh_session: manAgent.id } },
+  });
+  assert.equal(manRes.json.result.isError, true);
+  assert.deepEqual(callLog, [boundAgent.id]);
+
+  // Register a provisional entry under storeA, then switch to storeB: provisional must clear.
+  const prov = runtime.ensureSessionExposed(provAgent.id, { alias: 'prov-a' });
+  assert.equal(prov.alias, 'prov-a');
+  const storeB = createGeminiBindingStore({ stateFile: null });
+  runtime.setBindingStore(storeB);
+  assert.deepEqual(runtime.getExposureState(provAgent.id), { state: 'none', alias: '', lastActiveAt: null });
+  assert.equal(runtime.buildBridgeState().boundCount, 0);
+
+  // Register a provisional entry under storeB, then switch back to manual mode: neither prov nor old manual resurrects.
+  runtime.ensureSessionExposed(provAgent.id, { alias: 'prov-b' });
+  runtime.setBindingStore(null);
+  const backManual = runtime.buildBridgeState();
+  assert.equal(backManual.runtimeMode, 'manual');
+  assert.equal(backManual.exposedCount, 0);
+  assert.equal(backManual.defaultSessionId, null);
+  assert.deepEqual(runtime.getExposureState(provAgent.id), { state: 'none', alias: '', lastActiveAt: null });
+  assert.deepEqual(runtime.getExposureState(manAgent.id), { state: 'none', alias: '', lastActiveAt: null });
+});
+
+test('releaseProvisionalSession / refreshPool / handleAgentDisposed never delete non-expired persistent bindings', () => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const agents = new Map([
+    ['sess-bound', makeAgent('sess-bound', { cwd: '/repo/bound' })],
+    ['sess-prov', makeAgent('sess-prov', { cwd: '/repo/prov' })],
+  ]);
+  const ctx = {
+    agents: {
+      list: () => Array.from(agents.values()),
+      get: (id) => agents.get(id),
+    },
+    tools: { getAll: () => [] },
+    get: () => undefined,
+  };
+
+  const rawStore = createGeminiBindingStore({ stateFile: null });
+  rawStore.set('sess-bound', {
+    chatUrl: 'https://gemini.google.com/app/persist',
+    alias: 'persist',
+    lastActiveAt: now,
+  });
+  let deleteCalls = 0;
+  const spiedStore = {
+    ...rawStore,
+    delete: (sid) => {
+      deleteCalls += 1;
+      return rawStore.delete(sid);
+    },
+  };
+
+  const runtime = createBridgeRuntime(ctx, {
+    port: 0,
+    ephemeralToken: true,
+    bindingStore: spiedStore,
+    now: () => now,
+  });
+  runtime.ensureSessionExposed('sess-prov', { alias: 'prov-temp' });
+
+  // Calling releaseProvisionalSession on a bound session is a no-op; on provisional it clears only memory.
+  assert.equal(runtime.releaseProvisionalSession('sess-bound'), false);
+  assert.equal(runtime.releaseProvisionalSession('sess-prov'), true);
+  assert.equal(deleteCalls, 0);
+  assert.ok(rawStore.get('sess-bound'));
+  assert.deepEqual(runtime.getExposureState('sess-prov'), { state: 'none', alias: '', lastActiveAt: null });
+
+  // Disposing the bound agent and refreshing pool must leave the non-expired persistent binding intact.
+  const boundAgent = agents.get('sess-bound');
+  agents.delete('sess-bound');
+  runtime.handleAgentDisposed(boundAgent);
+  const afterDispose = runtime.refreshPool();
+  assert.equal(afterDispose.boundCount, 0);
+  assert.equal(deleteCalls, 0);
+  assert.ok(rawStore.get('sess-bound'), 'non-expired persistent binding must survive handleAgentDisposed and refreshPool');
+
+  // Re-attaching the live agent makes the binding callable again without re-binding.
+  agents.set('sess-bound', boundAgent);
+  assert.equal(runtime.refreshPool().boundCount, 1);
+
+  // After caller deletes a binding directly, releaseProvisionalSession + refreshPool clears in-memory state immediately.
+  rawStore.delete('sess-bound');
+  runtime.releaseProvisionalSession('sess-bound');
+  assert.equal(runtime.refreshPool().boundCount, 0);
+  assert.deepEqual(runtime.getExposureState('sess-bound'), { state: 'none', alias: '', lastActiveAt: null });
+});
+
+test('dormant wake via route marker writes bindingStore.set once and static dsh_session hint stays exact', async (t) => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const route = 'a1b2c3d4e5f60718293a4b5c';
+  const dormantAgent = makeAgent('sess-dorm', { cwd: '/repo/dorm' });
+  const rawStore = createGeminiBindingStore({ stateFile: null });
+  rawStore.set(dormantAgent.id, {
+    chatUrl: 'https://gemini.google.com/app/dorm',
+    alias: 'dorm',
+    lastActiveAt: now - DEFAULT_DORMANT_AFTER_MS - 60_000,
+    pendingDelivery: { id: 'deliv-1', toolRoute: route, cancelled: false },
+  });
+  let setCalls = 0;
+  const spiedStore = {
+    ...rawStore,
+    set: (sid, patch) => {
+      setCalls += 1;
+      return rawStore.set(sid, patch);
+    },
+  };
+  const runtime = createBridgeRuntime(
+    makePoolCtx([dormantAgent], {
+      tools: [{ name: 'read', description: 'Read.', parameters: { type: 'object', properties: { p: { type: 'string' } } } }],
+    }),
+    { port: 0, ephemeralToken: true, bindingStore: spiedStore, now: () => now },
+  );
+  const info = await runtime.mcpServer.start();
+  t.after(() => runtime.mcpServer.close());
+
+  const listRes = await rpcPost(info.url, runtime.token, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  const hint = listRes.json.result.tools[0].inputSchema.properties.dsh_session.description;
+  assert.match(hint, /current dsh_session/i);
+  assert.match(hint, /exactly/i);
+  assert.match(hint, /old suffix/i);
+  assert.match(hint, /one active session/i);
+
+  setCalls = 0;
+  const callRes = await rpcPost(info.url, runtime.token, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'read', arguments: { p: 'wake', dsh_session: `dorm~lmcp~${route}` } },
+  });
+  assert.ok(!callRes.json.result.isError);
+  assert.equal(setCalls, 1, 'waking a dormant binding via route marker must persist lastActiveAt only once');
+  assert.equal(rawStore.get(dormantAgent.id).lastActiveAt, now);
+});
+
+test('standalone manual pool keeps expose / setDefault / renameAlias / remove / clear semantics intact', () => {
+  const now = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const a1 = makeAgent('m-1', { cwd: '/repo/alpha' });
+  const a2 = makeAgent('m-2', { cwd: '/repo/beta' });
+  const runtime = createBridgeRuntime(makePoolCtx([a1, a2]), {
+    port: 0,
+    ephemeralToken: true,
+    now: () => now,
+  });
+
+  runtime.exposeSession('m-1', { alias: 'first' });
+  runtime.setDefaultSession('m-2');
+  assert.equal(runtime.buildBridgeState().defaultSessionId, 'm-2');
+  assert.throws(() => runtime.renameSessionAlias('m-2', 'first'), /已被其他已共享会话占用/);
+  runtime.renameSessionAlias('m-2', 'second');
+  assert.equal(runtime.buildBridgeState().defaultAlias, 'second');
+  const afterRemove = runtime.removeSession('m-2');
+  assert.equal(afterRemove.defaultSessionId, 'm-1');
+  assert.equal(afterRemove.exposedCount, 1);
+  const afterClear = runtime.clearExposed();
+  assert.equal(afterClear.exposedCount, 0);
+  assert.equal(afterClear.defaultSessionId, null);
+});
